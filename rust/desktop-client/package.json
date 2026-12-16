@@ -1,0 +1,16 @@
+{
+  "name": "octop-desktop",
+  "productName": "Octop",
+  "version": "1.15.0",
+  "private": true,
+  "description": "Octop personal desktop client (Rust sidecar)",
+  "author": "octop contributors",
+  "license": "MIT",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "45.7.0"
+  }
+}

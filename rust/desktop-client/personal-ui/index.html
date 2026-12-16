@@ -1,0 +1,1488 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Octop</title>
+    <link rel="icon" type="image/svg+xml" href="/assets/img/favico.svg" />
+    <link rel="stylesheet" href="/assets/app.css?v=1.15.0" />
+  </head>
+  <body>
+    <!-- 图标库（线性风格，沿用原版 Octop 的图标气质） -->
+    <svg class="svg-defs" aria-hidden="true" focusable="false">
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></symbol>
+      <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></symbol>
+      <symbol id="i-key" viewBox="0 0 24 24"><circle cx="7.5" cy="15.5" r="4"/><path d="M10.3 12.7L19 4M15.5 7.5l3 3M19.5 3.5l2 2"/></symbol>
+      <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 2v6M15 2v6M6 8h12v3a6 6 0 0 1-12 0zM12 17v5"/></symbol>
+      <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.07 0l2.83-2.83a5 5 0 0 0-7.07-7.07L11 5"/><path d="M14 11a5 5 0 0 0-7.07 0L4.1 13.83a5 5 0 0 0 7.07 7.07L13 19"/></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 6h8M16 6h4M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="14" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></symbol>
+      <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+      <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></symbol>
+      <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></symbol>
+      <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 17v5M8 3h8l-1 6 3 3H6l3-3-1-6z"/></symbol>
+      <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6"/></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 15.5-6.3L21 8M21 3v5h-5M21 12a9 9 0 0 1-15.5 6.3L3 16M3 21v-5h5"/></symbol>
+      <symbol id="i-thumb-up" viewBox="0 0 24 24"><path d="M7 10v11H3V10zM7 10l4-8a2.5 2.5 0 0 1 2.5 2.5V9H19a2 2 0 0 1 2 2.3l-1.2 7A2 2 0 0 1 17.8 20H7"/></symbol>
+      <symbol id="i-thumb-down" viewBox="0 0 24 24"><path d="M17 14V3h4v11zM17 14l-4 8a2.5 2.5 0 0 1-2.5-2.5V15H5a2 2 0 0 1-2-2.3l1.2-7A2 2 0 0 1 6.2 4H17"/></symbol>
+      <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></symbol>
+      <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/></symbol>
+      <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-paperclip" viewBox="0 0 24 24"><path d="M21.4 11.05l-9.2 9.2a5 5 0 0 1-7.07-7.07l9.2-9.2a3.33 3.33 0 0 1 4.71 4.71l-9.2 9.2a1.67 1.67 0 0 1-2.36-2.36l8.5-8.49"/></symbol>
+      <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></symbol>
+      <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></symbol>
+      <symbol id="i-chev-down" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+      <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9zM19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/></symbol>
+      <symbol id="i-chart" viewBox="0 0 24 24"><path d="M3 3v18h18M7 16v-5M12 16V8M17 16v-8"/></symbol>
+      <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6"/></symbol>
+      <symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></symbol>
+      <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 5v14M19 12l-7 7-7-7"/></symbol>
+      <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></symbol>
+      <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></symbol>
+      <symbol id="i-brain" viewBox="0 0 24 24"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/><path d="M17.599 6.5a3 3 0 0 0 .399-1.375"/><path d="M6.003 5.125A3 3 0 0 0 6.401 6.5"/><path d="M3.477 10.896a4 4 0 0 1 .585-.396"/><path d="M19.938 10.5a4 4 0 0 1 .585.396"/><path d="M6 18a4 4 0 0 1-1.967-.516"/><path d="M19.967 17.484A4 4 0 0 1 18 18"/></symbol>
+      <symbol id="i-wand" viewBox="0 0 24 24"><path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72"/><path d="m14 7 3 3"/><path d="M5 6v4"/><path d="M19 14v4"/><path d="M10 2v2"/><path d="M7 8H3"/><path d="M21 16h-4"/><path d="M11 3H9"/></symbol>
+      <symbol id="i-chev-right" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
+      <symbol id="i-package" viewBox="0 0 24 24"><path d="M21 8l-9-5-9 5 9 5 9-5zM3 8v8l9 5 9-5V8M12 13v8"/></symbol>
+      <symbol id="i-store" viewBox="0 0 24 24"><path d="M3 9l2-5h14l2 5M4 9v11h16V9M9 20v-6h6v6"/><path d="M3 9a3 3 0 0 0 6 0 3 3 0 0 0 6 0 3 3 0 0 0 6 0"/></symbol>
+      <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M5 20h14"/></symbol>
+      <symbol id="i-book" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></symbol>
+      <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></symbol>
+      <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+      <symbol id="i-share" viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="M8.6 13.5l6.8 4M15.4 6.5l-6.8 4"/></symbol>
+      <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></symbol>
+    </svg>
+
+    <!-- 登录门 -->
+    <div id="login-view" class="login-view">
+      <div class="login-shell">
+        <div class="login-hero">
+          <div class="login-logo"><img src="/assets/img/logo_mark.svg" alt="Octop" /></div>
+          <h1>Octop</h1>
+          <p class="login-tag">本机 AI 客户端 · 个人版</p>
+          <ul class="login-points">
+            <li><span class="dot-ic"><svg class="ic"><use href="#i-key"/></svg></span>WorkBuddy 账号直连官方模型</li>
+            <li><span class="dot-ic"><svg class="ic"><use href="#i-plug"/></svg></span>接入任意 OpenAI / Anthropic 兼容模型</li>
+            <li><span class="dot-ic"><svg class="ic"><use href="#i-chart"/></svg></span>随时查看积分与用量</li>
+          </ul>
+          <p class="login-note">凭据只保存在本机，不会上传到任何服务器。</p>
+        </div>
+        <div class="login-card">
+          <h2>选择账号进入</h2>
+          <p class="hint">从本机已登录的 WorkBuddy 账号中选择，或者以游客身份进入（仅第三方模型可用）。</p>
+          <div id="login-accounts" class="account-list"></div>
+          <div class="login-actions">
+            <button class="btn ghost" id="login-refresh"><svg class="ic"><use href="#i-refresh"/></svg>刷新账号列表</button>
+            <button class="btn ghost" id="login-guest"><svg class="ic"><use href="#i-user"/></svg>以游客身份进入</button>
+          </div>
+          <p class="hint err" id="login-error" hidden></p>
+        </div>
+      </div>
+    </div>
+
+    <!-- 主应用 -->
+    <div id="app-view" class="app" hidden>
+      <aside class="sidebar" id="sidebar">
+        <div class="side-brand">
+          <img class="logo logo-light" src="/assets/img/logo_horizontal_dark.png" alt="Octop" />
+          <img class="logo logo-dark" src="/assets/img/logo_horizontal_white.png" alt="Octop" />
+          <img class="logo-mark logo-mark-only" src="/assets/img/logo_mark.svg" alt="Octop" />
+          <span class="tag">个人版</span>
+        </div>
+
+        <div class="side-actions">
+          <button class="btn primary new-chat" id="new-chat" title="新对话 (Ctrl+N)">
+            <svg class="ic"><use href="#i-plus"/></svg><span>新对话</span>
+          </button>
+          <div class="side-search">
+            <svg class="ic"><use href="#i-search"/></svg>
+            <input id="session-search" type="text" placeholder="搜索会话 (Ctrl+K)" autocomplete="off" spellcheck="false" />
+            <button class="search-clear" id="session-search-clear" type="button" title="清除搜索" hidden><svg class="ic"><use href="#i-x"/></svg></button>
+          </div>
+        </div>
+
+        <nav class="side-nav" aria-label="主导航">
+          <div class="side-primary">
+            <button class="side-item active" data-view="chat" title="对话" aria-current="page"><svg class="ic"><use href="#i-chat"/></svg><span class="side-label">对话</span></button>
+            <button class="side-item" data-view="skills" title="技能"><svg class="ic"><use href="#i-package"/></svg><span class="side-label">技能</span></button>
+            <button class="side-item" data-view="knowledge" title="知识库"><svg class="ic"><use href="#i-book"/></svg><span class="side-label">知识库</span></button>
+            <button class="side-item" data-view="experts" title="专家"><svg class="ic"><use href="#i-user"/></svg><span class="side-label">专家</span></button>
+            <button class="side-item" data-view="tasks" title="定时任务"><svg class="ic"><use href="#i-clock"/></svg><span class="side-label">定时任务</span></button>
+            <button class="side-item" data-view="connectors" title="连接器"><svg class="ic"><use href="#i-link"/></svg><span class="side-label">连接器</span></button>
+          </div>
+          <div class="side-more" id="side-more">
+            <button class="side-more-toggle" id="side-more-toggle" type="button" aria-expanded="false" aria-controls="side-more-panel" title="更多功能">
+              <svg class="ic"><use href="#i-more"/></svg>
+              <span class="side-label">更多功能</span>
+              <svg class="ic more-chev"><use href="#i-chev-down"/></svg>
+            </button>
+            <div class="side-more-panel" id="side-more-panel" hidden>
+              <button class="side-item" data-view="memory" title="记忆"><svg class="ic"><use href="#i-brain"/></svg><span class="side-label">记忆</span></button>
+              <button class="side-item" data-view="slash" title="快捷命令"><svg class="ic"><use href="#i-wand"/></svg><span class="side-label">快捷命令</span></button>
+              <button class="side-item" data-view="providers" title="第三方模型"><svg class="ic"><use href="#i-plug"/></svg><span class="side-label">第三方模型</span></button>
+              <button class="side-item" data-view="account" title="账号管理"><svg class="ic"><use href="#i-key"/></svg><span class="side-label">账号管理</span></button>
+              <button class="side-item" data-view="local" title="本地设置"><svg class="ic"><use href="#i-file"/></svg><span class="side-label">本地设置</span></button>
+            </div>
+          </div>
+        </nav>
+
+        <section class="side-sessions" aria-label="最近对话">
+          <div class="side-sessions-head">
+            <span class="side-group-title">最近对话</span>
+            <span class="side-count" id="session-count"></span>
+          </div>
+          <div class="session-list" id="session-list" role="list"></div>
+        </section>
+
+        <div class="side-foot">
+          <button class="who" id="account-trigger" type="button" title="查看积分与账号" aria-haspopup="dialog" aria-expanded="false">
+            <span class="avatar-sm" id="account-avatar">O</span>
+            <span class="who-text">
+              <span class="who-name" id="account-label">未登录</span>
+              <span class="who-sub" id="account-credit">—</span>
+            </span>
+            <svg class="ic who-chev"><use href="#i-chev-down"/></svg>
+          </button>
+          <div class="side-foot-actions">
+            <button class="icon-btn" id="side-settings-btn" title="设置 (Ctrl+,)"><svg class="ic"><use href="#i-settings"/></svg></button>
+            <button class="icon-btn" id="logout-btn" title="退出登录"><svg class="ic"><use href="#i-logout"/></svg></button>
+          </div>
+        </div>
+      </aside>
+
+      <main class="main">
+        <header class="topbar">
+          <button class="icon-btn" id="sidebar-toggle" title="折叠侧栏 (Ctrl+B)"><svg class="ic"><use href="#i-panel"/></svg></button>
+          <div class="top-title-wrap">
+            <div class="top-title" id="view-title">对话</div>
+            <div class="top-sub" id="chat-sub">选择模型后开始对话</div>
+          </div>
+          <div class="top-actions">
+            <button class="icon-btn top-only-chat" id="export-chat-btn" title="导出当前会话为 Markdown"><svg class="ic"><use href="#i-download"/></svg></button>
+            <button class="icon-btn top-only-chat" id="share-chat-btn" title="分享当前会话"><svg class="ic"><use href="#i-share"/></svg></button>
+            <button class="icon-btn" id="theme-btn" title="切换主题"><svg class="ic"><use href="#i-sun"/></svg></button>
+            <button class="icon-btn" id="settings-btn" title="设置 (Ctrl+,)"><svg class="ic"><use href="#i-settings"/></svg></button>
+          </div>
+        </header>
+
+        <!-- 对话视图 -->
+        <section class="view active" id="view-chat">
+          <div class="chat-scroll" id="chat-scroll">
+            <div class="messages" id="messages"></div>
+          </div>
+          <div class="composer-wrap">
+            <div class="composer" id="composer">
+              <div class="slash-pop" id="slash-pop" hidden role="listbox" aria-label="斜杠命令补全"></div>
+              <div class="attach-row" id="attach-row" hidden></div>
+              <textarea id="prompt" class="composer-input" rows="1" placeholder="给 Octop 发送消息…" spellcheck="false"></textarea>
+              <div class="composer-tools">
+                <button class="pill-btn model-pill" id="model-btn" type="button" title="选择模型">
+                  <img class="model-ic" id="model-btn-icon" alt="" hidden />
+                  <span id="model-btn-label">选择模型</span>
+                  <svg class="ic chev"><use href="#i-chev-down"/></svg>
+                </button>
+                <button class="pill-btn expert-pill" id="expert-btn" type="button" title="选择专家">
+                  <span class="expert-pill-ic" id="expert-btn-icon">🎭</span>
+                  <span id="expert-btn-label">专家</span>
+                  <svg class="ic chev"><use href="#i-chev-down"/></svg>
+                </button>
+                <button class="pill-btn reasoning-btn" id="reasoning-btn" type="button" title="思考模式与思考强度" hidden>
+                  <svg class="ic"><use href="#i-brain"/></svg>
+                  <span id="reasoning-btn-label">思考 · 自动</span>
+                </button>
+                <button class="icon-btn" id="attach-btn" type="button" title="添加文本文件作为上下文"><svg class="ic"><use href="#i-paperclip"/></svg></button>
+                <button class="icon-btn" id="mic-btn" type="button" title="语音输入：点击开始，再点停止"><svg class="ic"><use href="#i-mic"/></svg></button>
+                <span class="spacer"></span>
+                <button class="ctx-btn" id="ctx-btn" type="button" title="上下文占用">
+                  <svg class="ctx-ring" viewBox="0 0 32 32" aria-hidden="true">
+                    <circle class="ctx-track" cx="16" cy="16" r="13" fill="none" stroke-width="3"></circle>
+                    <circle class="ctx-progress" id="ctx-progress" cx="16" cy="16" r="13" fill="none" stroke-width="3" stroke-linecap="round" transform="rotate(-90 16 16)"></circle>
+                  </svg>
+                  <span id="ctx-pct">0%</span>
+                </button>
+                <span class="char-count" id="char-count"></span>
+                <select class="assist-kind" id="assist-kind" title="AI 文本处理类型">
+                  <option value="chat.prompt">润色提示词</option>
+                  <option value="continue">续写</option>
+                  <option value="rewrite">改写</option>
+                  <option value="summary">摘要</option>
+                </select>
+                <button class="icon-btn" id="polish-btn" type="button" title="AI 文本处理（增强）：润色 / 续写 / 改写 / 摘要"><svg class="ic"><use href="#i-wand"/></svg></button>
+                <button class="btn ghost small" id="stop-btn" type="button" hidden><svg class="ic"><use href="#i-stop"/></svg>停止</button>
+                <button class="send-btn" id="send-btn" type="button" title="发送"><svg class="ic"><use href="#i-send"/></svg></button>
+              </div>
+            </div>
+            <div class="composer-hint" id="composer-hint">内容由 AI 生成，请仔细甄别 · Enter 发送 · Shift+Enter 换行</div>
+            <input type="file" id="attach-file" multiple hidden
+              accept=".txt,.md,.markdown,.json,.jsonl,.csv,.tsv,.js,.mjs,.cjs,.ts,.tsx,.jsx,.py,.rb,.go,.rs,.java,.c,.h,.cpp,.hpp,.css,.scss,.html,.htm,.xml,.yml,.yaml,.toml,.ini,.log,.sql,.sh,.bat,.ps1,text/*,image/png,image/jpeg,image/gif,image/webp,image/bmp" />
+          </div>
+          <div class="drop-mask" id="drop-mask" hidden>
+            <div class="drop-box"><svg class="ic"><use href="#i-paperclip"/></svg><span>松开以添加文本文件</span></div>
+          </div>
+        </section>
+
+        <!-- 账号管理 -->
+        <section class="view" id="view-account">
+          <div class="view-body">
+            <div class="card">
+              <div class="card-head"><h2>切换账号</h2></div>
+              <p class="hint">更换当前使用的本机 WorkBuddy 账号，切换后会话按账号隔离保存。</p>
+              <div id="account-list" class="account-list"></div>
+            </div>
+            <div class="card" id="acct-file-card">
+              <div class="card-head"><h2>账号文件导入 / 导出</h2></div>
+              <p class="hint" id="acct-file-hint">导出会生成含登录凭据的 JSON 备份文件（等同密码，仅本机妥善保存）；导入会把备份里的账号合并进本机账号库，重复的自动跳过。</p>
+              <div class="row">
+                <button class="btn" id="acct-export-btn"><svg class="ic"><use href="#i-download"/></svg>导出账号文件</button>
+                <button class="btn ghost" id="acct-import-btn"><svg class="ic"><use href="#i-file"/></svg>导入账号文件</button>
+                <input type="file" id="acct-import-file" accept=".json,application/json" hidden />
+              </div>
+              <pre id="acct-file-result" class="output" hidden></pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- 第三方模型 -->
+        <section class="view" id="view-providers">
+          <div class="view-body">
+            <div class="card">
+              <div class="card-head"><h2 id="provider-form-title">添加模型接口</h2></div>
+              <p class="hint">支持 OpenAI 兼容接口与 Anthropic 协议，添加后即可在对话的模型选择器中使用。</p>
+              <div class="form-grid">
+                <label>名称 <input class="input" id="p-name" placeholder="例如 my-openai" /></label>
+                <label>协议 <select class="input" id="p-kind"><option value="openai">OpenAI 兼容</option><option value="anthropic">Anthropic</option></select></label>
+                <label class="wide">Base URL <input class="input" id="p-base" placeholder="https://api.example.com/v1" /></label>
+                <label class="wide">API Key <input class="input" id="p-key" type="password" placeholder="sk-..." autocomplete="off" /></label>
+                <label class="wide">模型 ID（逗号分隔，可留空后拉取） <input class="input" id="p-models" placeholder="gpt-4o, gpt-4o-mini" /></label>
+                <label>模型出厂上下文窗口 tokens（可选，登记该接口下模型的标称值） <input class="input" id="p-context" type="number" min="1000" step="1000" placeholder="例如 128000，留空按默认 128K" /></label>
+                <label class="wide">额外请求头（JSON，可留空） <input class="input" id="p-headers" placeholder='{"X-Custom": "value"}' /></label>
+              </div>
+              <div class="row">
+                <button class="btn primary" id="provider-add-btn">添加</button>
+                <button class="btn ghost" id="provider-cancel-btn" hidden>取消编辑</button>
+                <span class="hint inline" id="provider-edit-hint" hidden>正在编辑：API Key 留空表示保持原值</span>
+              </div>
+              <pre id="provider-add-result" class="output" hidden></pre>
+            </div>
+            <div id="ollama-card-slot" hidden></div>
+            <div class="card" id="ollama-card">
+              <div class="card-head">
+                <h2>已配置接口</h2>
+                <div class="row">
+                  <button class="btn ghost small" id="ollama-detect-btn" type="button"><svg class="ic"><use href="#i-refresh"/></svg>探测本机 Ollama</button>
+                  <button class="btn ghost small" id="providers-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button>
+                </div>
+              </div>
+              <div id="ollama-result" class="ollama-result" hidden></div>
+              <div id="provider-list" class="list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 技能 -->
+        <section class="view" id="view-skills">
+          <div class="view-body">
+            <div class="view-tabs" role="tablist" aria-label="技能">
+              <button class="seg-btn active" type="button" role="tab" id="skill-tab-mine" data-skill-tab="mine" aria-selected="true">我的技能</button>
+              <button class="seg-btn" type="button" role="tab" id="skill-tab-market" data-skill-tab="market" aria-selected="false">技能市场</button>
+            </div>
+            <div class="pane" id="skill-pane-mine">
+            <div class="card">
+              <div class="card-head">
+                <h2>技能</h2>
+                <div class="row">
+                  <button class="btn ghost small" id="skills-refresh"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button>
+                  <button class="btn ghost small" id="skills-enable-all" type="button">全部启用</button>
+                  <button class="btn ghost small" id="skills-disable-all" type="button">全部停用</button>
+                  <button class="btn ghost small" id="skill-import-btn"><svg class="ic"><use href="#i-upload"/></svg>导入技能包</button>
+                  <button class="btn primary small" id="skill-new-btn"><svg class="ic"><use href="#i-plus"/></svg>新建技能</button>
+                </div>
+              </div>
+              <p class="hint">技能遵循 <code>SKILL.md</code>（YAML frontmatter + Markdown 指令，可附带 <code>scripts/</code>、<code>references/</code> 等文件），保存在本机 <code>~/.octop/skills/&lt;slug&gt;/</code>。已启用的技能会自动注入对话系统提示词；导入与导出的 ZIP 可与原版 Octop / WorkBuddy 技能包互通。</p>
+              <div id="skill-list" class="skill-grid"></div>
+            </div>
+            </div>
+            <div class="pane" id="skill-pane-market" hidden>
+              <div class="card">
+                <div class="card-head">
+                  <h2>技能市场</h2>
+                  <div class="row">
+                    <button class="btn ghost small" id="skill-market-source-btn" type="button"><svg class="ic"><use href="#i-settings"/></svg>市场源</button>
+                    <button class="btn ghost small" id="skill-market-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button>
+                  </div>
+                </div>
+                <p class="hint">对接 SkillHub 技能市场协议（搜索、榜单与下载安装），默认源 <code>https://api.skillhub.cn</code>，可在「市场源」改为内网自建市场。远程不可用时自动展示内置精选技能；安装后的技能进入「我的技能」，可照常启停与注入对话。</p>
+                <div class="market-toolbar">
+                  <div class="market-search">
+                    <svg class="ic"><use href="#i-search"/></svg>
+                    <input id="skill-market-search" type="text" placeholder="搜索技能，例如 excel、周报、翻译…" autocomplete="off" spellcheck="false" />
+                  </div>
+                  <button class="btn ghost small" id="skill-market-search-btn" type="button">搜索</button>
+                  <div class="market-tabs" id="skill-market-tabs">
+                    <button class="seg-btn active" data-skill-section="recommended" type="button">推荐</button>
+                    <button class="seg-btn" data-skill-section="hot" type="button">热门</button>
+                    <button class="seg-btn" data-skill-section="featured" type="button">精选</button>
+                    <button class="seg-btn" data-skill-section="newest" type="button">最新</button>
+                    <button class="seg-btn" data-skill-section="trending" type="button">上升</button>
+                    <button class="seg-btn" data-skill-section="paid" type="button">付费</button>
+                  </div>
+                </div>
+                <p class="hint inline" id="skill-market-msg"></p>
+                <div id="skill-market-list" class="mk-grid"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 记忆 -->
+        <section class="view" id="view-memory">
+          <div class="view-body">
+            <div class="card">
+              <div class="card-head">
+                <h2>长期记忆</h2>
+                <label class="check-inline"><input type="checkbox" id="memory-enabled" /> <span>对话时注入相关记忆</span></label>
+              </div>
+              <p class="hint">记忆仅保存在本机 <code>~/.octop/memory.json</code>。发送消息时按关键词相关性匹配最多 5 条写入系统提示词（与当前问题无关且记忆超过 5 条时不注入）；关闭开关后完全不注入，不会修改或上传记忆内容。</p>
+            </div>
+            <div class="card">
+              <div class="card-head"><h2 id="memory-form-title">添加记忆</h2></div>
+              <textarea id="memory-text" class="input" rows="3" placeholder="例如：我在做一个 Rust + Electron 桌面项目，UI 偏好深色主题…"></textarea>
+              <div class="row">
+                <input id="memory-tags" class="input" type="text" placeholder="标签，用逗号分隔（可选，最多 10 个）" autocomplete="off" />
+              </div>
+              <div class="row">
+                <button class="btn primary" id="memory-save-btn" type="button">添加</button>
+                <button class="btn ghost" id="memory-cancel-btn" type="button" hidden>取消编辑</button>
+                <span class="hint inline" id="memory-msg"></span>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head"><h2>记忆列表</h2><span class="hint inline" id="memory-count"></span></div>
+              <div id="memory-list" class="memory-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 快捷命令 -->
+        <section class="view" id="view-slash">
+          <div class="view-body">
+            <div class="card">
+              <div class="card-head"><h2>自定义命令</h2></div>
+              <p class="hint">在对话输入框键入 <code>/</code> 触发补全。模板支持 <code>{{args}}</code> 占位符：例如模板「请审查以下代码：\n{{args}}」，输入 <code>/review let x = 1</code> 会展开为完整消息；没有占位符时参数会追加在模板末尾。保存于本机 <code>~/.octop/slash-commands.json</code>。</p>
+              <div class="row">
+                <input id="slash-slug" class="input" placeholder="命令名（如 review，不含 /）" autocomplete="off" spellcheck="false" />
+                <input id="slash-name" class="input" placeholder="显示名称（如 代码审查）" autocomplete="off" />
+              </div>
+              <input id="slash-desc" class="input" placeholder="一句话说明（可选）" autocomplete="off" />
+              <textarea id="slash-template" class="input" rows="4" placeholder="模板内容，支持 {{args}} 占位符"></textarea>
+              <div class="row">
+                <button class="btn primary" id="slash-save-btn" type="button">添加命令</button>
+                <button class="btn ghost" id="slash-cancel-btn" type="button" hidden>取消编辑</button>
+                <span class="hint inline" id="slash-msg"></span>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head"><h2>已保存命令</h2><span class="hint inline" id="slash-count"></span></div>
+              <div id="slash-list" class="slash-list"></div>
+            </div>
+            <div class="card">
+              <div class="card-head"><h2>内置命令</h2></div>
+              <div id="slash-builtin" class="slash-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 知识库 -->
+        <section class="view" id="view-knowledge">
+          <div class="view-body">
+            <div class="view-tabs" role="tablist" aria-label="知识库">
+              <button class="seg-btn active" type="button" role="tab" id="kb-tab-mine" data-kb-tab="mine" aria-selected="true">我的知识库</button>
+              <button class="seg-btn" type="button" role="tab" id="kb-tab-market" data-kb-tab="market" aria-selected="false">知识库市场</button>
+            </div>
+            <div class="pane" id="kb-pane-mine">
+            <div class="card">
+              <div class="card-head">
+                <h2>知识库</h2>
+                <label class="check-inline"><input type="checkbox" id="knowledge-enabled" /> <span>对话时检索知识库</span></label>
+              </div>
+              <p class="hint">文档保存在本机 <code>~/.octop/knowledge/</code>。发送消息时按关键词相关性从启用知识库中检索最相关的片段（最多 5 段、约 4000 字）注入系统提示词；单个知识库最多 200 篇、每篇最多 20 万字符，适合放产品文档、笔记、FAQ 等文本资料。</p>
+              <div class="row">
+                <input id="kb-name" class="input" placeholder="知识库名称（如 产品文档）" autocomplete="off" />
+                <input id="kb-desc" class="input" placeholder="说明（可选）" autocomplete="off" />
+                <button class="btn primary" id="kb-create-btn" type="button">新建知识库</button>
+              </div>
+              <div id="kb-list" class="kb-list"></div>
+            </div>
+            <div class="card" id="kb-detail-card" hidden>
+              <div class="card-head">
+                <h2 id="kb-detail-title">文档</h2>
+                <span class="hint inline" id="kb-detail-meta"></span>
+              </div>
+              <div class="row">
+                <input id="kb-doc-name" class="input" placeholder="文档名称（如 常见问题.md）" autocomplete="off" />
+                <label class="btn ghost small file-btn">上传文本文件<input type="file" id="kb-doc-file" accept=".txt,.md,.markdown,.json,.csv,text/*" hidden /></label>
+              </div>
+              <textarea id="kb-doc-text" class="input" rows="5" placeholder="粘贴文档内容…"></textarea>
+              <div class="row">
+                <button class="btn primary" id="kb-doc-add-btn" type="button">添加到知识库</button>
+                <button class="btn ghost small" id="kb-doc-import-btn" type="button">批量导入</button>
+                <span class="hint inline" id="kb-msg"></span>
+              </div>
+              <div id="kb-docs" class="kb-docs"></div>
+            </div>
+            <div class="card">
+              <div class="card-head"><h2>检索测试</h2><span class="hint inline">不调用模型，只看会命中哪些片段</span></div>
+              <div class="row">
+                <input id="kb-search" class="input" placeholder="输入一个问题，例如：如何重置密码？" autocomplete="off" />
+                <button class="btn ghost" id="kb-search-btn" type="button">检索</button>
+              </div>
+              <div id="kb-hits" class="kb-hits"></div>
+            </div>
+            </div>
+            <div class="pane" id="kb-pane-market" hidden>
+              <div class="card">
+                <div class="card-head">
+                  <h2>调用 WorkBuddy</h2>
+                  <span class="hint inline">知识库市场中的官方能力入口</span>
+                </div>
+                <p class="hint">通过本机注册的 <code>workbuddy://</code> 协议直接拉起 WorkBuddy，继续在官方客户端中使用资料库 / 知识库能力；本机个人版知识库与 WorkBuddy 数据彼此独立，不会互相改写。</p>
+                <div class="row">
+                  <a class="btn primary" id="kb-call-workbuddy" href="workbuddy://knowledge" target="_blank" rel="noopener"><svg class="ic"><use href="#i-link"/></svg>调用 WorkBuddy</a>
+                  <button class="btn ghost small" id="kb-call-workbuddy-help" type="button">调用说明</button>
+                  <span class="hint inline" id="kb-call-msg"></span>
+                </div>
+              </div>
+              <div class="card">
+                <div class="card-head">
+                  <h2>知识库市场</h2>
+                  <span class="hint inline" id="kb-market-count"></span>
+                </div>
+                <p class="hint">安装后会在「我的知识库」中新建一个知识库并导入全部文档，随后即可在对话检索中生效。目录优先使用市场源设置的官方目录，远程不可用时自动回退到官方内置目录。</p>
+                <div class="market-toolbar">
+                  <div class="market-search">
+                    <svg class="ic"><use href="#i-search"/></svg>
+                    <input id="kb-market-search" type="text" placeholder="搜索知识库名称 / 简介 / 分类…" autocomplete="off" spellcheck="false" />
+                  </div>
+                  <button class="btn ghost small" id="kb-market-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>刷新目录</button>
+                  <button class="btn ghost small" id="kb-market-source-btn" type="button">市场源</button>
+                </div>
+                <label class="check-inline"><input type="checkbox" id="kb-market-overwrite" /> <span>覆盖同名知识库</span></label>
+                <p class="hint" id="kb-market-msg"></p>
+                <div id="kb-market-list" class="mk-grid"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 专家 -->
+        <section class="view" id="view-experts">
+          <div class="view-body">
+            <div class="view-tabs" role="tablist" aria-label="专家">
+              <button class="seg-btn active" type="button" role="tab" id="expert-tab-mine" data-expert-tab="mine" aria-selected="true">我的专家</button>
+              <button class="seg-btn" type="button" role="tab" id="expert-tab-market" data-expert-tab="market" aria-selected="false">专家市场</button>
+            </div>
+            <div class="pane" id="expert-pane-mine">
+            <div class="card">
+              <div class="card-head">
+                <h2 id="expert-form-title">添加专家</h2>
+                <button class="btn ghost small" id="expert-import-btn" type="button"><svg class="ic"><use href="#i-upload"/></svg>导入专家 JSON</button>
+              </div>
+              <p class="hint">专家是一组可复用的系统提示词与可选的温度 / 模型偏好。在对话输入区选择专家后，发送消息时会自动把专家提示词与设置中的系统提示词合并注入。模板里的 MBTI 16 型人格可直接在对话选择器中使用，也可以一键添加为自定义专家后修改。</p>
+              <div class="row">
+                <input id="expert-name" class="input" placeholder="名称（如 代码审查）" autocomplete="off" />
+                <input id="expert-icon" class="input narrow-input" placeholder="图标（emoji）" maxlength="4" autocomplete="off" />
+              </div>
+              <input id="expert-desc" class="input" placeholder="一句话说明（可选）" autocomplete="off" />
+              <textarea id="expert-prompt" class="input" rows="4" placeholder="系统提示词：定义这个专家的角色、风格与输出要求"></textarea>
+              <div class="row">
+                <input id="expert-model" class="input" placeholder="默认模型（可选，如 official/deep-model 或 provider/model）" autocomplete="off" />
+                <input id="expert-temp" class="input narrow-input" type="number" min="0" max="2" step="0.1" placeholder="温度" />
+                <button class="btn primary" id="expert-save-btn" type="button">添加专家</button>
+                <button class="btn ghost" id="expert-cancel-btn" type="button" hidden>取消编辑</button>
+                <span class="hint inline" id="expert-msg"></span>
+              </div>
+              <input type="file" id="expert-import-file" accept=".json,application/json" hidden />
+            </div>
+            <div class="card">
+              <div class="card-head"><h2>已保存专家</h2><span class="hint inline" id="expert-count"></span></div>
+              <div id="expert-list" class="expert-list"></div>
+            </div>
+            <div class="card">
+              <div class="card-head">
+                <h2>模板库</h2>
+                <div class="row">
+                  <button class="btn ghost small active" id="tpl-tab-general" type="button">通用角色</button>
+                  <button class="btn ghost small" id="tpl-tab-mbti" type="button">MBTI 16 型</button>
+                </div>
+              </div>
+              <div id="expert-templates" class="expert-tpl-grid"></div>
+            </div>
+            </div>
+            <div class="pane" id="expert-pane-market" hidden>
+              <div class="card">
+                <div class="card-head">
+                  <h2>专家市场</h2>
+                  <div class="row">
+                    <button class="btn ghost small" id="expert-market-source-btn" type="button"><svg class="ic"><use href="#i-settings"/></svg>市场源</button>
+                    <button class="btn ghost small" id="expert-market-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button>
+                  </div>
+                </div>
+                <p class="hint">读取原版专家市场目录（<code>/api/market/experts</code>）并支持安装专家压缩包（<code>manifest.json</code> + 人格 Markdown），同时内置一组离线可用的精选专家。安装后转换为本地专家，自动带出系统提示词与图标，可在「我的专家」和对话输入区选择。</p>
+                <div class="market-toolbar">
+                  <div class="market-search">
+                    <svg class="ic"><use href="#i-search"/></svg>
+                    <input id="expert-market-search" type="text" placeholder="搜索专家名称或简介…" autocomplete="off" spellcheck="false" />
+                  </div>
+                  <button class="btn ghost small" id="expert-market-search-btn" type="button">搜索</button>
+                  <select class="input narrow-input" id="expert-market-scene" aria-label="按场景筛选">
+                    <option value="">全部场景</option>
+                    <option value="content-creation">内容创作</option>
+                    <option value="academic">学术科研</option>
+                    <option value="education">教育培训</option>
+                    <option value="tech">技术研发</option>
+                    <option value="finance">金融财务</option>
+                    <option value="hr">人力资源</option>
+                    <option value="healthcare">医疗健康</option>
+                    <option value="design">设计创意</option>
+                    <option value="ecommerce">电商运营</option>
+                    <option value="legal">法律合规</option>
+                    <option value="lifestyle">生活方式</option>
+                    <option value="marketing">市场营销</option>
+                    <option value="media">媒体传播</option>
+                    <option value="mysticism">玄学命理</option>
+                  </select>
+                </div>
+                <p class="hint inline" id="expert-market-msg"></p>
+                <div id="expert-market-list" class="mk-grid"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 定时任务 -->
+        <section class="view" id="view-tasks">
+          <div class="view-body">
+            <div class="card">
+              <div class="card-head"><h2 id="task-form-title">新建定时任务</h2></div>
+              <p class="hint">到点后由本机 sidecar 自动调用所选模型执行提示词，结果保存在任务记录中（最近一次结果最多保留 4000 字）。应用需保持运行；任务提示词同样会注入启用的技能、记忆与知识库。每日任务按保存时的本机时区计算。</p>
+              <div class="row">
+                <input id="task-name" class="input" placeholder="任务名称（如 每日 AI 摘要）" autocomplete="off" />
+                <select class="input narrow-input" id="task-schedule-kind">
+                  <option value="interval">间隔</option>
+                  <option value="daily">每日</option>
+                </select>
+                <input id="task-minutes" class="input narrow-input" type="number" min="1" max="10080" value="60" title="间隔分钟数 (1-10080)" />
+                <input id="task-time" class="input narrow-input" type="time" value="09:00" hidden />
+              </div>
+              <div class="row">
+                <select class="input" id="task-model"></select>
+                <span class="hint inline">任务使用的模型</span>
+              </div>
+              <textarea id="task-prompt" class="input" rows="3" placeholder="要执行的任务提示词，例如：总结今天的 AI 行业要闻，列 5 条要点并注明来源"></textarea>
+              <div class="row">
+                <button class="btn primary" id="task-create-btn" type="button">创建任务</button>
+                <button class="btn ghost" id="task-cancel-btn" type="button" hidden>取消编辑</button>
+                <span class="hint inline" id="task-msg"></span>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head">
+                <h2>任务列表</h2>
+                <button class="btn ghost small" id="tasks-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button>
+              </div>
+              <div id="task-list" class="task-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 连接器 -->
+        <section class="view" id="view-connectors">
+          <div class="view-body">
+            <div class="view-tabs" role="tablist" aria-label="连接器">
+              <button class="seg-btn active" type="button" role="tab" id="conn-tab-mine" data-conn-tab="mine" aria-selected="true">我的连接器</button>
+              <button class="seg-btn" type="button" role="tab" id="conn-tab-market" data-conn-tab="market" aria-selected="false">连接器市场</button>
+            </div>
+            <div class="pane" id="conn-pane-mine">
+            <div class="card">
+              <div class="card-head">
+                <h2>连接器</h2>
+                <div class="row">
+                  <button class="btn ghost small" id="conn-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button>
+                  <button class="btn ghost small" id="conn-export-btn" type="button"><svg class="ic"><use href="#i-download"/></svg>导出 MCP 配置</button>
+                </div>
+              </div>
+              <p class="hint">内置连接器目录、从市场安装的连接器与自定义 MCP 服务。个人版本机保存启用状态与凭据（<code>~/.octop/connectors.json</code>，敏感字段不回显），自定义 HTTP MCP 可测试握手，并可导出通用 <code>mcpServers</code> 配置；OAuth 回调与聊天内工具调用尚未接入。</p>
+              <div class="market-toolbar">
+                <div class="market-search">
+                  <svg class="ic"><use href="#i-search"/></svg>
+                  <input id="conn-search" type="text" placeholder="搜索连接器…" autocomplete="off" spellcheck="false" />
+                </div>
+                <div class="market-tabs" id="conn-cats"></div>
+              </div>
+              <p class="hint inline" id="conn-msg"></p>
+              <div id="conn-list" class="conn-grid"></div>
+            </div>
+            <div class="card" id="custom-conn-card">
+              <div class="card-head">
+                <h2 id="custom-conn-title">添加自定义 MCP</h2>
+                <span class="hint inline" id="custom-conn-count"></span>
+              </div>
+              <p class="hint">自定义 MCP 支持 HTTP（Streamable HTTP / SSE 地址）与 stdio（本机命令）两种方式；请求头与环境变量每行一条 <code>KEY=VALUE</code>，敏感字段已保存时显示 <code>********</code>，原样保存即可保持不变。</p>
+              <div class="row">
+                <input class="input" id="cc-name" placeholder="名称（如 本地文件系统）" autocomplete="off" />
+                <select class="input narrow-input" id="cc-transport" aria-label="传输方式">
+                  <option value="http">HTTP</option>
+                  <option value="stdio">stdio</option>
+                </select>
+              </div>
+              <div id="cc-http-fields">
+                <input class="input" id="cc-url" placeholder="MCP 地址（https://…/mcp）" autocomplete="off" spellcheck="false" />
+                <textarea class="input" id="cc-headers" rows="2" placeholder="请求头（每行 KEY=VALUE 或 Name: Value，可选，如 Authorization=Bearer …）"></textarea>
+              </div>
+              <div id="cc-stdio-fields" hidden>
+                <input class="input" id="cc-command" placeholder="启动命令（如 npx / uvx / python）" autocomplete="off" spellcheck="false" />
+                <textarea class="input" id="cc-args" rows="2" placeholder="参数（每行一个，可选）"></textarea>
+                <textarea class="input" id="cc-env" rows="2" placeholder="环境变量（每行 KEY=VALUE，可选）"></textarea>
+              </div>
+              <input class="input" id="cc-note" placeholder="备注（可选）" autocomplete="off" />
+              <div class="row">
+                <label class="check-inline"><input type="checkbox" id="cc-enabled-cb" checked /> <span>启用</span></label>
+                <button class="btn primary" id="cc-save-btn" type="button">添加连接器</button>
+                <button class="btn ghost" id="cc-cancel-btn" type="button" hidden>取消编辑</button>
+                <span class="hint inline" id="cc-msg"></span>
+              </div>
+              <div id="custom-conn-list" class="conn-custom-list"></div>
+            </div>
+            </div>
+            <div class="pane" id="conn-pane-market" hidden>
+              <div class="card">
+                <div class="card-head">
+                  <h2>连接器市场</h2>
+                  <div class="row">
+                    <button class="btn ghost small" id="conn-market-source-btn" type="button"><svg class="ic"><use href="#i-link"/></svg>市场源</button>
+                    <button class="btn ghost small" id="conn-market-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button>
+                  </div>
+                </div>
+                <p class="hint">默认使用官方内置连接器目录（随安装包提供，离线可用，无需联网）。可在「市场源」切换到他人的连接器市场：填写源站即可请求其 <code>/api/market/connectors</code>，也可直接填写目录 JSON 地址（支持 <code>connectors</code>、<code>items</code> 或 <code>data.items</code> 数组）。第三方连接的安装、配置与卸载都在本机完成。</p>
+                <div class="market-toolbar">
+                  <div class="market-search">
+                    <svg class="ic"><use href="#i-search"/></svg>
+                    <input id="conn-market-search" type="text" placeholder="搜索连接器市场…" autocomplete="off" spellcheck="false" />
+                  </div>
+                  <div class="market-tabs" id="conn-market-cats"></div>
+                </div>
+                <p class="hint inline" id="conn-market-msg"></p>
+                <div id="conn-market-list" class="mk-grid"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 本地设置 -->
+        <section class="view" id="view-local">
+          <div class="view-body">
+            <div id="local-info-card-slot" hidden></div>
+            <div id="wb-transfer-card-slot" hidden></div>
+            <div class="card" id="local-info-card">
+              <div class="card-head">
+                <h2>本机信息</h2>
+                <button class="btn ghost small" id="local-refresh"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button>
+              </div>
+              <div id="local-info" class="kv-grid"></div>
+              <pre id="local-output" class="output"></pre>
+            </div>
+            <div class="card" id="wb-transfer-card">
+              <div class="card-head">
+                <h2>从 WorkBuddy 转移对话</h2>
+                <button class="btn primary small" id="local-wb-btn"><svg class="ic"><use href="#i-download"/></svg>选择会话并转移</button>
+              </div>
+              <p class="hint">读取本机 <code>~/.workbuddy/workbuddy.db</code> 的会话列表和 <code>~/.workbuddy/projects/*/*.jsonl</code> 的对话正文，转换为本客户端的会话并写入当前账号的本地会话存储（按账号隔离，最多保留 30 个会话 / 200 条消息）。只读访问，不会修改或删除 WorkBuddy 的原始数据；已转移的会话按 <code>wb:&lt;会话 id&gt;</code> 自动去重。</p>
+            </div>
+            <div id="backup-card-slot" hidden></div>
+            <div class="card" id="backup-card">
+              <div class="card-head">
+                <h2>备份与恢复</h2>
+                <div class="row">
+                  <button class="btn ghost small" id="backup-export-btn" type="button"><svg class="ic"><use href="#i-download"/></svg>导出备份</button>
+                  <label class="btn ghost small file-btn">恢复备份<input type="file" id="backup-import-file" accept=".zip,application/zip" hidden /></label>
+                </div>
+              </div>
+              <p class="hint">备份为 ZIP，包含 <code>~/.octop</code> 下的记忆、快捷命令、专家、定时任务、知识库文档与技能。不包含账号令牌、第三方模型密钥与浏览器本地会话；恢复时用备份中的同名文件覆盖本机文件，不会删除备份中没有的数据。</p>
+              <p class="hint inline" id="backup-msg"></p>
+            </div>
+            <div id="usage-card-slot" hidden></div>
+            <div class="card" id="usage-card">
+              <div class="card-head">
+                <h2>本地用量统计</h2>
+                <div class="row">
+                  <button class="btn ghost small" id="usage-export-btn" type="button">导出 CSV</button>
+                  <button class="btn ghost small" id="usage-clear-btn" type="button"><svg class="ic"><use href="#i-trash"/></svg>清空统计</button>
+                </div>
+              </div>
+              <p class="hint">按当前账号在本机累计模型返回的 token 用量（每次对话完成时记录），仅保存在本机浏览器存储中，不同账号互不影响。</p>
+              <div id="usage-summary" class="credits-stats"></div>
+              <div id="usage-models" class="usage-models"></div>
+              <h3 class="card-subhead">按模型积分消耗（来自本机账户流水）</h3>
+              <div id="credit-usage-summary" class="credits-stats"></div>
+              <div id="credit-usage-models" class="usage-models"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- 模型选择弹层 -->
+    <div class="popover" id="model-popover" hidden>
+      <div class="popover-search">
+        <svg class="ic"><use href="#i-search"/></svg>
+        <input id="model-search" type="text" placeholder="搜索模型…" autocomplete="off" spellcheck="false" />
+      </div>
+      <div class="popover-list" id="model-list"></div>
+      <div class="popover-foot">
+        <button class="link-btn" id="models-refresh"><svg class="ic"><use href="#i-refresh"/></svg>刷新模型列表</button>
+        <button class="link-btn" id="model-popover-close">关闭</button>
+      </div>
+    </div>
+
+    <!-- 专家选择弹层 -->
+    <div class="popover" id="expert-popover" hidden>
+      <div class="popover-search">
+        <svg class="ic"><use href="#i-search"/></svg>
+        <input id="expert-search" type="text" placeholder="搜索专家或模板…" autocomplete="off" spellcheck="false" />
+      </div>
+      <div class="popover-list" id="expert-pop-list"></div>
+      <div class="popover-foot">
+        <button class="link-btn" id="expert-manage-btn"><svg class="ic"><use href="#i-settings"/></svg>管理专家</button>
+        <button class="link-btn" id="expert-pop-close">关闭</button>
+      </div>
+    </div>
+
+    <!-- 思考模式 / 思考强度弹层 -->
+    <div class="popover popover-plain" id="reasoning-popover" hidden>
+      <div id="reasoning-panel" class="reasoning-panel"></div>
+    </div>
+
+    <!-- 上下文使用弹层 -->
+    <div class="popover popover-plain" id="ctx-popover" hidden>
+      <div id="ctx-panel" class="ctx-panel"></div>
+    </div>
+
+    <!-- 模型简介（右键模型项） -->
+    <div class="popover popover-plain" id="model-info-popover" hidden>
+      <div id="model-info-panel" class="model-info-panel"></div>
+    </div>
+
+    <!-- 头像区积分弹层 -->
+    <div class="popover popover-plain credits-popover" id="credits-popover" hidden>
+      <div class="credits-head">
+        <div class="credits-head-text">
+          <div class="credits-title">账号与积分</div>
+          <div class="credits-account" id="credits-account"></div>
+        </div>
+        <button class="icon-btn" id="credits-btn" type="button" title="刷新积分"><svg class="ic"><use href="#i-refresh"/></svg></button>
+      </div>
+      <div class="credits-body">
+        <p class="hint err" id="gate-credits" hidden>游客模式下不可查询积分，请先登录 WorkBuddy 账号。</p>
+        <div id="credits-summary" class="credits-stats"></div>
+        <span class="hint inline" id="credits-time"></span>
+        <div id="credits-resources" class="credits-list"></div>
+        <pre id="credits-raw" class="output" hidden></pre>
+      </div>
+      <div class="credits-foot">
+        <button class="link-btn" id="credits-manage-btn" type="button">账号管理（切换 / 导入导出）</button>
+        <span style="flex:1"></span>
+        <button class="link-btn" id="credits-close-btn" type="button">关闭</button>
+      </div>
+    </div>
+
+    <!-- 设置弹窗 -->
+    <div class="modal-mask" id="settings-modal" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-label="设置">
+        <div class="modal-head">
+          <h2>设置</h2>
+          <button class="icon-btn" id="settings-close" title="关闭"><svg class="ic"><use href="#i-x"/></svg></button>
+        </div>
+        <div class="modal-body">
+          <div class="setting-group">
+            <div class="setting-title">功能中心 <span class="hint inline">点击以独立小窗打开</span></div>
+            <div class="feature-grid" id="feature-grid">
+              <button class="feature-item" type="button" data-feature="migration"><svg class="ic"><use href="#i-download"/></svg><span>技能迁移</span><small>WorkBuddy 技能与官方个性化配置</small></button>
+              <button class="feature-item" type="button" data-feature="prompt-enhance"><svg class="ic"><use href="#i-wand"/></svg><span>提示词增强模型</span><small>选择并配置增强用模型</small></button>
+              <button class="feature-item" type="button" data-feature="theme"><svg class="ic"><use href="#i-sun"/></svg><span>主题包</span><small>预设与自定义主题</small></button>
+              <button class="feature-item" type="button" data-feature="market-source"><svg class="ic"><use href="#i-settings"/></svg><span>市场源</span><small>官方源 / 第三方源切换</small></button>
+              <button class="feature-item" type="button" data-feature="installed"><svg class="ic"><use href="#i-package"/></svg><span>已安装市场项</span><small>版本检查与更新提示</small></button>
+              <button class="feature-item" type="button" data-feature="backup"><svg class="ic"><use href="#i-download"/></svg><span>备份与恢复</span><small>本地 ZIP 备份</small></button>
+              <button class="feature-item" type="button" data-feature="credit-accounts"><svg class="ic"><use href="#i-key"/></svg><span>模型积分账户</span><small>按模型绑定、消耗与余额</small></button>
+              <button class="feature-item" type="button" data-feature="mbti"><svg class="ic"><use href="#i-brain"/></svg><span>MBTI 人格测试</span><small>16 型人格与专家人格应用</small></button>
+              <button class="feature-item" type="button" data-feature="subagents"><svg class="ic"><use href="#i-user"/></svg><span>子代理库</span><small>内置专家按需安装为本地专家</small></button>
+              <button class="feature-item" type="button" data-feature="teams"><svg class="ic"><use href="#i-link"/></svg><span>专家团队</span><small>协调者 + 成员本地编排</small></button>
+              <button class="feature-item" type="button" data-feature="agentfiles"><svg class="ic"><use href="#i-file"/></svg><span>专家文件与工具</span><small>记忆 / 画像 / 心跳 / 工具开关</small></button>
+              <button class="feature-item" type="button" data-feature="workspace"><svg class="ic"><use href="#i-file"/></svg><span>专家工作区</span><small>文件树 / Git / 检查点回退</small></button>
+              <button class="feature-item" type="button" data-feature="integrations"><svg class="ic"><use href="#i-plug"/></svg><span>外部集成</span><small>语音 / 生图 / 通道 / 护栏 / 可观测</small></button>
+              <button class="feature-item" type="button" data-feature="plugins"><svg class="ic"><use href="#i-package"/></svg><span>插件市场</span><small>安装 / 启停 / 每专家插件开关</small></button>
+              <button class="feature-item" type="button" data-feature="skillpkgs"><svg class="ic"><use href="#i-wand"/></svg><span>技能包</span><small>分组 / kind 分类 / 按专家挂载</small></button>
+              <button class="feature-item" type="button" data-feature="expertbind"><svg class="ic"><use href="#i-link"/></svg><span>专家绑定</span><small>模型 / 通道 / 任务 / 技能包覆写</small></button>
+              <button class="feature-item" type="button" data-feature="teamjobs"><svg class="ic"><use href="#i-refresh"/></svg><span>团队任务</span><small>本地顺序执行与状态记录</small></button>
+              <button class="feature-item" type="button" data-feature="usage"><svg class="ic"><use href="#i-chart"/></svg><span>本地用量统计</span><small>token 用量与 CSV 导出</small></button>
+              <button class="feature-item" type="button" data-feature="localinfo"><svg class="ic"><use href="#i-info"/></svg><span>本机信息</span><small>偏好设置与本机能力</small></button>
+              <button class="feature-item" type="button" data-feature="wbtransfer"><svg class="ic"><use href="#i-download"/></svg><span>WorkBuddy 对话转移</span><small>导入既有会话</small></button>
+              <button class="feature-item" type="button" data-feature="ollama"><svg class="ic"><use href="#i-refresh"/></svg><span>Ollama 探测</span><small>接入本机模型</small></button>
+              <button class="feature-item" type="button" data-feature="data"><svg class="ic"><use href="#i-trash"/></svg><span>数据清理</span><small>清空会话记录</small></button>
+              <button class="feature-item" type="button" data-feature="shortcuts"><svg class="ic"><use href="#i-key"/></svg><span>快捷键</span><small>全局快捷操作</small></button>
+              <button class="feature-item" type="button" data-feature="mcp"><svg class="ic"><use href="#i-link"/></svg><span>MCP 工具</span><small>列出并调用连接器工具</small></button>
+            </div>
+          </div>
+          <div class="setting-group">
+            <div class="setting-title">外观</div>
+            <div class="seg" id="set-theme">
+              <button data-theme="system">跟随系统</button>
+              <button data-theme="light">浅色</button>
+              <button data-theme="dark">深色</button>
+            </div>
+          </div>
+          <div class="setting-group" id="set-theme-group">
+            <div class="setting-title">主题包</div>
+            <div class="theme-packs" id="theme-packs"></div>
+            <p class="hint">主题包只保存在本机浏览器。可导入 JSON：<code>{"name":"...","light":{"--brand":"#1f6f43",...},"dark":{...}}</code>，支持的变量如 <code>--bg-page</code>、<code>--bg-sidebar</code>、<code>--bg-secondary</code>、<code>--text-primary</code>、<code>--brand</code>、<code>--composer-bg</code>、<code>--user-bubble-bg</code>、<code>--sidebar-item-active-bg</code> 等。</p>
+            <div class="row">
+              <label class="btn ghost small file-btn">导入主题包<input type="file" id="theme-pack-file" accept=".json,application/json" hidden /></label>
+              <button class="btn ghost small" id="theme-pack-export-btn" type="button">导出当前主题包</button>
+              <span class="hint inline" id="theme-pack-msg"></span>
+            </div>
+          </div>
+          <div class="setting-group">
+            <div class="setting-title">对话</div>
+            <label class="setting-row">
+              <span>发送方式</span>
+              <select class="input small-input" id="set-send-key">
+                <option value="enter">Enter 发送 · Shift+Enter 换行</option>
+                <option value="ctrl">Ctrl+Enter 发送 · Enter 换行</option>
+              </select>
+            </label>
+            <label class="setting-col">
+              <span>系统提示词（只作用于之后的请求）</span>
+              <textarea class="input" id="set-system" rows="3" placeholder="例如：你是一名严谨的中文技术助理，回答尽量简洁。"></textarea>
+            </label>
+            <div class="setting-row two">
+              <label class="setting-col">
+                <span>温度 (temperature，留空用默认)</span>
+                <input class="input" id="set-temp" type="number" min="0" max="2" step="0.1" placeholder="默认" />
+              </label>
+              <label class="setting-col">
+                <span>最大输出 tokens（留空用默认）</span>
+                <input class="input" id="set-max" type="number" min="1" step="1" placeholder="默认" />
+              </label>
+            </div>
+            <p class="hint">上下文窗口仅使用所选模型出厂自带的配置，不支持自定义；可在输入框旁的上下文占用弹层查看。</p>
+          </div>
+          <div class="setting-group" id="set-data-group">
+            <div class="setting-title">数据</div>
+            <div class="row">
+              <button class="btn ghost small" id="set-clear-current">清空当前会话记录</button>
+              <button class="btn ghost small danger" id="set-clear-all">清空全部会话记录</button>
+            </div>
+            <p class="hint">会话仅保存在本机浏览器存储中，按账号 / 游客隔离。</p>
+          </div>
+          <div id="set-theme-group-slot" hidden></div>
+          <div id="set-data-group-slot" hidden></div>
+          <div class="setting-group">
+            <div class="setting-title">关于</div>
+            <p class="hint" id="about-text">Octop 个人版 1.15.0 · 本机回环服务</p>
+            <div class="row" id="about-update-row">
+              <button class="btn ghost small" id="about-check-update" type="button">检查更新</button>
+              <span class="hint inline" id="about-update-status">启动时与每 6 小时自动检查</span>
+            </div>
+            <p class="hint">快捷键：<code>Ctrl+N</code> 新对话 · <code>Ctrl+K</code> 搜索会话 · <code>Ctrl+B</code> 收起侧栏 · <code>Ctrl+,</code> 或 <code>Ctrl+/</code> 打开设置 · <code>Esc</code> 关闭弹窗</p>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn primary" id="settings-done">完成</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 分享会话 -->
+    <div class="modal-mask" id="share-modal" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-label="分享会话">
+        <div class="modal-head">
+          <h2>分享当前会话</h2>
+          <button class="icon-btn" id="share-close-btn" title="关闭"><svg class="ic"><use href="#i-x"/></svg></button>
+        </div>
+        <div class="modal-body">
+          <p class="hint">会话内容只在本机处理：复制文本可直接粘贴到聊天工具，或下载为 Markdown / HTML / JSON 文件分享给他人。</p>
+          <div class="row">
+            <button class="btn primary small" id="share-copy-btn" type="button">复制为纯文本</button>
+            <button class="btn ghost small" id="share-md-btn" type="button">下载 Markdown</button>
+            <button class="btn ghost small" id="share-html-btn" type="button">下载 HTML</button>
+            <button class="btn ghost small" id="share-json-btn" type="button">下载 JSON</button>
+          </div>
+          <textarea class="input share-preview" id="share-preview" rows="12" readonly></textarea>
+        </div>
+      </div>
+    </div>
+
+    <!-- 导入技能包 -->
+    <div class="modal-mask" id="skill-import-modal" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-label="导入技能包">
+        <div class="modal-head">
+          <h2>导入技能包</h2>
+          <button class="icon-btn" id="skill-import-close" title="关闭"><svg class="ic"><use href="#i-x"/></svg></button>
+        </div>
+        <div class="modal-body">
+          <p class="hint">支持包含一个或多个技能的 ZIP（每个技能目录含 <code>SKILL.md</code>，可附带 <code>scripts/</code>、<code>references/</code> 等子文件，也支持单一 <code>SKILL.md</code> 或外层目录包装）；也可以粘贴 GitHub 仓库 / 子目录 / 文件或直接 <code>.zip</code> / <code>SKILL.md</code> 链接。</p>
+          <div class="setting-group">
+            <div class="setting-title">方式一：上传 ZIP 文件</div>
+            <label class="setting-col"><span>技能包 ZIP（不超过 64 MB）</span><input type="file" id="skill-import-file" accept=".zip,application/zip" /></label>
+            <p class="hint inline" id="skill-import-file-name"></p>
+          </div>
+          <div class="setting-group">
+            <div class="setting-title">方式二：从链接导入</div>
+            <input class="input" id="skill-import-url" placeholder="https://github.com/owner/repo/tree/main/skills/my-skill 或 https://example.com/skill.zip" autocomplete="off" spellcheck="false" />
+          </div>
+          <label class="setting-row">
+            <span>同名技能已存在时覆盖</span>
+            <input type="checkbox" id="skill-import-overwrite" />
+          </label>
+          <p class="hint err" id="skill-import-error" hidden></p>
+        </div>
+        <div class="modal-foot">
+          <button class="btn ghost" id="skill-import-cancel">取消</button>
+          <button class="btn primary" id="skill-import-confirm">导入</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 技能详情 / 编辑 -->
+    <div class="modal-mask" id="skill-modal" hidden>
+      <div class="modal wide" role="dialog" aria-modal="true" aria-label="技能">
+        <div class="modal-head">
+          <h2 id="skill-modal-title">技能</h2>
+          <button class="icon-btn" id="skill-modal-close" title="关闭"><svg class="ic"><use href="#i-x"/></svg></button>
+        </div>
+        <div class="modal-body">
+          <div id="skill-modal-meta" class="skill-meta"></div>
+          <div class="form-grid" id="skill-form-grid">
+            <label>Slug（目录名，新建时可留空按名称生成）<input class="input" id="skill-slug" placeholder="my-skill" autocomplete="off" spellcheck="false" /></label>
+            <label id="skill-name-wrap">显示名称 <input class="input" id="skill-name" placeholder="例如：代码审查" /></label>
+            <label class="wide" id="skill-desc-wrap">描述（说明何时使用该技能）<input class="input" id="skill-desc" placeholder="描述技能用途与触发条件" /></label>
+          </div>
+          <label class="setting-col"><span id="skill-content-label">SKILL.md 正文（Markdown 指令）</span>
+            <textarea class="input skill-editor" id="skill-content" rows="16" placeholder="详细步骤、规则与输出格式…" spellcheck="false"></textarea>
+          </label>
+          <div id="skill-files-wrap" hidden>
+            <div class="setting-title">附带文件</div>
+            <div id="skill-files" class="skill-files"></div>
+          </div>
+          <div class="row" id="skill-modal-actions">
+            <button class="btn ghost small" id="skill-toggle-btn">停用</button>
+            <button class="btn ghost small" id="skill-export-btn"><svg class="ic"><use href="#i-download"/></svg>导出 ZIP</button>
+            <button class="btn ghost small danger" id="skill-delete-btn">删除</button>
+          </div>
+          <p class="hint err" id="skill-modal-error" hidden></p>
+        </div>
+        <div class="modal-foot">
+          <button class="btn ghost" id="skill-modal-cancel">取消</button>
+          <button class="btn primary" id="skill-save-btn">保存</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 配置连接器 -->
+    <div class="modal-mask" id="conn-modal" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-label="配置连接器">
+        <div class="modal-head">
+          <h2 id="conn-modal-title">配置连接器</h2>
+          <button class="icon-btn" id="conn-modal-close" title="关闭"><svg class="ic"><use href="#i-x"/></svg></button>
+        </div>
+        <div class="modal-body">
+          <p class="hint" id="conn-modal-desc"></p>
+          <p class="hint" id="conn-modal-hint"></p>
+          <div id="conn-modal-links" class="row"></div>
+          <div id="conn-modal-fields" class="form-grid"></div>
+          <label class="check-inline"><input type="checkbox" id="conn-modal-enabled" /> <span>启用此连接器</span></label>
+          <p class="hint err" id="conn-modal-msg" hidden></p>
+        </div>
+        <div class="modal-foot">
+          <button class="btn ghost" id="conn-clear-btn" type="button">清除凭据</button>
+          <span style="flex:1"></span>
+          <button class="btn ghost" id="conn-cancel-btn">取消</button>
+          <button class="btn primary" id="conn-save-btn">保存</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 市场源设置 -->
+    <div class="modal-mask" id="market-source-modal" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-label="市场源设置">
+        <div class="modal-head">
+          <h2>市场源设置</h2>
+          <button class="icon-btn" id="market-source-close" title="关闭"><svg class="ic"><use href="#i-x"/></svg></button>
+        </div>
+        <div class="modal-body">
+          <p class="hint">四个市场默认都使用官方源：技能市场为官方 SkillHub（<code>api.skillhub.cn</code>），专家市场为官方目录（<code>octop.cloud</code>）与下载源（<code>download.octop.cloud</code>），连接器市场为官方内置目录（随安装包提供），知识库市场为官方内置目录 + 可选远程目录。如需切换到他人的源，直接改写下面的地址即可：技能市场按 SkillHub 的搜索 / 榜单 / 下载接口对接；专家市场按 <code>/api/market/experts</code> 返回目录，只保留协议、主机和端口（路径会被忽略）；知识库市场会请求同一目录源的 <code>/api/market/knowledge</code>，不可用时自动回退内置目录；目录源留空表示关闭远程目录、仅用内置精选；连接器市场可填源站（请求其 <code>/api/market/connectors</code>）或完整目录 JSON 地址，留空恢复官方内置目录。</p>
+          <label>技能市场源 <input class="input" id="ms-skill" placeholder="https://api.skillhub.cn" autocomplete="off" spellcheck="false" /></label>
+          <label>专家 / 知识库目录源 <input class="input" id="ms-portal" placeholder="https://octop.cloud" autocomplete="off" spellcheck="false" /></label>
+          <label>专家包下载源 <input class="input" id="ms-download" placeholder="https://download.octop.cloud" autocomplete="off" spellcheck="false" /></label>
+          <label>连接器市场源 <input class="input" id="ms-connector" placeholder="留空使用官方内置目录；可填源站或目录 JSON 地址" autocomplete="off" spellcheck="false" /></label>
+          <p class="hint" id="ms-env"></p>
+          <p class="hint err" id="ms-msg" hidden></p>
+          <div class="card" style="margin-top:10px">
+            <div class="row"><strong>已安装的市场项目</strong><span class="hint inline" id="ms-installed-count"></span></div>
+            <div id="ms-installed" class="hint">打开弹窗时自动读取…</div>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn ghost" id="ms-reset-btn" type="button">恢复默认</button>
+          <span style="flex:1"></span>
+          <button class="btn ghost" id="ms-cancel-btn">取消</button>
+          <button class="btn primary" id="ms-save-btn">保存</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 从 WorkBuddy 转移对话 -->
+    <div class="modal-mask" id="wb-modal" hidden>
+      <div class="modal wide" role="dialog" aria-modal="true" aria-label="从 WorkBuddy 转移对话">
+        <div class="modal-head">
+          <h2>从 WorkBuddy 转移对话</h2>
+          <button class="icon-btn" id="wb-modal-close" title="关闭"><svg class="ic"><use href="#i-x"/></svg></button>
+        </div>
+        <div class="modal-body">
+          <p class="hint">选择要转移到当前客户端的本机 WorkBuddy 会话。转移过程只读 <code>~/.workbuddy</code>，不会修改 WorkBuddy 原始数据；已转移过的会话会自动标记并跳过。受本客户端存储限制，每条消息最多保留 16000 字，每个会话最多保留最近 200 条 / 24 万字。</p>
+          <div class="wb-toolbar">
+            <div class="wb-search">
+              <svg class="ic"><use href="#i-search"/></svg>
+              <input id="wb-search" type="text" placeholder="搜索会话标题 / 工作目录 / 模型…" autocomplete="off" spellcheck="false" />
+            </div>
+            <button class="btn ghost small" id="wb-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>刷新列表</button>
+            <button class="btn ghost small" id="wb-select-all" type="button">全选</button>
+            <button class="btn ghost small" id="wb-select-none" type="button">取消全选</button>
+          </div>
+          <p class="hint" id="wb-status"></p>
+          <div id="wb-list" class="wb-list"></div>
+          <p class="hint err" id="wb-error" hidden></p>
+        </div>
+        <div class="modal-foot">
+          <span class="hint inline" id="wb-selected-count">已选 0 个</span>
+          <span style="flex:1"></span>
+          <button class="btn ghost" id="wb-cancel" type="button">关闭</button>
+          <button class="btn primary" id="wb-import-btn" type="button" disabled>一键转移</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- MCP 工具列表 / 调用 -->
+    <div class="modal-mask" id="mcp-tools-modal" hidden>
+      <div class="modal wide" role="dialog" aria-modal="true" aria-label="MCP 工具">
+        <div class="modal-head">
+          <h2 id="mcp-tools-title">MCP 工具</h2>
+          <button class="icon-btn" id="mcp-tools-close" title="关闭"><svg class="ic"><use href="#i-x"/></svg></button>
+        </div>
+        <div class="modal-body">
+          <p class="hint">通过 <code>tools/list</code> 列出工具、<code>tools/call</code> 调用。可切换「本地专家」（进程内 MCP 网关）或「HTTP 连接器」（凭据复用本机配置，不下发浏览器）。</p>
+          <label>工具来源
+            <select class="input" id="mcp-tool-source">
+              <option value="agents">本地专家（进程内 MCP）</option>
+              <option value="connector">HTTP 连接器</option>
+            </select>
+          </label>
+          <div class="row">
+            <button class="btn ghost small" id="mcp-tools-refresh" type="button">刷新工具列表</button>
+            <span class="hint inline" id="mcp-tools-count"></span>
+          </div>
+          <div id="mcp-tools-list" class="hint">读取中…</div>
+          <label>工具名 <input class="input" id="mcp-tool-name" placeholder="选择或填写工具名" autocomplete="off" spellcheck="false" /></label>
+          <label>参数（JSON 对象）<textarea class="input" id="mcp-tool-args" rows="3" placeholder="{}" spellcheck="false"></textarea></label>
+          <p class="hint err" id="mcp-tools-msg" hidden></p>
+          <pre class="hint" id="mcp-tools-result" style="white-space:pre-wrap;max-height:220px;overflow:auto"></pre>
+        </div>
+        <div class="modal-foot">
+          <button class="btn ghost" id="mcp-tools-cancel" type="button">关闭</button>
+          <button class="btn primary" id="mcp-tools-call" type="button">调用工具</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 1.9.0 功能小窗（超椭圆圆角） -->
+    <div class="modal-mask" id="migration-modal" hidden>
+      <div class="modal squircle wide" role="dialog" aria-modal="true" aria-label="技能迁移">
+        <div class="modal-head"><h2>技能迁移</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body">
+          <p class="hint">从本机 WorkBuddy 迁移技能库（<code>~/.workbuddy/skills</code> 与 <code>skills-disabled</code>）与官方个性化配置（<code>app-config.json</code> 的语气风格、自定义提示词、语言，以及 <code>settings.json</code> 的技能覆盖 / 已启用插件 / 变体模型）。迁移后技能名称、内容与启用状态与 WorkBuddy 保持一致；源目录只读，不会被修改或删除。</p>
+          <div class="row"><button class="btn ghost small" id="mig-refresh" type="button">重新扫描</button><span class="hint inline" id="mig-source"></span></div>
+          <div class="setting-group"><div class="setting-title">技能 <span class="hint inline" id="mig-skill-count"></span></div>
+            <div class="row"><label><input type="checkbox" id="mig-all" checked /> 全选</label><label><input type="checkbox" id="mig-overwrite" /> 覆盖同名技能</label></div>
+            <div id="mig-list" class="mig-list hint">读取中…</div>
+          </div>
+          <div class="setting-group"><div class="setting-title">官方个性化配置</div>
+            <label><input type="checkbox" id="mig-personalization" checked /> 同时迁移官方个性化配置</label>
+            <label><input type="checkbox" id="mig-apply-prompt" checked /> 将自定义提示词应用到本机系统提示词</label>
+            <div id="mig-personalization-info" class="kv hint"></div>
+          </div>
+          <p class="hint err" id="mig-msg" hidden></p>
+          <pre class="hint" id="mig-result" style="white-space:pre-wrap;max-height:180px;overflow:auto" hidden></pre>
+        </div>
+        <div class="modal-foot"><button class="btn ghost" data-sq-close type="button">关闭</button><button class="btn primary" id="mig-run" type="button">开始迁移</button></div>
+      </div>
+    </div>
+
+    <div class="modal-mask" id="prompt-enhance-modal" hidden>
+      <div class="modal squircle" role="dialog" aria-modal="true" aria-label="提示词增强模型">
+        <div class="modal-head"><h2>提示词增强模型</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body">
+          <p class="hint">为输入框的「AI 润色 / 增强提示词」单独指定模型与生成参数，不影响对话使用的模型。留空则跟随当前所选聊天模型（与 WorkBuddy 的轻量变体模型概念一致）。</p>
+          <label class="setting-row"><span>启用独立增强模型</span><input type="checkbox" id="pe-enabled" /></label>
+          <label class="setting-col"><span>增强模型</span><select class="input" id="pe-model"></select></label>
+          <div class="row"><span class="hint inline" id="pe-variant-hint"></span><button class="btn ghost small" id="pe-use-variant" type="button" hidden>采用官方变体模型</button></div>
+          <div class="setting-row two">
+            <label class="setting-col"><span>温度（留空用默认）</span><input class="input" id="pe-temp" type="number" min="0" max="2" step="0.1" placeholder="默认" /></label>
+            <label class="setting-col"><span>最大输出 tokens</span><input class="input" id="pe-max" type="number" min="1" step="1" /></label>
+          </div>
+          <div class="setting-row two">
+            <label class="setting-col"><span>请求超时（秒）</span><input class="input" id="pe-timeout" type="number" min="5" max="300" step="1" /></label>
+            <label class="setting-col"><span>当前状态</span><span class="hint inline" id="pe-state"></span></label>
+          </div>
+          <label class="setting-col"><span>增强指令（留空使用内置指令）</span><textarea class="input" id="pe-system" rows="4" placeholder="留空使用内置提示词改写指令"></textarea></label>
+          <p class="hint err" id="pe-msg" hidden></p>
+        </div>
+        <div class="modal-foot"><button class="btn ghost" data-sq-close type="button">取消</button><button class="btn primary" id="pe-save" type="button">保存设置</button></div>
+      </div>
+    </div>
+
+    <div class="modal-mask" id="installed-window" hidden>
+      <div class="modal squircle wide" role="dialog" aria-modal="true" aria-label="已安装的市场项目">
+        <div class="modal-head"><h2>已安装的市场项目</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body"><p class="hint">汇总专家 / 技能 / 连接器三类已安装项，并比对官方目录版本给出更新提示。</p><div id="installed-list" class="hint">读取中…</div></div>
+        <div class="modal-foot"><button class="btn ghost" id="installed-refresh" type="button">刷新</button><button class="btn primary" data-sq-close type="button">完成</button></div>
+      </div>
+    </div>
+
+    <div class="modal-mask" id="shortcuts-window" hidden>
+      <div class="modal squircle small" role="dialog" aria-modal="true" aria-label="快捷键">
+        <div class="modal-head"><h2>快捷键</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body"><div class="kv-grid" id="shortcuts-list"></div><p class="hint">Esc 关闭当前小窗；Ctrl+, 或 Ctrl+/ 打开设置。</p></div>
+        <div class="modal-foot"><button class="btn primary" data-sq-close type="button">完成</button></div>
+      </div>
+    </div>
+
+    <div class="modal-mask" id="theme-window" hidden>
+      <div class="modal squircle" role="dialog" aria-modal="true" aria-label="主题包">
+        <div class="modal-head"><h2>主题包</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body" id="theme-window-body"></div>
+        <div class="modal-foot"><button class="btn primary" data-sq-close type="button">完成</button></div>
+      </div>
+    </div>
+    <div class="modal-mask" id="data-window" hidden>
+      <div class="modal squircle small" role="dialog" aria-modal="true" aria-label="数据清理">
+        <div class="modal-head"><h2>数据清理</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body" id="data-window-body"></div>
+        <div class="modal-foot"><button class="btn primary" data-sq-close type="button">完成</button></div>
+      </div>
+    </div>
+    <div class="modal-mask" id="backup-window" hidden>
+      <div class="modal squircle" role="dialog" aria-modal="true" aria-label="备份与恢复">
+        <div class="modal-head"><h2>备份与恢复</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body window-body" id="backup-window-body"></div>
+        <div class="modal-foot"><button class="btn primary" data-sq-close type="button">完成</button></div>
+      </div>
+    </div>
+    <div class="modal-mask" id="usage-window" hidden>
+      <div class="modal squircle" role="dialog" aria-modal="true" aria-label="本地用量统计">
+        <div class="modal-head"><h2>本地用量统计</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body window-body" id="usage-window-body"></div>
+        <div class="modal-foot"><button class="btn primary" data-sq-close type="button">完成</button></div>
+      </div>
+    </div>
+    <div class="modal-mask" id="localinfo-window" hidden>
+      <div class="modal squircle" role="dialog" aria-modal="true" aria-label="本机信息">
+        <div class="modal-head"><h2>本机信息</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body window-body" id="localinfo-window-body"></div>
+        <div class="modal-foot"><button class="btn primary" data-sq-close type="button">完成</button></div>
+      </div>
+    </div>
+    <div class="modal-mask" id="wbtransfer-window" hidden>
+      <div class="modal squircle" role="dialog" aria-modal="true" aria-label="WorkBuddy 对话转移">
+        <div class="modal-head"><h2>WorkBuddy 对话转移</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body window-body" id="wbtransfer-window-body"></div>
+        <div class="modal-foot"><button class="btn primary" data-sq-close type="button">完成</button></div>
+      </div>
+    </div>
+    <div class="modal-mask" id="ollama-window" hidden>
+      <div class="modal squircle" role="dialog" aria-modal="true" aria-label="Ollama 探测">
+        <div class="modal-head"><h2>Ollama 探测</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body window-body" id="ollama-window-body"></div>
+        <div class="modal-foot"><button class="btn primary" data-sq-close type="button">完成</button></div>
+      </div>
+    </div>
+
+    <!-- 模型积分账户（每个对话模型一个独立账户） -->
+    <div class="modal-mask" id="credit-accounts-window" hidden>
+      <div class="modal squircle ca-window" role="dialog" aria-modal="true" aria-label="模型积分账户">
+        <div class="modal-head">
+          <h2>模型积分账户</h2>
+          <button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button>
+        </div>
+        <div class="modal-body window-body ca-body">
+          <p class="hint">每个对话模型绑定一个独立的本机积分账户；已消耗与剩余均由流水重算，扣减按请求幂等，余额不足时拒绝扣减。账户数据仅保存在本机。</p>
+          <div class="ca-summary credits-stats" id="ca-summary"></div>
+          <p class="hint err" id="ca-consistency" hidden></p>
+          <div class="ca-toolbar">
+            <button class="btn ghost small" id="ca-sync-btn" type="button">为全部模型创建账户</button>
+            <button class="btn ghost small" id="ca-verify-btn" type="button">校验账目一致性</button>
+            <button class="btn ghost small" id="ca-refresh-btn" type="button"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button>
+          </div>
+          <div class="ca-create">
+            <select class="input" id="ca-create-model" aria-label="选择未绑定模型"></select>
+            <input class="input" id="ca-create-amount" type="text" inputmode="decimal" placeholder="初始积分（可选）" />
+            <button class="btn primary small" id="ca-create-btn" type="button">绑定账户</button>
+          </div>
+          <div class="ca-list" id="ca-list"></div>
+          <div class="ca-ledger-wrap">
+            <div class="setting-title">账户流水 <span class="hint inline" id="ca-ledger-title"></span></div>
+            <div class="ca-ledger" id="ca-ledger"></div>
+          </div>
+          <p class="hint inline" id="ca-msg"></p>
+        </div>
+        <div class="modal-foot"><button class="btn primary" data-sq-close type="button">完成</button></div>
+      </div>
+    </div>
+
+    <!-- 1.14.0 工作区与外部集成 -->
+    <div class="modal-mask" id="workspace-window" hidden>
+      <div class="modal squircle wide" role="dialog" aria-modal="true" aria-label="专家工作区">
+        <div class="modal-head"><h2>专家工作区</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body window-body adv-body">
+          <p class="hint">在本机工作区内读写文件、查看 Git 状态与提交、对指定回合创建文件快照并回退。所有操作限于工作区目录内，拒绝路径穿越。</p>
+          <div class="ca-toolbar"><select class="input" id="ws-expert" aria-label="选择专家"></select><button class="btn ghost small" id="ws-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button><button class="btn ghost small" id="ws-git-init" type="button">初始化 Git</button></div>
+          <div class="ws-grid"><div id="ws-tree" class="ws-tree"></div><div class="ws-editor"><textarea class="input" id="ws-content" rows="10" placeholder="选择文件以查看或编辑内容"></textarea><div class="ca-toolbar"><button class="btn primary small" id="ws-save" type="button">保存文件</button><input class="input" id="ws-newpath" placeholder="新建文件路径，如 notes/todo.md" /><button class="btn ghost small" id="ws-new" type="button">新建</button></div></div></div>
+          <div class="af-section"><div class="setting-title">Git 操作</div><div class="ca-toolbar"><button class="btn ghost small" id="ws-git-status" type="button">查看状态</button><input class="input" id="ws-commit-msg" placeholder="提交信息" /><button class="btn ghost small" id="ws-git-commit" type="button">提交已暂存</button></div><pre id="ws-git-out" class="hint"></pre></div>
+          <div class="af-section"><div class="setting-title">回合检查点</div><div class="ca-toolbar"><input class="input" id="ws-cp-turn" placeholder="回合 ID" /><button class="btn ghost small" id="ws-cp-create" type="button">创建快照</button></div><div id="ws-cp-list" class="sa-list"></div></div>
+          <p class="hint inline" id="ws-msg"></p>
+        </div>
+        <div class="modal-foot"><button class="btn primary" data-sq-close type="button">完成</button></div>
+      </div>
+    </div>
+
+    <div class="modal-mask" id="integrations-window" hidden>
+      <div class="modal squircle wide" role="dialog" aria-modal="true" aria-label="外部集成">
+        <div class="modal-head"><h2>外部集成</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body window-body adv-body">
+          <p class="hint">语音、生图、Ollama、ACP、通道、可观测等外部能力在此集中配置。需要你自己的服务地址与凭证；未配置时界面可用但调用会给出明确提示。密钥仅存本机，界面以掩码显示。</p>
+          <div class="ca-toolbar"><select class="input" id="int-domain" aria-label="配置域"><option value="voice">语音 TTS/STT</option><option value="media">图片/视频生成</option><option value="ollama">Ollama 模型</option><option value="onnx">ONNX 向量服务</option><option value="acp">ACP 运行器</option><option value="channels">IM 通道</option><option value="observability">可观测性</option><option value="tls">TLS</option><option value="guardrails">命令护栏</option></select><button class="btn ghost small" id="int-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>加载</button></div>
+          <div id="int-config" class="int-config"></div>
+          <div class="ca-toolbar"><button class="btn primary small" id="int-save" type="button">保存配置</button><button class="btn ghost small" id="int-probe" type="button">测试连接</button></div>
+          <div class="af-section"><div class="setting-title">命令护栏测试</div><div class="ca-toolbar"><input class="input" id="int-cmd" placeholder="输入命令检查是否被拒绝" /><button class="btn ghost small" id="int-check-cmd" type="button">检查</button></div><pre id="int-cmd-out" class="hint"></pre></div>
+          <div class="af-section">
+            <div class="ca-toolbar"><div class="setting-title">适配器与运维状态（只读）</div><button class="btn ghost small" id="int-adapters-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>刷新状态</button></div>
+            <p class="hint">各外部能力仅提供配置与请求信封；凭证 / SDK / 运行时需你自行提供。未配置时界面可用，调用会明确提示，不伪装端到端。</p>
+            <pre id="int-adapters-out" class="hint"></pre>
+          </div>
+          <p class="hint inline" id="int-msg"></p>
+        </div>
+        <div class="modal-foot"><button class="btn primary" data-sq-close type="button">完成</button></div>
+      </div>
+    </div>
+
+    <!-- 1.14.0 专家体系进阶：MBTI / 子代理 / 团队 / 专家文件 -->
+    <div class="modal-mask" id="mbti-window" hidden>
+      <div class="modal squircle wide" role="dialog" aria-modal="true" aria-label="MBTI 人格测试">
+        <div class="modal-head"><h2>MBTI 人格测试</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body window-body adv-body">
+          <p class="hint">16 型人格档案、28 道测试题，计分规则与原版一致。测试后可把人格应用到任一本地专家，影响其回答风格。</p>
+          <div class="seg" role="tablist"><button class="seg-btn active" type="button" data-mbti-tab="test" aria-selected="true">开始测试</button><button class="seg-btn" type="button" data-mbti-tab="types" aria-selected="false">16 型人格</button></div>
+          <div id="mbti-pane-test">
+            <div class="mbti-progress" id="mbti-progress"></div>
+            <div id="mbti-questions" class="mbti-questions"></div>
+            <div class="ca-toolbar"><button class="btn primary" id="mbti-submit" type="button">提交并查看结果</button><select class="input narrow-input" id="mbti-apply-expert" aria-label="应用到的专家"></select><button class="btn ghost small" id="mbti-apply" type="button">应用到专家</button></div>
+            <div id="mbti-result" class="mbti-result" hidden></div>
+          </div>
+          <div id="mbti-pane-types" hidden><div id="mbti-types" class="mbti-grid"></div></div>
+          <p class="hint inline" id="mbti-msg"></p>
+        </div>
+        <div class="modal-foot"><button class="btn primary" data-sq-close type="button">完成</button></div>
+      </div>
+    </div>
+
+    <div class="modal-mask" id="subagents-window" hidden>
+      <div class="modal squircle wide" role="dialog" aria-modal="true" aria-label="子代理库">
+        <div class="modal-head"><h2>子代理库</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body window-body adv-body">
+          <p class="hint">内置 489 个子代理（19 个领域，中文优先），可一键安装为本地专家后直接参与对话。</p>
+          <div class="ca-toolbar"><select class="input" id="sa-division" aria-label="领域筛选"></select><input class="input" id="sa-search" placeholder="搜索名称或简介…" /><button class="btn ghost small" id="sa-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button></div>
+          <div id="sa-list" class="sa-list"></div>
+          <p class="hint inline" id="sa-msg"></p>
+        </div>
+        <div class="modal-foot"><button class="btn primary" data-sq-close type="button">完成</button></div>
+      </div>
+    </div>
+
+    <div class="modal-mask" id="plugins-window" hidden>
+      <div class="modal squircle wide" role="dialog" aria-modal="true" aria-label="插件市场">
+        <div class="modal-head"><h2>插件市场</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body window-body adv-body">
+          <p class="hint">内置精选插件可离线安装，也可切换第三方源。ZIP 安装会校验大小、条目数与路径穿越。</p>
+          <div class="ca-toolbar"><button class="btn ghost small" id="plug-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button><input class="input" id="plug-origin" placeholder="第三方插件源（留空使用内置）" /><button class="btn ghost small" id="plug-origin-save" type="button">保存源</button></div>
+          <div class="setting-title">可安装插件</div>
+          <div id="plug-catalog" class="plug-grid"></div>
+          <div class="setting-title">已安装</div>
+          <div id="plug-installed" class="plug-grid"></div>
+          <div class="setting-title">每专家插件开关</div>
+          <div class="ca-toolbar"><select class="input" id="plug-expert" aria-label="选择专家"></select></div>
+          <div id="plug-toggles" class="plug-grid"></div>
+          <p class="hint inline" id="plug-msg"></p>
+        </div>
+        <div class="modal-foot"><button class="btn primary" data-sq-close type="button">完成</button></div>
+      </div>
+    </div>
+
+    <div class="modal-mask" id="skillpkgs-window" hidden>
+      <div class="modal squircle wide" role="dialog" aria-modal="true" aria-label="技能包">
+        <div class="modal-head"><h2>技能包</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body window-body adv-body">
+          <p class="hint">技能包把多个本地技能按 kind（workspace / plugin）分组，并可挂载到指定专家注入提示词。</p>
+          <div class="ca-toolbar"><button class="btn ghost small" id="spk-new" type="button">新建技能包</button><button class="btn ghost small" id="spk-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button></div>
+          <div id="spk-form" class="team-form" hidden>
+            <input class="input" id="spk-slug" placeholder="标识（英文/数字/短横线）" />
+            <input class="input" id="spk-name" placeholder="技能包名称" />
+            <select class="input" id="spk-kind"><option value="workspace">工作区技能包</option><option value="plugin">插件技能包</option></select>
+            <input class="input" id="spk-avatar" placeholder="头像 Emoji（可选）" />
+            <div id="spk-skills" class="af-tools"></div>
+            <div class="ca-toolbar"><button class="btn primary small" id="spk-save" type="button">保存</button><button class="btn ghost small" id="spk-cancel" type="button">取消</button></div>
+          </div>
+          <div class="setting-title">技能包列表</div>
+          <div id="spk-list" class="team-list"></div>
+          <div class="setting-title">按专家挂载</div>
+          <div class="ca-toolbar"><select class="input" id="spk-expert" aria-label="选择专家"></select></div>
+          <div id="spk-mounts" class="plug-grid"></div>
+          <p class="hint inline" id="spk-msg"></p>
+        </div>
+        <div class="modal-foot"><button class="btn primary" data-sq-close type="button">完成</button></div>
+      </div>
+    </div>
+
+    <div class="modal-mask" id="teams-window" hidden>
+      <div class="modal squircle wide" role="dialog" aria-modal="true" aria-label="专家团队">
+        <div class="modal-head"><h2>专家团队</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body window-body adv-body">
+          <p class="hint">团队由协调者与至少 2 名成员专家组成；协调者负责分发与汇总。个人版在本地保存名册与调度提示词。</p>
+          <div class="ca-toolbar"><button class="btn ghost small" id="team-new" type="button">新建团队</button><button class="btn ghost small" id="team-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button></div>
+          <div id="team-form" class="team-form" hidden>
+            <input class="input" id="team-name" placeholder="团队名称" />
+            <input class="input" id="team-desc" placeholder="一句话说明（可选）" />
+            <div id="team-members" class="team-members"></div>
+            <div class="ca-toolbar"><button class="btn primary small" id="team-save" type="button">保存团队</button><button class="btn ghost small" id="team-cancel" type="button">取消</button></div>
+          </div>
+          <div id="team-list" class="team-list"></div>
+          <p class="hint inline" id="team-msg"></p>
+        </div>
+        <div class="modal-foot"><button class="btn primary" data-sq-close type="button">完成</button></div>
+      </div>
+    </div>
+
+    <div class="modal-mask" id="expertbind-window" hidden>
+      <div class="modal squircle wide" role="dialog" aria-modal="true" aria-label="专家绑定">
+        <div class="modal-head"><h2>专家绑定</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body window-body adv-body">
+          <p class="hint">为每个专家单独覆写模型 / 供应商，并绑定通道、定时任务与技能包；未填写时回退到全局配置。</p>
+          <div class="ca-toolbar"><select class="input" id="eb-expert" aria-label="选择专家"></select><button class="btn ghost small" id="eb-load" type="button">读取绑定</button></div>
+          <div class="af-section">
+            <div class="setting-title">模型 / 供应商覆写</div>
+            <input class="input" id="eb-model" placeholder="模型（留空回退全局）" />
+            <input class="input" id="eb-provider" placeholder="供应商（留空回退全局）" />
+            <div class="ca-toolbar"><button class="btn primary small" id="eb-save-model" type="button">保存覆写</button></div>
+          </div>
+          <div class="af-section">
+            <div class="setting-title">通道 / 任务 / 技能包绑定（逗号分隔 ID）</div>
+            <input class="input" id="eb-channels" placeholder="channel_ids" />
+            <input class="input" id="eb-tasks" placeholder="task_ids" />
+            <input class="input" id="eb-skillpkgs" placeholder="skill_package_ids" />
+            <div class="ca-toolbar"><button class="btn primary small" id="eb-save-bindings" type="button">保存绑定</button></div>
+          </div>
+          <div class="setting-title">解析结果（专家覆写优先）</div>
+          <pre id="eb-resolved" class="ca-pre">选择专家后读取绑定</pre>
+          <p class="hint inline" id="eb-msg"></p>
+        </div>
+        <div class="modal-foot"><button class="btn primary" data-sq-close type="button">完成</button></div>
+      </div>
+    </div>
+
+    <div class="modal-mask" id="teamjobs-window" hidden>
+      <div class="modal squircle wide" role="dialog" aria-modal="true" aria-label="团队任务">
+        <div class="modal-head"><h2>团队任务</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body window-body adv-body">
+          <p class="hint">团队任务在本地按顺序执行：创建 → 启动 → 逐成员记录结果 → 完成。状态持久化在 teams.json。</p>
+          <div class="ca-toolbar"><select class="input" id="tj-team" aria-label="选择团队"></select><button class="btn ghost small" id="tj-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button></div>
+          <div class="ca-toolbar"><input class="input" id="tj-prompt" placeholder="任务内容，例如：汇总今日进展" /><button class="btn primary small" id="tj-create" type="button">创建任务</button></div>
+          <div id="tj-list" class="team-list"></div>
+          <p class="hint inline" id="tj-msg"></p>
+        </div>
+        <div class="modal-foot"><button class="btn primary" data-sq-close type="button">完成</button></div>
+      </div>
+    </div>
+
+    <div class="modal-mask" id="agentfiles-window" hidden>
+      <div class="modal squircle wide" role="dialog" aria-modal="true" aria-label="专家文件与工具">
+        <div class="modal-head"><h2>专家文件与工具</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body window-body adv-body">
+          <p class="hint">为每个本地专家维护长期记忆（MEMORY.md）、用户画像（USER.md）、心跳提醒与内置工具开关；内容仅存本机。</p>
+          <div class="ca-toolbar"><select class="input" id="af-expert" aria-label="选择专家"></select><button class="btn ghost small" id="af-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button></div>
+          <div class="af-section"><div class="setting-title">长期记忆 MEMORY.md</div><textarea class="input" id="af-memory" rows="4" placeholder="专家应长期记住的事实与偏好"></textarea><button class="btn ghost small" id="af-memory-save" type="button">保存记忆</button></div>
+          <div class="af-section"><div class="setting-title">用户画像 USER.md</div><textarea class="input" id="af-profile" rows="3" placeholder="关于用户的稳定信息"></textarea><button class="btn ghost small" id="af-profile-save" type="button">保存画像</button></div>
+          <div class="af-section"><div class="setting-title">心跳提醒</div><label class="ca-inline"><input type="checkbox" id="af-heartbeat-on" /> 启用</label><input class="input" id="af-heartbeat-text" placeholder="提醒指令" /><button class="btn ghost small" id="af-heartbeat-save" type="button">保存心跳</button></div>
+          <div class="af-section"><div class="setting-title">内置工具开关</div><div id="af-tools" class="af-tools"></div></div>
+          <p class="hint inline" id="af-msg"></p>
+        </div>
+        <div class="modal-foot"><button class="btn primary" data-sq-close type="button">完成</button></div>
+      </div>
+    </div>
+
+    <!-- 更新提示（非强制，用户自行决定是否下载） -->
+    <div class="modal-mask" id="update-modal" hidden>
+      <div class="modal squircle small" role="dialog" aria-label="更新提示">
+        <div class="modal-head">
+          <h2 id="upd-title">发现新版本</h2>
+          <button class="icon-btn" id="upd-close" title="关闭"><svg class="ic"><use href="#i-x"/></svg></button>
+        </div>
+        <div class="modal-body">
+          <div class="upd-versions" id="upd-versions"></div>
+          <div class="upd-notes" id="upd-notes" hidden></div>
+          <div class="upd-status-row"><span id="upd-status"></span><span id="upd-progress-text"></span></div>
+          <div class="upd-bar-wrap" id="upd-bar-wrap" hidden><div class="upd-bar" id="upd-bar"></div></div>
+          <p class="hint err" id="upd-error" hidden></p>
+          <p class="hint" id="upd-line-hint">点击「立即更新」后使用 Gitee 线路下载安装包，不会自动安装或重启。</p>
+        </div>
+        <div class="modal-foot upd-foot">
+          <button class="btn ghost small" id="upd-recheck" type="button">重新检查</button>
+          <button class="btn ghost small" id="upd-later" type="button">稍后提醒</button>
+          <button class="btn ghost small" id="upd-skip" type="button">跳过此版本</button>
+          <button class="btn ghost small" id="upd-cancel" type="button" hidden>取消下载</button>
+          <button class="btn ghost small" id="upd-retry" type="button" hidden>重试下载</button>
+          <button class="btn ghost small" id="upd-open" type="button" hidden>打开安装包位置</button>
+          <button class="btn primary small" id="upd-update" type="button">立即更新</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 通用确认弹窗 -->
+    <div class="modal-mask" id="confirm-modal" hidden>
+      <div class="modal small" role="alertdialog" aria-modal="true">
+        <div class="modal-body confirm-body">
+          <div class="confirm-icon"><svg class="ic"><use href="#i-info"/></svg></div>
+          <div>
+            <h3 id="confirm-title">确认操作</h3>
+            <p class="hint" id="confirm-text"></p>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn ghost" id="confirm-cancel">取消</button>
+          <button class="btn primary danger" id="confirm-ok">确定</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast"></div>
+    <script src="/assets/app.js?v=1.15.0"></script>
+  </body>
+</html>

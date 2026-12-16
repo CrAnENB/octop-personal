@@ -1,0 +1,758 @@
+{
+  "permissions": [
+    {
+      "key": "experts",
+      "category": "nav",
+      "label_zh": "专家",
+      "label_en": "Experts",
+      "page": "",
+      "page_zh": "",
+      "page_en": "",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "tasks",
+      "category": "nav",
+      "label_zh": "自动化",
+      "label_en": "Automation",
+      "page": "",
+      "page_zh": "",
+      "page_en": "",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "token_usage",
+      "category": "nav",
+      "label_zh": "Token 统计",
+      "label_en": "Token usage",
+      "page": "",
+      "page_zh": "",
+      "page_en": "",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "skills",
+      "category": "settings",
+      "label_zh": "已安装技能",
+      "label_en": "Installed skills",
+      "page": "personalization",
+      "page_zh": "个性化",
+      "page_en": "Personalization",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "skill_builtin",
+      "category": "settings",
+      "label_zh": "内置技能",
+      "label_en": "Built-in skills",
+      "page": "personalization",
+      "page_zh": "个性化",
+      "page_en": "Personalization",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "skill_market",
+      "category": "settings",
+      "label_zh": "技能市场",
+      "label_en": "Skill market",
+      "page": "personalization",
+      "page_zh": "个性化",
+      "page_en": "Personalization",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "subagents",
+      "category": "settings",
+      "label_zh": "子智能体",
+      "label_en": "Subagents",
+      "page": "personalization",
+      "page_zh": "个性化",
+      "page_en": "Personalization",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "tools",
+      "category": "settings",
+      "label_zh": "工具",
+      "label_en": "Tools",
+      "page": "personalization",
+      "page_zh": "个性化",
+      "page_en": "Personalization",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "agent_plugins",
+      "category": "settings",
+      "label_zh": "插件",
+      "label_en": "Plugins",
+      "page": "personalization",
+      "page_zh": "个性化",
+      "page_en": "Personalization",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "mbti",
+      "category": "settings",
+      "label_zh": "MBTI",
+      "label_en": "MBTI",
+      "page": "personalization",
+      "page_zh": "个性化",
+      "page_en": "Personalization",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "memory",
+      "category": "settings",
+      "label_zh": "记忆",
+      "label_en": "Memory",
+      "page": "personalization",
+      "page_zh": "个性化",
+      "page_en": "Personalization",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "channels",
+      "category": "settings",
+      "label_zh": "通道",
+      "label_en": "Channels",
+      "page": "",
+      "page_zh": "",
+      "page_en": "",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "connectors",
+      "category": "settings",
+      "label_zh": "连接器",
+      "label_en": "Connectors",
+      "page": "",
+      "page_zh": "",
+      "page_en": "",
+      "assignable": false,
+      "extra_tabs": []
+    },
+    {
+      "key": "connector_enabled",
+      "category": "settings",
+      "label_zh": "已启用连接器",
+      "label_en": "Enabled connectors",
+      "page": "",
+      "page_zh": "",
+      "page_en": "",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "connector_builtin",
+      "category": "settings",
+      "label_zh": "内置连接器",
+      "label_en": "Built-in connectors",
+      "page": "",
+      "page_zh": "",
+      "page_en": "",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "connector_custom",
+      "category": "settings",
+      "label_zh": "自定义连接器",
+      "label_en": "Custom connectors",
+      "page": "",
+      "page_zh": "",
+      "page_en": "",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "skill_packages",
+      "category": "settings",
+      "label_zh": "技能包",
+      "label_en": "Skill Packages",
+      "page": "",
+      "page_zh": "",
+      "page_en": "",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "knowledge_bases",
+      "category": "settings",
+      "label_zh": "知识库",
+      "label_en": "Knowledge Base",
+      "page": "",
+      "page_zh": "",
+      "page_en": "",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "bridge",
+      "category": "settings",
+      "label_zh": "云端协同",
+      "label_en": "Cloud collab",
+      "page": "",
+      "page_zh": "",
+      "page_en": "",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "terminal",
+      "category": "control",
+      "label_zh": "工作台/终端",
+      "label_en": "Workbench / Terminal",
+      "page": "",
+      "page_zh": "",
+      "page_en": "",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "browser",
+      "category": "control",
+      "label_zh": "工作台/浏览器",
+      "label_en": "Workbench / Browser",
+      "page": "",
+      "page_zh": "",
+      "page_en": "",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "cloud",
+      "category": "control",
+      "label_zh": "工作台/云服务器",
+      "label_en": "Workbench / Cloud",
+      "page": "",
+      "page_zh": "",
+      "page_en": "",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "desktop",
+      "category": "control",
+      "label_zh": "远程桌面",
+      "label_en": "Remote Desktop",
+      "page": "",
+      "page_zh": "",
+      "page_en": "",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "mobile",
+      "category": "control",
+      "label_zh": "远程手机",
+      "label_en": "Remote Phone",
+      "page": "",
+      "page_zh": "",
+      "page_en": "",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "users",
+      "category": "admin",
+      "label_zh": "用户管理",
+      "label_en": "User management",
+      "page": "users",
+      "page_zh": "用户",
+      "page_en": "Users",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "user_roles",
+      "category": "admin",
+      "label_zh": "角色管理",
+      "label_en": "Roles",
+      "page": "users",
+      "page_zh": "用户",
+      "page_en": "Users",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "user_groups",
+      "category": "admin",
+      "label_zh": "用户分组",
+      "label_en": "Groups",
+      "page": "users",
+      "page_zh": "用户",
+      "page_en": "Users",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "sso",
+      "category": "admin",
+      "label_zh": "单点登录",
+      "label_en": "Single sign-on",
+      "page": "users",
+      "page_zh": "用户",
+      "page_en": "Users",
+      "assignable": false,
+      "extra_tabs": []
+    },
+    {
+      "key": "sso_feishu",
+      "category": "admin",
+      "label_zh": "飞书登录",
+      "label_en": "Feishu login",
+      "page": "users",
+      "page_zh": "用户",
+      "page_en": "Users",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "sso_wecom",
+      "category": "admin",
+      "label_zh": "企微登录",
+      "label_en": "WeCom login",
+      "page": "users",
+      "page_zh": "用户",
+      "page_en": "Users",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "sso_dingtalk",
+      "category": "admin",
+      "label_zh": "钉钉登录",
+      "label_en": "DingTalk login",
+      "page": "users",
+      "page_zh": "用户",
+      "page_en": "Users",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "sso_oidc",
+      "category": "admin",
+      "label_zh": "通用OIDC",
+      "label_en": "Generic OIDC",
+      "page": "users",
+      "page_zh": "用户",
+      "page_en": "Users",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "sso_ldap",
+      "category": "admin",
+      "label_zh": "LDAP",
+      "label_en": "LDAP",
+      "page": "users",
+      "page_zh": "用户",
+      "page_en": "Users",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "app_config",
+      "category": "admin",
+      "label_zh": "应用配置",
+      "label_en": "App config",
+      "page": "advanced",
+      "page_zh": "应用设置",
+      "page_en": "App settings",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "providers",
+      "category": "admin",
+      "label_zh": "云端",
+      "label_en": "Cloud",
+      "page": "models",
+      "page_zh": "模型",
+      "page_en": "Models",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "ollama_models",
+      "category": "admin",
+      "label_zh": "Ollama",
+      "label_en": "Ollama",
+      "page": "models",
+      "page_zh": "模型",
+      "page_en": "Models",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "onnx_models",
+      "category": "admin",
+      "label_zh": "ONNX",
+      "label_en": "ONNX",
+      "page": "models",
+      "page_zh": "模型",
+      "page_en": "Models",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "storage_backends",
+      "category": "admin",
+      "label_zh": "存储",
+      "label_en": "Storage",
+      "page": "",
+      "page_zh": "",
+      "page_en": "",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "memory_defaults",
+      "category": "admin",
+      "label_zh": "记忆",
+      "label_en": "Memory",
+      "page": "",
+      "page_zh": "",
+      "page_en": "",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "plugins",
+      "category": "admin",
+      "label_zh": "已安装插件",
+      "label_en": "Installed plugins",
+      "page": "plugins",
+      "page_zh": "插件",
+      "page_en": "Plugins",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "plugin_market",
+      "category": "admin",
+      "label_zh": "插件市场",
+      "label_en": "Plugin market",
+      "page": "plugins",
+      "page_zh": "插件",
+      "page_en": "Plugins",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "security",
+      "category": "admin",
+      "label_zh": "防护策略",
+      "label_en": "Policy",
+      "page": "security",
+      "page_zh": "安全防护",
+      "page_en": "Security",
+      "assignable": false,
+      "extra_tabs": []
+    },
+    {
+      "key": "security_hitl",
+      "category": "admin",
+      "label_zh": "工具审批",
+      "label_en": "Tool approval",
+      "page": "security",
+      "page_zh": "安全防护",
+      "page_en": "Security",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "security_filesystem",
+      "category": "admin",
+      "label_zh": "文件访问",
+      "label_en": "File access",
+      "page": "security",
+      "page_zh": "安全防护",
+      "page_en": "Security",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "security_pii",
+      "category": "admin",
+      "label_zh": "敏感信息",
+      "label_en": "Sensitive data",
+      "page": "security",
+      "page_zh": "安全防护",
+      "page_en": "Security",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "security_tool_guard",
+      "category": "admin",
+      "label_zh": "命令防护",
+      "label_en": "Command guard",
+      "page": "security",
+      "page_zh": "安全防护",
+      "page_en": "Security",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "security_skill_scan",
+      "category": "admin",
+      "label_zh": "技能扫描",
+      "label_en": "Skill scan",
+      "page": "security",
+      "page_zh": "安全防护",
+      "page_en": "Security",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "admin_console",
+      "category": "admin",
+      "label_zh": "审计日志",
+      "label_en": "Audit log",
+      "page": "security",
+      "page_zh": "安全防护",
+      "page_en": "Security",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "envs",
+      "category": "admin",
+      "label_zh": "环境变量",
+      "label_en": "Environment",
+      "page": "advanced",
+      "page_zh": "应用设置",
+      "page_en": "App settings",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "search",
+      "category": "admin",
+      "label_zh": "搜索引擎",
+      "label_en": "Search engines",
+      "page": "models",
+      "page_zh": "模型",
+      "page_en": "Models",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "knowledge_settings",
+      "category": "admin",
+      "label_zh": "知识库设置",
+      "label_en": "Knowledge-base settings",
+      "page": "advanced",
+      "page_zh": "应用设置",
+      "page_en": "App settings",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "model_generation",
+      "category": "admin",
+      "label_zh": "生成模型",
+      "label_en": "Generation models",
+      "page": "models",
+      "page_zh": "模型",
+      "page_en": "Models",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "model_decision",
+      "category": "admin",
+      "label_zh": "决策模型",
+      "label_en": "Decision models",
+      "page": "models",
+      "page_zh": "模型",
+      "page_en": "Models",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "voice",
+      "category": "admin",
+      "label_zh": "语音模型",
+      "label_en": "Voice models",
+      "page": "models",
+      "page_zh": "模型",
+      "page_en": "Models",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "observability",
+      "category": "admin",
+      "label_zh": "可观测",
+      "label_en": "Observability",
+      "page": "advanced",
+      "page_zh": "应用设置",
+      "page_en": "App settings",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "backup",
+      "category": "admin",
+      "label_zh": "备份与恢复",
+      "label_en": "Backup & restore",
+      "page": "advanced",
+      "page_zh": "应用设置",
+      "page_en": "App settings",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "tls",
+      "category": "admin",
+      "label_zh": "HTTPS",
+      "label_en": "HTTPS",
+      "page": "advanced",
+      "page_zh": "应用设置",
+      "page_en": "App settings",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "update",
+      "category": "admin",
+      "label_zh": "应用更新",
+      "label_en": "Updates",
+      "page": "advanced",
+      "page_zh": "应用设置",
+      "page_en": "App settings",
+      "assignable": true,
+      "extra_tabs": []
+    },
+    {
+      "key": "captcha",
+      "category": "admin",
+      "label_zh": "登录验证码",
+      "label_en": "Login captcha",
+      "page": "advanced",
+      "page_zh": "应用设置",
+      "page_en": "App settings",
+      "assignable": true,
+      "extra_tabs": []
+    }
+  ],
+  "baseline": [
+    "agent_plugins",
+    "bridge",
+    "channels",
+    "connector_builtin",
+    "connector_custom",
+    "connector_enabled",
+    "experts",
+    "knowledge_bases",
+    "mbti",
+    "memory",
+    "skill_builtin",
+    "skill_market",
+    "skill_packages",
+    "skills",
+    "subagents",
+    "tasks",
+    "token_usage",
+    "tools"
+  ],
+  "page_tab_expansions": [
+    [
+      "sso",
+      [
+        "sso_feishu",
+        "sso_wecom",
+        "sso_dingtalk",
+        "sso_oidc",
+        "sso_ldap"
+      ],
+      true
+    ],
+    [
+      "security",
+      [
+        "security_hitl",
+        "security_filesystem",
+        "security_pii",
+        "security_tool_guard",
+        "security_skill_scan"
+      ],
+      true
+    ],
+    [
+      "connectors",
+      [
+        "connector_enabled",
+        "connector_builtin",
+        "connector_custom"
+      ],
+      true
+    ],
+    [
+      "users",
+      [
+        "user_roles",
+        "user_groups"
+      ],
+      false
+    ],
+    [
+      "plugins",
+      [
+        "plugin_market"
+      ],
+      false
+    ],
+    [
+      "providers",
+      [
+        "model_generation",
+        "model_decision"
+      ],
+      false
+    ],
+    [
+      "skills",
+      [
+        "skill_builtin",
+        "skill_market"
+      ],
+      false
+    ]
+  ],
+  "legacy_grants": {
+    "sso": [
+      "sso_feishu",
+      "sso_wecom",
+      "sso_dingtalk",
+      "sso_oidc",
+      "sso_ldap"
+    ],
+    "security": [
+      "security_hitl",
+      "security_filesystem",
+      "security_pii",
+      "security_tool_guard",
+      "security_skill_scan"
+    ],
+    "connectors": [
+      "connector_enabled",
+      "connector_builtin",
+      "connector_custom"
+    ]
+  }
+}

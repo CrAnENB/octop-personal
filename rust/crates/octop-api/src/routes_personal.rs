@@ -1,0 +1,2671 @@
+//! Personal (single-machine) edition HTTP API.
+//!
+//! No administrator login, no JWT, no permission checks: the client talks to
+//! its own loopback sidecar. The only "login" is selecting one of the locally
+//! signed-in WorkBuddy accounts, after which official models and credits are
+//! available. Third-party OpenAI-compatible models can be added and used.
+
+use crate::error::ApiError;
+use crate::state::AppState;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use futures_util::stream::{self, Stream};
+use octop_core::personal as wb;
+use octop_core::personal_backup as backup;
+use octop_core::personal_experts as experts;
+use octop_core::personal_mbti as mbti;
+use octop_core::personal_knowledge as knowledge;
+use octop_core::personal_knowledge_market as knowledge_market;
+use octop_core::personal_memory as memory;
+use octop_core::personal_skills as skills;
+use octop_core::personal_slash as slash;
+use octop_core::personal_tasks as tasks;
+use octop_core::personal_connectors as connectors;
+use octop_core::personal_credit_accounts as credit_accounts;
+use octop_core::personal_market as market;
+use octop_core::providers::{probe, store};
+use octop_core::users::identity::User;
+use octop_core::users::repo::{NewUser, UserRepo};
+use octop_core::workbuddy as wb_transfer;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::sync::Arc;
+
+type Result<T> = std::result::Result<T, ApiError>;
+
+fn fail(status: u16, code: &str, message: impl Into<String>) -> ApiError {
+    ApiError::plain(
+        status,
+        json!({"error": {"code": code, "message": message.into()}}),
+    )
+}
+
+fn bad(code: &str, message: impl Into<String>) -> ApiError {
+    fail(400, code, message)
+}
+
+fn spawn_err(e: impl std::fmt::Display) -> ApiError {
+    fail(502, "UPSTREAM_ERROR", e.to_string())
+}
+
+fn upload_err(err: uploads::UploadError) -> ApiError {
+    fail(err.status, err.code, err.message)
+}
+
+// ───────────────────────────── local identity ─────────────────────────────
+
+/// The single local identity used by local-settings endpoints (preferences).
+/// It is intentionally not an administrator and has no permissions.
+pub fn local_user(state: &AppState) -> User {
+    let repo = UserRepo::new(&state.db);
+    let row = repo.get_by_username("local").ok().flatten();
+    match row {
+        Some(r) => octop_core::users::manager::user_from_row(&r),
+        None => {
+            let perms: Vec<String> = Vec::new();
+            let new = NewUser {
+                username: "local",
+                password_hash: None,
+                role: "user",
+                display_name: Some("Local user"),
+                locale: "zh-CN",
+                email: None,
+                sso_provider_id: None,
+                sso_subject: None,
+                permissions: &perms,
+                role_name: None,
+            };
+            if let Ok(id) = repo.create(&new) {
+                if let Ok(Some(r)) = repo.get(id) {
+                    return octop_core::users::manager::user_from_row(&r);
+                }
+            }
+            User {
+                id: 1,
+                username: "local".into(),
+                role: "user".into(),
+                display_name: None,
+                locale: "zh-CN".into(),
+                permissions: Vec::new(),
+            }
+        }
+    }
+}
+
+/// Inject the local identity for legacy local-settings handlers. Only those
+/// API paths need the SQLite lookup — static assets and the personal API do
+/// not, so they skip it entirely.
+pub async fn local_user_middleware(
+    State(state): State<Arc<AppState>>,
+    mut req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    let needs_local_user = path.starts_with("/api/preferences")
+        || path.starts_with("/api/envs")
+        || path.starts_with("/api/i18n")
+        || path.starts_with("/api/settings");
+    if needs_local_user {
+        // `local_user` performs a synchronous SQLite read (and a one-time
+        // create). Move it off the Tokio worker; keep the exact same User
+        // injection so handlers behave identically (review m-4).
+        let user = match blocking(move || local_user(&state)).await {
+            Ok(u) => u,
+            Err(e) => return e.into_response(),
+        };
+        req.extensions_mut().insert(user);
+    }
+    next.run(req).await
+}
+
+/// CORS guard for the loopback API.
+///
+/// The Electron shell loads the UI from `http://127.0.0.1:<port>` (see
+/// `desktop-client/src/main.js` `mainWindow.loadURL`). `/api/personal/*` has no
+/// network-layer token auth, so reflecting an arbitrary `Origin` would let any
+/// web page read local accounts, prompts and workspace files through the
+/// browser. Two checks close that gap:
+///   1. Host must be a loopback host (defeats DNS rebinding). Requests without
+///      a Host header are internal `oneshot` calls in tests and are allowed.
+///   2. Only shell (`null` / `file://`) and loopback origins are reflected.
+pub async fn cors(req: axum::extract::Request, next: Next) -> Response {
+    // 1) Host allowlist. A browser always sends Host, so a foreign Host here is
+    //    a DNS-rebinding attempt; an absent Host is an in-process test request.
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|h| h.to_ascii_lowercase());
+    if let Some(h) = host.as_deref() {
+        let loopback_host = h.starts_with("127.0.0.1:") || h.starts_with("localhost:");
+        if !loopback_host {
+            return (StatusCode::FORBIDDEN, "forbidden host").into_response();
+        }
+    }
+
+    // 2) Origin allowlist. Reflect only trusted origins, never arbitrary ones.
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let allowed = origin.is_empty()
+        || origin == "null"
+        || origin.starts_with("file://")
+        || origin.starts_with("http://127.0.0.1:")
+        || origin.starts_with("http://localhost:");
+    // Parse once into a HeaderValue so a malformed origin cannot panic the
+    // middleware (the old `origin.parse().unwrap()` could).
+    let allow_origin = if allowed && !origin.is_empty() {
+        origin.parse::<axum::http::HeaderValue>().ok()
+    } else {
+        None
+    };
+
+    if req.method() == Method::OPTIONS {
+        let mut resp = Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let h = resp.headers_mut();
+        if let Some(ref v) = allow_origin {
+            h.insert("access-control-allow-origin", v.clone());
+            h.insert("vary", "Origin".parse().unwrap());
+        }
+        h.insert(
+            "access-control-allow-methods",
+            "GET, POST, PUT, PATCH, DELETE, OPTIONS".parse().unwrap(),
+        );
+        h.insert(
+            "access-control-allow-headers",
+            "Content-Type, Authorization, Accept-Language".parse().unwrap(),
+        );
+        return resp;
+    }
+    let mut resp = next.run(req).await;
+    if let Some(v) = allow_origin {
+        resp.headers_mut().insert("access-control-allow-origin", v);
+        resp.headers_mut().insert("vary", "Origin".parse().unwrap());
+    }
+    resp
+}
+
+// ───────────────────────────── general ─────────────────────────────
+
+pub async fn health() -> Json<Value> {
+    Json(json!({"ok": true, "status": "ok", "edition": "personal"}))
+}
+
+/// Edition status: selected account, account store path & counts.
+///
+/// This is a high-frequency first-paint / polling endpoint. Every operation
+/// below touches disk or SQLite synchronously, so run the whole body on the
+/// blocking pool instead of occupying a Tokio worker (see review M-2).
+pub async fn status(State(state): State<Arc<AppState>>) -> Result<Json<Value>> {
+    // `blocking` requires a 'static closure; move an owned Arc clone inside.
+    blocking(move || {
+        let accounts = wb::load_accounts().unwrap_or_default();
+        let public: Vec<Value> = accounts.iter().map(wb::sanitized_account).collect();
+        let mode = wb::session_mode();
+        // Reuse the already-loaded list instead of re-reading `personal.json`
+        // and `accounts.json` through `active_account()`.
+        let active_id = wb::active_account_id();
+        let active = match active_id {
+            Some(id) => accounts
+                .iter()
+                .find(|a| a.get("id").and_then(Value::as_str) == Some(id.as_str()))
+                .map(wb::sanitized_account),
+            None => None,
+        };
+        let providers = store::list_all(&state.db).unwrap_or_default().len();
+        Json(json!({
+            "edition": "personal",
+            "mode": mode,
+            "guest": mode == "guest",
+            "local_user": local_user(&state).username,
+            "accounts_file": wb::accounts_file().display().to_string(),
+            "accounts": public,
+            "active_account": active,
+            "provider_count": providers,
+        }))
+    })
+    .await
+}
+
+/// List locally signed-in WorkBuddy accounts (tokens never exposed).
+pub async fn accounts() -> Result<Json<Value>> {
+    match wb::load_accounts() {
+        Ok(items) => Ok(Json(json!({
+            "ok": true,
+            "accounts": items.iter().map(wb::sanitized_account).collect::<Vec<_>>(),
+        }))),
+        Err(e) => Ok(Json(json!({"ok": false, "error": e, "accounts": []}))),
+    }
+}
+
+/// Export all local WorkBuddy accounts as a backup file (tokens included).
+/// Guests cannot export: the file contains another account's credentials.
+pub async fn export_accounts_file() -> Result<Json<Value>> {
+    let _ = require_account()?;
+    let accounts = blocking(|| wb::export_account_file())
+        .await?
+        .map_err(spawn_err)?;
+    Ok(Json(json!({"ok": true, "accounts": accounts, "total": accounts.len()})))
+}
+
+/// Import accounts from a backup file and merge them into the local store.
+/// Guests cannot import: imported accounts must be selected via a real login.
+pub async fn import_accounts_file(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let _ = require_account()?;
+    let file_text = body
+        .get("file_text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad("FILE_TEXT_REQUIRED", "file_text is required"))?
+        .to_string();
+    let result = blocking(move || wb::import_account_file(&file_text))
+        .await?
+        .map_err(spawn_err)?;
+    Ok(Json(result))
+}
+
+/// "Log in": select a local WorkBuddy account, or continue as a guest.
+/// Guests keep third-party models and local settings but cannot use official
+/// models or query credits.
+pub async fn login(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let guest = body.get("guest").and_then(Value::as_bool) == Some(true)
+        || body.get("account_id").and_then(Value::as_str) == Some("guest");
+    if guest {
+        let acc = wb::select_guest().map_err(|e| fail(500, "INTERNAL_ERROR", e))?;
+        return Ok(Json(json!({"ok": true, "mode": "guest", "account": acc})));
+    }
+    let id = body
+        .get("account_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad("ACCOUNT_ID_REQUIRED", "account_id or guest is required"))?;
+    let acc = wb::select_account(id).map_err(|e| bad("ACCOUNT_NOT_FOUND", e))?;
+    Ok(Json(json!({"ok": true, "mode": "account", "account": acc})))
+}
+
+pub async fn logout() -> Result<Json<Value>> {
+    wb::clear_active_account().map_err(|e| fail(500, "INTERNAL_ERROR", e))?;
+    Ok(Json(json!({"ok": true})))
+}
+
+fn require_account() -> Result<Value> {
+    // One state read + one account-store read in the common (signed-in) case;
+    // the guest distinction is only checked when no account is selected.
+    match wb::active_account() {
+        Ok(Some(acc)) => Ok(acc),
+        Ok(None) => {
+            if wb::is_guest() {
+                Err(fail(
+                    403,
+                    "OFFICIAL_UNAVAILABLE_FOR_GUEST",
+                    "游客模式无法使用官方模型和积分，请先登录 WorkBuddy 账号",
+                ))
+            } else {
+                Err(fail(
+                    401,
+                    "ACCOUNT_REQUIRED",
+                    "select a local WorkBuddy account first",
+                ))
+            }
+        }
+        Err(e) => Err(bad("ACCOUNT_STORE_ERROR", e)),
+    }
+}
+
+async fn blocking<F, T>(f: F) -> Result<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| fail(500, "INTERNAL_ERROR", e.to_string()))
+}
+
+// ───────────────────── official models / chat / credits ─────────────────────
+
+pub async fn official_models() -> Result<Json<Value>> {
+    let acc = require_account()?;
+    let result = blocking(move || wb::official_models(&acc)).await?;
+    Ok(Json(result.map_err(spawn_err)?))
+}
+
+pub async fn official_chat(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let acc = require_account()?;
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad("MODEL_REQUIRED", "model is required"))?
+        .to_string();
+    if body.get("messages").and_then(Value::as_array).is_none() {
+        return Err(bad("MESSAGES_REQUIRED", "messages is required"));
+    }
+    let (mut body, reasoning_mode, reasoning_effort) = wb::take_reasoning(&body);
+    skills::augment_chat_body(&mut body);
+    memory::augment_chat_body(&mut body);
+    knowledge::augment_chat_body(&mut body);
+    wb::apply_official_reasoning(&mut body, reasoning_mode.as_deref(), reasoning_effort.as_deref());
+    let request_id = chat_request_id(&body);
+    let debit_model = model.clone();
+    let result = blocking(move || wb::official_chat(&acc, &model, &body)).await?;
+    Ok(Json(attach_chat_credit(result.map_err(spawn_err)?, &debit_model, &request_id)))
+}
+
+pub async fn credits() -> Result<Json<Value>> {
+    let acc = require_account()?;
+    let result = blocking(move || wb::credits(&acc)).await?;
+    Ok(Json(result.map_err(spawn_err)?))
+}
+
+// ───────────────────────── third-party models ─────────────────────────
+
+fn mask_key(key: Option<&str>) -> Value {
+    match key {
+        Some(k) if !k.is_empty() => {
+            let shown: String = k.chars().take(4).collect();
+            Value::String(format!("{shown}****"))
+        }
+        _ => Value::Null,
+    }
+}
+
+fn public_provider(row: &store::ProviderRow) -> Value {
+    let models = wb::enrich_provider_models(
+        &row.get_models(),
+        &row.kind,
+        row.base_url.as_deref().unwrap_or(""),
+        &row.name,
+    );
+    json!({
+        "id": row.id,
+        "name": row.name,
+        "kind": row.kind,
+        "base_url": row.base_url,
+        "api_key": mask_key(row.api_key.as_deref()),
+        "api_key_set": row.api_key.as_deref().is_some_and(|s| !s.is_empty()),
+        "extra_headers": row.extra().get("headers").cloned().unwrap_or_else(|| json!({})),
+        "models": models,
+        "note": row.note,
+        "enabled": row.enabled,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    })
+}
+
+// ───────────────────── WorkBuddy conversation transfer ─────────────────────
+
+/// Whether local WorkBuddy data (db + transcripts) is available.
+pub async fn workbuddy_status() -> Json<Value> {
+    match blocking(wb_transfer::status).await {
+        Ok(v) => Json(v),
+        Err(_) => Json(json!({"ok": false, "error": "读取 WorkBuddy 状态失败"})),
+    }
+}
+
+/// Active WorkBuddy sessions with transcript availability / size.
+pub async fn workbuddy_sessions() -> Result<Json<Value>> {
+    let result = blocking(wb_transfer::list_sessions).await?;
+    Ok(Json(result.map_err(|e| fail(404, "WORKBUDDY_UNAVAILABLE", e))?))
+}
+
+/// Convert selected WorkBuddy sessions into personal-edition session data.
+pub async fn workbuddy_import(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let ids: Vec<String> = body
+        .get("ids")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if ids.is_empty() {
+        return Err(bad("IDS_REQUIRED", "请选择要转移的 WorkBuddy 会话"));
+    }
+    let result = blocking(move || wb_transfer::import_sessions(&ids)).await?;
+    Ok(Json(result.map_err(|e| bad("WORKBUDDY_IMPORT_FAILED", e))?))
+}
+
+pub async fn list_providers(State(state): State<Arc<AppState>>) -> Result<Json<Value>> {
+    let rows = store::list_all(&state.db).map_err(|e| fail(500, "INTERNAL_ERROR", e.to_string()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "providers": rows.iter().map(public_provider).collect::<Vec<_>>(),
+        "count": rows.len(),
+    })))
+}
+
+fn str_field(body: &Value, key: &str) -> Option<String> {
+    body.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn models_json(body: &Value) -> std::result::Result<Option<String>, ApiError> {
+    let Some(raw) = body.get("models") else {
+        return Ok(None);
+    };
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| bad("MODELS_INVALID", "models must be an array"))?;
+    let mut out: Vec<(String, Value)> = Vec::new();
+    for item in arr {
+        let entry = match item {
+            Value::String(id) => json!({"id": id.trim(), "name": id.trim()}),
+            Value::Object(map) => {
+                let id = map
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| bad("MODELS_INVALID", "each model needs an id"))?;
+                let mut entry = Map::new();
+                entry.insert("id".into(), json!(id));
+                entry.insert(
+                    "name".into(),
+                    json!(map.get("name").and_then(Value::as_str).unwrap_or(id)),
+                );
+                for key in ["context_window", "max_input_tokens", "max_output_tokens"] {
+                    if let Some(n) = map.get(key).and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                    }) {
+                        if n > 0 {
+                            let dst = if key == "max_input_tokens" {
+                                "context_window"
+                            } else {
+                                key
+                            };
+                            entry.insert(dst.into(), json!(n));
+                        }
+                    }
+                }
+                if let Some(rc) = map.get("reasoning_config").filter(|v| v.is_object()) {
+                    entry.insert("reasoning_config".into(), rc.clone());
+                }
+                Value::Object(entry)
+            }
+            _ => return Err(bad("MODELS_INVALID", "unsupported model entry")),
+        };
+        let id = entry.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        if !out.iter().any(|(existing, _)| existing == &id) {
+            out.push((id, entry));
+        }
+    }
+    Ok(Some(
+        Value::Array(out.into_iter().map(|(_, v)| v).collect()).to_string(),
+    ))
+}
+
+fn headers_extra(body: &Value) -> std::result::Result<Option<String>, ApiError> {
+    let Some(raw) = body.get("extra_headers") else {
+        return Ok(None);
+    };
+    let map = raw
+        .as_object()
+        .ok_or_else(|| bad("EXTRA_HEADERS_INVALID", "extra_headers must be an object"))?;
+    let mut headers = Map::new();
+    for (k, v) in map {
+        let text = v
+            .as_str()
+            .ok_or_else(|| bad("EXTRA_HEADERS_INVALID", "header values must be strings"))?;
+        headers.insert(k.clone(), Value::String(text.to_string()));
+    }
+    let mut extra = Map::new();
+    extra.insert("headers".into(), Value::Object(headers));
+    Ok(wb::extra_headers_blob(&extra))
+}
+
+pub async fn create_provider(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Result<(StatusCode, Json<Value>)> {
+    let name = str_field(&body, "name")
+        .ok_or_else(|| bad("NAME_REQUIRED", "name is required"))?;
+    if store::get_by_name(&state.db, &name)
+        .map_err(|e| fail(500, "INTERNAL_ERROR", e.to_string()))?
+        .is_some()
+    {
+        return Err(fail(409, "NAME_TAKEN", "provider name is already in use"));
+    }
+    let kind = str_field(&body, "kind").unwrap_or_else(|| "openai".into());
+    let base_url = str_field(&body, "base_url");
+    let api_key = str_field(&body, "api_key");
+    let note = str_field(&body, "note");
+    let models = models_json(&body)?;
+    let extra = headers_extra(&body)?;
+    let id = store::create(
+        &state.db,
+        store::NewProvider {
+            name: &name,
+            kind: &kind,
+            base_url: base_url.as_deref(),
+            api_key: api_key.as_deref(),
+            extra_json: extra.as_deref(),
+            models_json: models.as_deref(),
+            note: note.as_deref(),
+        },
+    )
+    .map_err(|e| fail(500, "INTERNAL_ERROR", e.to_string()))?;
+    let row = store::get(&state.db, id)
+        .map_err(|e| fail(500, "INTERNAL_ERROR", e.to_string()))?
+        .ok_or_else(|| fail(500, "INTERNAL_ERROR", "provider vanished"))?;
+    Ok((StatusCode::CREATED, Json(public_provider(&row))))
+}
+
+fn parse_id(raw: &str) -> Result<i64> {
+    raw.parse::<i64>()
+        .map_err(|_| bad("PROVIDER_ID_INVALID", "invalid provider id"))
+}
+
+pub async fn patch_provider(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    let pid = parse_id(&id)?;
+    let existing = store::get(&state.db, pid)
+        .map_err(|e| fail(500, "INTERNAL_ERROR", e.to_string()))?
+        .ok_or_else(|| fail(404, "NOT_FOUND", "provider not found"))?;
+    let mut upd = store::ProviderUpdate::default();
+    if let Some(v) = str_field(&body, "kind") {
+        upd.kind = Some(Some(v));
+    }
+    if let Some(v) = str_field(&body, "base_url") {
+        upd.base_url = Some(Some(v));
+    }
+    if let Some(v) = str_field(&body, "api_key") {
+        upd.api_key = Some(Some(v));
+    }
+    if body.get("api_key").is_some_and(Value::is_null) {
+        upd.api_key = Some(None);
+    }
+    if let Some(v) = str_field(&body, "note") {
+        upd.note = Some(Some(v));
+    }
+    if body.get("note").is_some_and(Value::is_null) {
+        upd.note = Some(None);
+    }
+    if let Some(v) = models_json(&body)? {
+        upd.models_json = Some(Some(v));
+    }
+    if let Some(v) = headers_extra(&body)? {
+        upd.extra_json = Some(Some(v));
+    }
+    if let Some(v) = body.get("enabled").and_then(Value::as_bool) {
+        upd.enabled = Some(v);
+    }
+    if let Some(raw) = body.get("name") {
+        let name = raw
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| bad("NAME_REQUIRED", "name cannot be empty"))?;
+        if name != existing.name
+            && store::get_by_name(&state.db, name)
+                .map_err(|e| fail(500, "INTERNAL_ERROR", e.to_string()))?
+                .is_some()
+        {
+            return Err(fail(409, "NAME_TAKEN", "provider name is already in use"));
+        }
+        // The store has no name update; keep the original name on purpose so
+        // model refs stay stable (rename = delete + add).
+    }
+    store::update(&state.db, pid, upd)
+        .map_err(|e| fail(500, "INTERNAL_ERROR", e.to_string()))?;
+    let row = store::get(&state.db, pid)
+        .map_err(|e| fail(500, "INTERNAL_ERROR", e.to_string()))?
+        .ok_or_else(|| fail(404, "NOT_FOUND", "provider not found"))?;
+    Ok(Json(public_provider(&row)))
+}
+
+pub async fn delete_provider(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    let pid = parse_id(&id)?;
+    store::delete(&state.db, pid).map_err(|e| fail(500, "INTERNAL_ERROR", e.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Connectivity check for a newly added third-party model.
+pub async fn test_provider(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    let pid = parse_id(&id)?;
+    let row = store::get(&state.db, pid)
+        .map_err(|e| fail(500, "INTERNAL_ERROR", e.to_string()))?
+        .ok_or_else(|| fail(404, "NOT_FOUND", "provider not found"))?;
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let result = blocking(move || probe::probe_provider_row(&row, model.as_deref(), None, None, None))
+        .await?;
+    Ok(Json(result))
+}
+
+/// Discover models from the third-party provider (`GET {base}/models`) and
+/// persist them, so "add then use" needs no manual typing of model ids.
+pub async fn fetch_models(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    let pid = parse_id(&id)?;
+    let row = store::get(&state.db, pid)
+        .map_err(|e| fail(500, "INTERNAL_ERROR", e.to_string()))?
+        .ok_or_else(|| fail(404, "NOT_FOUND", "provider not found"))?;
+    let base = row.base_url.clone();
+    let key = row.api_key.clone().unwrap_or_default();
+    let extra = row.extra_json.clone();
+    let result =
+        blocking(move || probe::fetch_openai_compatible_models(base.as_deref(), &key, extra.as_deref()))
+            .await?;
+    if result.get("ok").and_then(Value::as_bool) == Some(true) {
+        let models = result
+            .get("models")
+            .cloned()
+            .unwrap_or_else(|| json!([]))
+            .to_string();
+        store::update(
+            &state.db,
+            pid,
+            store::ProviderUpdate {
+                models_json: Some(Some(models)),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| fail(500, "INTERNAL_ERROR", e.to_string()))?;
+    }
+    Ok(Json(result))
+}
+
+/// Unified chat: `model: "official/<id>"` (or a bare official model id) goes
+/// to the WorkBuddy account; `model: "<provider>/<id>"` goes to a third-party
+/// OpenAI-compatible provider.
+pub async fn chat(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad("MODEL_REQUIRED", "model is required"))?
+        .to_string();
+    if body.get("messages").and_then(Value::as_array).is_none() {
+        return Err(bad("MESSAGES_REQUIRED", "messages is required"));
+    }
+    let (mut body, reasoning_mode, reasoning_effort) = wb::take_reasoning(&body);
+    let supports_images = body.get("supports_images").and_then(Value::as_bool).unwrap_or(false);
+    let _ = uploads::inject_images(&mut body, supports_images).map_err(upload_err)?;
+    if let Some(map) = body.as_object_mut() { map.remove("supports_images"); }
+    skills::augment_chat_body(&mut body);
+    memory::augment_chat_body(&mut body);
+    knowledge::augment_chat_body(&mut body);
+    let (provider_name, model_id) = match model.split_once('/') {
+        Some(("official", id)) | Some(("workbuddy", id)) => (None, id.to_string()),
+        Some((p, id)) => (Some(p.to_string()), id.to_string()),
+        None => (None, model.clone()),
+    };
+    let request_id = chat_request_id(&body);
+    let debit_model = model.clone();
+    match provider_name {
+        None => {
+            let acc = require_account()?;
+            let mut forward = body;
+            wb::apply_official_reasoning(
+                &mut forward,
+                reasoning_mode.as_deref(),
+                reasoning_effort.as_deref(),
+            );
+            let result = blocking(move || wb::official_chat(&acc, &model_id, &forward)).await?;
+            Ok(Json(attach_chat_credit(result.map_err(spawn_err)?, &debit_model, &request_id)))
+        }
+        Some(name) => {
+            let row = store::get_by_name(&state.db, &name)
+                .map_err(|e| fail(500, "INTERNAL_ERROR", e.to_string()))?
+                .ok_or_else(|| fail(404, "PROVIDER_NOT_FOUND", format!("provider {name} not found")))?;
+            if !row.enabled {
+                return Err(bad("PROVIDER_DISABLED", format!("provider {name} is disabled")));
+            }
+            let mut forward = body;
+            probe::apply_reasoning_payload(
+                &mut forward,
+                probe::kind_to_protocol(&row.kind),
+                row.base_url.as_deref().unwrap_or(""),
+                &model_id,
+                reasoning_mode.as_deref(),
+                reasoning_effort.as_deref(),
+            );
+            let result = blocking(move || probe::chat_completions(&row, &model_id, &forward)).await?;
+            if result.get("ok").and_then(Value::as_bool) == Some(true) {
+                Ok(Json(attach_chat_credit(result, &debit_model, &request_id)))
+            } else {
+                Err(fail(
+                    502,
+                    "UPSTREAM_ERROR",
+                    result
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("upstream call failed"),
+                ))
+            }
+        }
+    }
+}
+
+/// Streaming chat: same routing rules as [`chat`], but the answer is relayed
+/// as SSE events — `{"type":"delta","text":...}` while generating, then
+/// `{"type":"done","text":...}` or `{"type":"error","message":...}`.
+pub async fn chat_stream(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad("MODEL_REQUIRED", "model is required"))?
+        .to_string();
+    if body.get("messages").and_then(Value::as_array).is_none() {
+        return Err(bad("MESSAGES_REQUIRED", "messages is required"));
+    }
+    let (mut body, reasoning_mode, reasoning_effort) = wb::take_reasoning(&body);
+    let supports_images = body.get("supports_images").and_then(Value::as_bool).unwrap_or(false);
+    let image_report = uploads::inject_images(&mut body, supports_images).map_err(upload_err)?;
+    if let Some(map) = body.as_object_mut() { map.remove("supports_images"); }
+    skills::augment_chat_body(&mut body);
+    memory::augment_chat_body(&mut body);
+    knowledge::augment_chat_body(&mut body);
+    let (provider_name, model_id) = match model.split_once('/') {
+        Some(("official", id)) | Some(("workbuddy", id)) => (None, id.to_string()),
+        Some((p, id)) => (Some(p.to_string()), id.to_string()),
+        None => (None, model.clone()),
+    };
+    let request_id = chat_request_id(&body);
+    let debit_model = model.clone();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Event>(128);
+    // Non-silent degradation for text-only models: the client already knows
+    // supports_images, but emit an explicit event when images were dropped.
+    if image_report.get("degraded").and_then(Value::as_bool) == Some(true) {
+        let _ = tx.try_send(Event::default().data(
+            json!({"type": "notice", "message": image_report.get("reason").and_then(Value::as_str).unwrap_or("图片未发送")}).to_string()
+        ));
+    }
+    let send_event = |tx: &tokio::sync::mpsc::Sender<Event>, payload: Value| {
+        let _ = tx.blocking_send(Event::default().data(payload.to_string()));
+    };
+    // Map a core stream piece to the SSE event the dashboard consumes.
+    let event_of = |piece: wb::StreamDelta<'_>| match piece {
+        wb::StreamDelta::Content(t) => json!({"type": "delta", "text": t}),
+        wb::StreamDelta::Reasoning(t) => json!({"type": "thinking", "text": t}),
+    };
+    // A non-capturing (Copy) closure so both match arms can move it.
+    let done_event = |text: String, reasoning: String, usage: Value, credit: Value| {
+        let mut ev = json!({"type": "done", "text": text, "reasoning": reasoning, "usage": usage});
+        if !credit.is_null() {
+            if let Some(map) = ev.as_object_mut() { map.insert("credit_account".into(), credit); }
+        }
+        ev
+    };
+    let debit_for = |usage: &Value, model: &str, rid: &str| -> Value {
+        if usage.is_null() { return Value::Null; }
+        credit_accounts::apply_chat_debit(model, usage, rid).unwrap_or(Value::Null)
+    };
+    // 4.2: surface upstream tool_calls as SSE events for the client tool cards.
+    // No tool calls → no events, so tool-free behaviour is byte-for-byte unchanged.
+    let emit_tool_calls = |tx: &tokio::sync::mpsc::Sender<Event>, response: &Value| {
+        for ev in agent_mcp::tool_call_events(response) {
+            let _ = tx.blocking_send(Event::default().data(ev.to_string()));
+        }
+    };
+    match provider_name {
+        None => {
+            let acc = require_account()?;
+            let mut forward = body;
+            wb::apply_official_reasoning(
+                &mut forward,
+                reasoning_mode.as_deref(),
+                reasoning_effort.as_deref(),
+            );
+            tokio::task::spawn_blocking(move || {
+                let mut on_delta = |piece: wb::StreamDelta<'_>| {
+                    tx.blocking_send(Event::default().data(event_of(piece).to_string()))
+                        .is_ok()
+                };
+                match wb::official_chat_stream(&acc, &model_id, &forward, &mut on_delta) {
+                    Ok(full) => {
+                        let response = full.get("response").cloned().unwrap_or(Value::Null);
+                        let text = response
+                            .pointer("/choices/0/message/content")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let reasoning = response
+                            .get("reasoning_content")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let usage = response.get("usage").cloned().unwrap_or(Value::Null);
+                        let credit = debit_for(&usage, &debit_model, &request_id);
+                        emit_tool_calls(&tx, &response);
+                        send_event(&tx, done_event(text, reasoning, usage, credit));
+                    }
+                    Err(err) => send_event(&tx, json!({"type": "error", "message": err})),
+                }
+            });
+        }
+        Some(name) => {
+            let row = store::get_by_name(&state.db, &name)
+                .map_err(|e| fail(500, "INTERNAL_ERROR", e.to_string()))?
+                .ok_or_else(|| {
+                    fail(404, "PROVIDER_NOT_FOUND", format!("provider {name} not found"))
+                })?;
+            if !row.enabled {
+                return Err(bad(
+                    "PROVIDER_DISABLED",
+                    format!("provider {name} is disabled"),
+                ));
+            }
+            let mut forward = body;
+            probe::apply_reasoning_payload(
+                &mut forward,
+                probe::kind_to_protocol(&row.kind),
+                row.base_url.as_deref().unwrap_or(""),
+                &model_id,
+                reasoning_mode.as_deref(),
+                reasoning_effort.as_deref(),
+            );
+            tokio::task::spawn_blocking(move || {
+                let mut sent_any = false;
+                let mut on_delta = |piece: wb::StreamDelta<'_>| {
+                    sent_any = true;
+                    tx.blocking_send(Event::default().data(event_of(piece).to_string()))
+                        .is_ok()
+                };
+                let mut result = probe::chat_completions_stream(
+                    &row,
+                    &model_id,
+                    &forward,
+                    &mut on_delta,
+                );
+                let protocol = probe::kind_to_protocol(&row.kind);
+                if result.get("ok").and_then(Value::as_bool) != Some(true) && !sent_any {
+                    // Streaming was rejected before any text arrived: fall
+                    // back to the non-streaming call and emit it in one piece.
+                    result = probe::chat_completions(&row, &model_id, &forward);
+                    if result.get("ok").and_then(Value::as_bool) == Some(true) {
+                        let response = result.get("response").cloned().unwrap_or(Value::Null);
+                        let text = probe::response_text(&response, protocol);
+                        let reasoning = probe::response_reasoning(&response, protocol);
+                        let usage = response.get("usage").cloned().unwrap_or(Value::Null);
+                        if !text.is_empty() {
+                            send_event(&tx, json!({"type": "delta", "text": text}));
+                        }
+                        let credit = debit_for(&usage, &debit_model, &request_id);
+                        emit_tool_calls(&tx, &response);
+                        send_event(&tx, done_event(text, reasoning, usage, credit));
+                        return;
+                    }
+                }
+                if result.get("ok").and_then(Value::as_bool) == Some(true) {
+                    let response = result.get("response").cloned().unwrap_or(Value::Null);
+                    let text = probe::response_text(&response, protocol);
+                    let reasoning = probe::response_reasoning(&response, protocol);
+                    let usage = response.get("usage").cloned().unwrap_or(Value::Null);
+                    let credit = debit_for(&usage, &debit_model, &request_id);
+                    emit_tool_calls(&tx, &response);
+                    send_event(&tx, done_event(text, reasoning, usage, credit));
+                } else {
+                    let err = result
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("upstream call failed")
+                        .to_string();
+                    send_event(&tx, json!({"type": "error", "message": err}));
+                }
+            });
+        }
+    }
+    let stream = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|event| (Ok::<Event, Infallible>(event), rx))
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+// ───────────────── image attachments (4.1) ─────────────────
+
+pub async fn upload_image(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let out = blocking(move || uploads::store_image(&body)).await?.map_err(upload_err)?;
+    Ok(Json(out))
+}
+
+pub async fn list_uploads() -> Result<Json<Value>> {
+    let out = blocking(uploads::list_images).await?.map_err(upload_err)?;
+    Ok(Json(out))
+}
+
+pub async fn delete_upload(Path(id): Path<String>) -> Result<Json<Value>> {
+    let out = blocking(move || uploads::delete_image(&id)).await?.map_err(upload_err)?;
+    Ok(Json(out))
+}
+
+// ───────────────────────── local skills (SKILL.md library) ─────────────────────────
+
+fn skill_err(err: skills::SkillError) -> ApiError {
+    ApiError::plain(
+        err.status,
+        json!({"error": {"code": err.code, "message": err.message}}),
+    )
+}
+
+pub async fn list_skills() -> Result<Json<Value>> {
+    let items = blocking(skills::list_skills).await?.map_err(skill_err)?;
+    let count = items.len();
+    Ok(Json(json!({"ok": true, "skills": items, "count": count})))
+}
+
+pub async fn get_skill(Path(slug): Path<String>) -> Result<Json<Value>> {
+    let skill = blocking(move || skills::get_skill(&slug))
+        .await?
+        .map_err(skill_err)?;
+    Ok(Json(json!({"ok": true, "skill": skill})))
+}
+
+pub async fn create_skill(
+    Json(body): Json<Value>,
+) -> Result<(StatusCode, Json<Value>)> {
+    let content = body
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let slug = body
+        .get("slug")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let overwrite = body
+        .get("overwrite")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let extra = body.get("files").cloned();
+    let skill = blocking(move || {
+        skills::create_skill(slug.as_deref(), &content, extra.as_ref(), overwrite)
+    })
+    .await?
+    .map_err(skill_err)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"ok": true, "skill": skill})),
+    ))
+}
+
+pub async fn update_skill(
+    Path(slug): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    let content = body
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let skill = blocking(move || skills::update_skill(&slug, &content))
+        .await?
+        .map_err(skill_err)?;
+    Ok(Json(json!({"ok": true, "skill": skill})))
+}
+
+pub async fn delete_skill(Path(slug): Path<String>) -> Result<StatusCode> {
+    blocking(move || skills::delete_skill(&slug))
+        .await?
+        .map_err(skill_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn enable_skill(Path(slug): Path<String>) -> Result<Json<Value>> {
+    let skill = blocking(move || skills::set_enabled(&slug, true))
+        .await?
+        .map_err(skill_err)?;
+    Ok(Json(json!({"ok": true, "skill": skill})))
+}
+
+pub async fn disable_skill(Path(slug): Path<String>) -> Result<Json<Value>> {
+    let skill = blocking(move || skills::set_enabled(&slug, false))
+        .await?
+        .map_err(skill_err)?;
+    Ok(Json(json!({"ok": true, "skill": skill})))
+}
+
+/// Import skills from a ZIP upload (`zip_base64`), a remote URL (`url`), or an
+/// already-parsed `files` payload. Returns the imported skill summaries.
+pub async fn import_skills(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let overwrite = body
+        .get("overwrite")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let filename = body
+        .get("filename")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("imported-skill.zip")
+        .to_string();
+    if let Some(url) = body
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    {
+        let out = blocking(move || skills::import_url(&url, overwrite))
+            .await?
+            .map_err(skill_err)?;
+        return Ok(Json(json!({
+            "ok": true,
+            "imported": out.get("imported").cloned().unwrap_or(Value::Array(Vec::new())),
+            "count": out.get("count").cloned().unwrap_or(json!(0)),
+        })));
+    }
+    if let Some(raw) = body
+        .get("zip_base64")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+    {
+        let out = blocking(move || skills::import_base64(&raw, &filename, overwrite))
+            .await?
+            .map_err(skill_err)?;
+        return Ok(Json(json!({
+            "ok": true,
+            "imported": out.get("imported").cloned().unwrap_or(Value::Array(Vec::new())),
+            "count": out.get("count").cloned().unwrap_or(json!(0)),
+        })));
+    }
+    Err(bad(
+        "SKILL_IMPORT_SOURCE_REQUIRED",
+        "provide zip_base64 or url",
+    ))
+}
+
+fn zip_response(bytes: Vec<u8>, filename: &str) -> Result<Response> {
+    let safe: String = filename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+    let safe = if safe.is_empty() { "skills.zip".into() } else { format!("{safe}.zip") };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/zip")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{safe}\""),
+        )
+        .body(axum::body::Body::from(bytes))
+        .map_err(|e| fail(500, "INTERNAL_ERROR", e.to_string()))
+}
+
+pub async fn export_skill(Path(slug): Path<String>) -> Result<Response> {
+    let name = slug.clone();
+    let bytes = blocking(move || skills::export_zip(&[slug]))
+        .await?
+        .map_err(skill_err)?;
+    zip_response(bytes, &name)
+}
+
+/// Export several selected skills into one archive (`{slugs: [...]}`); an
+/// empty list exports every installed skill.
+pub async fn export_skills(Json(body): Json<Value>) -> Result<Response> {
+    let slugs: Vec<String> = body
+        .get("slugs")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let bytes = blocking(move || skills::export_zip(&slugs))
+        .await?
+        .map_err(skill_err)?;
+    zip_response(bytes, "octop-skills")
+}
+
+// ───────────────────────── prompt assist (AI polish) ─────────────────────────
+
+use octop_core::personal_assist as assist_kinds;
+
+/// Catalogue of supported one-shot assist kinds (1.15.0).
+pub async fn assist_kinds_list() -> Json<Value> {
+    Json(assist_kinds::kinds())
+}
+
+fn strip_thinking_tags(raw: &str) -> String {
+    let mut text = raw.trim().to_string();
+    for tag in ["think", "thinking"] {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        loop {
+            let lower = text.to_ascii_lowercase();
+            let Some(start) = lower.find(&open) else {
+                break;
+            };
+            if let Some(rel) = lower[start..].find(&close) {
+                let end = start + rel + close.len();
+                text.replace_range(start..end, "");
+            } else {
+                text = text[start + open.len()..].to_string();
+            }
+        }
+    }
+    text.trim().to_string()
+}
+
+/// One-shot prompt enhancement used by the composer's "AI 润色提示词" button.
+/// Routes through the currently selected model (official or third-party).
+pub async fn assist(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    let kind = body
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("chat.prompt")
+        .trim()
+        .to_string();
+    if !assist_kinds::is_supported(&kind) {
+        return Err(bad(
+            "UNSUPPORTED_KIND",
+            format!("unsupported assist kind: {kind}"),
+        ));
+    }
+    let draft = body
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if draft.is_empty() {
+        return Err(bad("TEXT_REQUIRED", "text is required"));
+    }
+    if draft.chars().count() > 20000 {
+        return Err(bad("TEXT_TOO_LONG", "text is too long to enhance"));
+    }
+    // 1.9.0: a dedicated prompt-enhancement model (and its parameters) can be
+    // configured in Settings. When none is configured the request body's model
+    // is used, preserving the original behaviour.
+    let eff = octop_core::personal_prompt_enhance::effective(
+        body.get("model").and_then(Value::as_str),
+    );
+    let model = eff
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad("MODEL_REQUIRED", "model is required"))?
+        .to_string();
+    let polish_system = eff
+        .get("system_prompt")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| assist_kinds::system_for(&kind).unwrap_or(assist_kinds::default_system()));
+    let user_prompt = assist_kinds::user_for(&kind, &draft)
+        .unwrap_or_else(|| assist_kinds::user_for("chat.prompt", &draft).unwrap());
+    let messages = json!([
+        {"role": "system", "content": polish_system},
+        {"role": "user", "content": user_prompt},
+    ]);
+    let mut payload = json!({"messages": messages, "max_tokens": eff.get("max_tokens").and_then(Value::as_u64).unwrap_or(4096)});
+    if let (Some(map), Some(temp)) = (payload.as_object_mut(), eff.get("temperature").and_then(Value::as_f64)) {
+        map.insert("temperature".into(), json!(temp));
+    }
+    let (provider_name, model_id) = match model.split_once('/') {
+        Some(("official", id)) | Some(("workbuddy", id)) => (None, id.to_string()),
+        Some((p, id)) => (Some(p.to_string()), id.to_string()),
+        None => (None, model.clone()),
+    };
+    let text = match provider_name {
+        None => {
+            let acc = require_account()?;
+            let payload = payload.clone();
+            let result = blocking(move || wb::official_chat(&acc, &model_id, &payload)).await?;
+            let full = result.map_err(spawn_err)?;
+            let response = full.get("response").cloned().unwrap_or(Value::Null);
+            response
+                .pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        }
+        Some(name) => {
+            let row = store::get_by_name(&state.db, &name)
+                .map_err(|e| fail(500, "INTERNAL_ERROR", e.to_string()))?
+                .ok_or_else(|| fail(404, "PROVIDER_NOT_FOUND", format!("provider {name} not found")))?;
+            if !row.enabled {
+                return Err(bad(
+                    "PROVIDER_DISABLED",
+                    format!("provider {name} is disabled"),
+                ));
+            }
+            let protocol = probe::kind_to_protocol(&row.kind).to_string();
+            let out = blocking(move || probe::chat_completions(&row, &model_id, &payload)).await?;
+            if out.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Err(fail(
+                    502,
+                    "UPSTREAM_ERROR",
+                    out.get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("upstream call failed")
+                        .to_string(),
+                ));
+            }
+            let response = out.get("response").cloned().unwrap_or(Value::Null);
+            probe::response_text(&response, &protocol)
+        }
+    };
+    let text = strip_thinking_tags(&text);
+    if text.is_empty() {
+        return Err(fail(502, "EMPTY_RESULT", "模型未返回增强结果"));
+    }
+    Ok(Json(json!({"ok": true, "text": text})))
+}
+
+// ───────────────────────── local memory (long-term notes) ─────────────────────────
+
+fn memory_err(err: memory::MemoryError) -> ApiError {
+    ApiError::plain(
+        err.status,
+        json!({"error": {"code": err.code, "message": err.message}}),
+    )
+}
+
+pub async fn list_memory() -> Json<Value> {
+    Json(memory::list())
+}
+
+pub async fn add_memory(Json(body): Json<Value>) -> Result<(StatusCode, Json<Value>)> {
+    let text = body
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let tags = body.get("tags").cloned().unwrap_or_else(|| json!([]));
+    let out = blocking(move || memory::add(&text, &tags))
+        .await?
+        .map_err(memory_err)?;
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+pub async fn update_memory(
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    let out = blocking(move || memory::update(&id, &body))
+        .await?
+        .map_err(memory_err)?;
+    Ok(Json(out))
+}
+
+pub async fn delete_memory(Path(id): Path<String>) -> Result<Json<Value>> {
+    blocking(move || memory::remove(&id))
+        .await?
+        .map_err(memory_err)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn clear_memory() -> Result<Json<Value>> {
+    let out = blocking(memory::clear).await?.map_err(memory_err)?;
+    Ok(Json(out))
+}
+
+pub async fn set_memory_settings(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let enabled = body
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| bad("ENABLED_REQUIRED", "enabled must be a boolean"))?;
+    let out = blocking(move || memory::set_enabled(enabled))
+        .await?
+        .map_err(memory_err)?;
+    Ok(Json(out))
+}
+
+// ───────────────────────── custom slash commands ─────────────────────────
+
+fn slash_err(err: slash::SlashError) -> ApiError {
+    ApiError::plain(
+        err.status,
+        json!({"error": {"code": err.code, "message": err.message}}),
+    )
+}
+
+pub async fn list_slash_commands() -> Json<Value> {
+    Json(slash::list())
+}
+
+pub async fn create_slash_command(Json(body): Json<Value>) -> Result<(StatusCode, Json<Value>)> {
+    let out = blocking(move || slash::create(&body))
+        .await?
+        .map_err(slash_err)?;
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+pub async fn update_slash_command(
+    Path(slug): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    let out = blocking(move || slash::update(&slug, &body))
+        .await?
+        .map_err(slash_err)?;
+    Ok(Json(out))
+}
+
+pub async fn delete_slash_command(Path(slug): Path<String>) -> Result<Json<Value>> {
+    blocking(move || slash::remove(&slug))
+        .await?
+        .map_err(slash_err)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+// ───────────────────────── local knowledge bases ─────────────────────────
+
+fn knowledge_err(err: knowledge::KnowledgeError) -> ApiError {
+    ApiError::plain(
+        err.status,
+        json!({"error": {"code": err.code, "message": err.message}}),
+    )
+}
+
+pub async fn list_knowledge() -> Json<Value> {
+    Json(knowledge::list())
+}
+
+pub async fn set_knowledge_settings(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let enabled = body
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| bad("ENABLED_REQUIRED", "enabled must be a boolean"))?;
+    let out = blocking(move || knowledge::set_enabled(enabled))
+        .await?
+        .map_err(knowledge_err)?;
+    Ok(Json(out))
+}
+
+pub async fn create_knowledge_base(Json(body): Json<Value>) -> Result<(StatusCode, Json<Value>)> {
+    let out = blocking(move || knowledge::create_base(&body))
+        .await?
+        .map_err(knowledge_err)?;
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+pub async fn get_knowledge_base(Path(id): Path<String>) -> Result<Json<Value>> {
+    let out = blocking(move || knowledge::get_base(&id))
+        .await?
+        .map_err(knowledge_err)?;
+    Ok(Json(out))
+}
+
+pub async fn update_knowledge_base(
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    let out = blocking(move || knowledge::update_base(&id, &body))
+        .await?
+        .map_err(knowledge_err)?;
+    Ok(Json(out))
+}
+
+pub async fn delete_knowledge_base(Path(id): Path<String>) -> Result<Json<Value>> {
+    let out = blocking(move || knowledge::delete_base(&id))
+        .await?
+        .map_err(knowledge_err)?;
+    Ok(Json(out))
+}
+
+pub async fn add_knowledge_doc(
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<(StatusCode, Json<Value>)> {
+    let out = blocking(move || knowledge::add_doc(&id, &body))
+        .await?
+        .map_err(knowledge_err)?;
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+pub async fn delete_knowledge_doc(
+    Path((id, doc_id)): Path<(String, String)>,
+) -> Result<Json<Value>> {
+    let out = blocking(move || knowledge::delete_doc(&id, &doc_id))
+        .await?
+        .map_err(knowledge_err)?;
+    Ok(Json(out))
+}
+
+pub async fn search_knowledge(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let query = body
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if query.is_empty() {
+        return Err(bad("QUERY_REQUIRED", "query is required"));
+    }
+    let base_id = body
+        .get("base_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let limit = body.get("limit").and_then(Value::as_u64).unwrap_or(5) as usize;
+    let out = blocking(move || knowledge::search(&query, base_id.as_deref(), limit)).await?;
+    Ok(Json(out))
+}
+
+// ───────────────────────── local experts / personas ─────────────────────────
+
+fn expert_err(err: experts::ExpertError) -> ApiError {
+    ApiError::plain(
+        err.status,
+        json!({"error": {"code": err.code, "message": err.message}}),
+    )
+}
+
+pub async fn list_experts() -> Json<Value> {
+    Json(experts::list())
+}
+
+pub async fn create_expert(Json(body): Json<Value>) -> Result<(StatusCode, Json<Value>)> {
+    let out = blocking(move || experts::create(&body))
+        .await?
+        .map_err(expert_err)?;
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+pub async fn update_expert(
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    let out = blocking(move || experts::update(&id, &body))
+        .await?
+        .map_err(expert_err)?;
+    Ok(Json(out))
+}
+
+pub async fn delete_expert(Path(id): Path<String>) -> Result<Json<Value>> {
+    blocking(move || experts::remove(&id))
+        .await?
+        .map_err(expert_err)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn export_expert(Path(id): Path<String>) -> Result<Json<Value>> {
+    let out = blocking(move || experts::export_one(&id))
+        .await?
+        .map_err(expert_err)?;
+    Ok(Json(out))
+}
+
+pub async fn import_experts(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let out = blocking(move || experts::import(&body))
+        .await?
+        .map_err(expert_err)?;
+    Ok(Json(out))
+}
+
+/// Resolve an expert's effective model/provider/channel/task/skill-package
+/// bindings; expert overrides win over supplied globals.
+pub async fn expert_bindings(Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let global_model = body.get("global_model").and_then(Value::as_str).unwrap_or("").to_string();
+    let global_provider = body.get("global_provider").and_then(Value::as_str).unwrap_or("").to_string();
+    let out = blocking(move || experts::resolve_bindings(&id, &global_model, &global_provider))
+        .await?
+        .map_err(expert_err)?;
+    Ok(Json(out))
+}
+
+// ───────────────────────── markets (experts + skills) ─────────────────────────
+
+fn market_err(err: market::MarketError) -> ApiError {
+    ApiError::plain(
+        err.status,
+        json!({"error": {"code": err.code, "message": err.message}}),
+    )
+}
+
+fn qparam(q: &HashMap<String, String>, key: &str) -> String {
+    q.get(key).map(|s| s.trim().to_string()).unwrap_or_default()
+}
+
+pub async fn market_settings() -> Json<Value> {
+    Json(market::settings())
+}
+
+pub async fn save_market_settings(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let out = blocking(move || market::save_settings(&body))
+        .await?
+        .map_err(market_err)?;
+    Ok(Json(out))
+}
+
+pub async fn list_expert_market(Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>> {
+    let query = qparam(&q, "q");
+    let scene = qparam(&q, "scene");
+    let out = blocking(move || market::expert_market_list(&query, &scene)).await?;
+    Ok(Json(out))
+}
+
+pub async fn install_expert_market(Path(slug): Path<String>) -> Result<Json<Value>> {
+    let out = blocking(move || market::install_expert_market(&slug))
+        .await?
+        .map_err(market_err)?;
+    Ok(Json(out))
+}
+
+pub async fn list_skill_market(Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>> {
+    let query = qparam(&q, "q");
+    let section = qparam(&q, "section");
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(40);
+    let out = blocking(move || market::skill_market_list(&query, &section, limit))
+        .await?
+        .map_err(market_err)?;
+    Ok(Json(out))
+}
+
+pub async fn install_skill_market(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let slug = body
+        .get("slug")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| bad("SKILL_MARKET_SLUG_INVALID", "缺少技能标识 slug"))?;
+    let overwrite = body
+        .get("overwrite")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let out = blocking(move || market::install_skill_market(&slug, overwrite))
+        .await?
+        .map_err(market_err)?;
+    Ok(Json(out))
+}
+
+// ───────────────────────── connectors (catalog + custom MCP) ─────────────────────────
+
+fn conn_err(err: connectors::ConnError) -> ApiError {
+    ApiError::plain(
+        err.status,
+        json!({"error": {"code": err.code, "message": err.message}}),
+    )
+}
+
+pub async fn list_connectors(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let lang = q
+        .get("lang")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "zh".into());
+    Json(connectors::list(&lang))
+}
+
+pub async fn list_connector_market(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let lang = q
+        .get("lang")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "zh".into());
+    Json(connectors::market_list(&lang))
+}
+
+pub async fn install_connector_market(
+    Path(kind): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Json<Value>> {
+    let lang = q
+        .get("lang")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "zh".into());
+    let out = blocking(move || connectors::install_market(&kind, &lang))
+        .await?
+        .map_err(conn_err)?;
+    Ok(Json(out))
+}
+
+pub async fn uninstall_connector_market(Path(kind): Path<String>) -> Result<Json<Value>> {
+    let out = blocking(move || connectors::uninstall_market(&kind))
+        .await?
+        .map_err(conn_err)?;
+    Ok(Json(out))
+}
+
+pub async fn update_connector(
+    Path(kind): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    let lang = q
+        .get("lang")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "zh".into());
+    let out = blocking(move || connectors::update_builtin(&kind, &body, &lang))
+        .await?
+        .map_err(conn_err)?;
+    Ok(Json(out))
+}
+
+pub async fn create_custom_connector(
+    Json(body): Json<Value>,
+) -> Result<(StatusCode, Json<Value>)> {
+    let out = blocking(move || connectors::create_custom(&body))
+        .await?
+        .map_err(conn_err)?;
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+pub async fn update_custom_connector(
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    let out = blocking(move || connectors::update_custom(&id, &body))
+        .await?
+        .map_err(conn_err)?;
+    Ok(Json(out))
+}
+
+pub async fn delete_custom_connector(Path(id): Path<String>) -> Result<Json<Value>> {
+    let out = blocking(move || connectors::delete_custom(&id))
+        .await?
+        .map_err(conn_err)?;
+    Ok(Json(out))
+}
+
+pub async fn test_custom_connector(Path(id): Path<String>) -> Result<Json<Value>> {
+    let out = blocking(move || connectors::test_custom(&id))
+        .await?
+        .map_err(conn_err)?;
+    Ok(Json(out))
+}
+
+pub async fn export_connectors() -> Result<Json<Value>> {
+    let out = blocking(connectors::export_mcp).await?;
+    Ok(Json(out))
+}
+
+// ───────────────── 1.8.0 additions: MCP tools / installed overview / bulk ops ─────────────────
+
+pub async fn mcp_rpc_connector(
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    let out = blocking(move || connectors::mcp_rpc(&id, &body))
+        .await?
+        .map_err(conn_err)?;
+    Ok(Json(out))
+}
+
+fn mcp_err(err: agent_mcp::McpError) -> ApiError {
+    fail(err.status, err.code, err.message)
+}
+
+// ───────── 2.3: in-process agent MCP gateway + OAuth loopback ─────────
+
+pub async fn mcp_agents_rpc(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let out = blocking(move || agent_mcp::rpc(&body)).await?.map_err(mcp_err)?;
+    Ok(Json(out))
+}
+
+pub async fn oauth_begin(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let out = blocking(move || agent_mcp::begin(&body)).await?.map_err(mcp_err)?;
+    Ok(Json(out))
+}
+
+pub async fn oauth_callback(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let out = blocking(move || agent_mcp::callback(&body)).await?.map_err(mcp_err)?;
+    Ok(Json(out))
+}
+
+pub async fn installed_market_overview() -> Result<Json<Value>> {
+    let out = blocking(market::installed_overview).await?;
+    Ok(Json(out))
+}
+
+pub async fn knowledge_market_list() -> Result<Json<Value>> {
+    let out = blocking(knowledge_market::list).await?;
+    Ok(Json(out))
+}
+
+pub async fn knowledge_market_install(Json(body): Json<Value>) -> Result<(StatusCode, Json<Value>)> {
+    let slug = body.get("slug").and_then(Value::as_str).unwrap_or("").to_string();
+    let overwrite = body.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+    let out = blocking(move || knowledge_market::install(&slug, overwrite))
+        .await?
+        .map_err(knowledge_err)?;
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+pub async fn import_knowledge_docs(
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<(StatusCode, Json<Value>)> {
+    let out = blocking(move || knowledge::import_docs(&id, &body))
+        .await?
+        .map_err(knowledge_err)?;
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+pub async fn bulk_skill_state(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    let out = blocking(move || skills::set_all_enabled(enabled))
+        .await?
+        .map_err(skill_err)?;
+    Ok(Json(out))
+}
+
+// ───────────────────────── local scheduled tasks ─────────────────────────
+
+fn task_err(err: tasks::TaskError) -> ApiError {
+    ApiError::plain(
+        err.status,
+        json!({"error": {"code": err.code, "message": err.message}}),
+    )
+}
+
+pub async fn list_tasks() -> Json<Value> {
+    Json(tasks::list())
+}
+
+pub async fn create_task(Json(body): Json<Value>) -> Result<(StatusCode, Json<Value>)> {
+    let out = blocking(move || tasks::create(&body))
+        .await?
+        .map_err(task_err)?;
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+pub async fn update_task(
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    let out = blocking(move || tasks::update(&id, &body))
+        .await?
+        .map_err(task_err)?;
+    Ok(Json(out))
+}
+
+pub async fn delete_task(Path(id): Path<String>) -> Result<Json<Value>> {
+    blocking(move || tasks::remove(&id)).await?.map_err(task_err)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Execute a task synchronously (used for "run now" and the scheduler).
+fn run_task_blocking(state: &AppState, task: &Value) -> std::result::Result<String, String> {
+    let model = task
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let prompt = task
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if model.is_empty() {
+        return Err("任务未配置模型".into());
+    }
+    if prompt.is_empty() {
+        return Err("任务提示词为空".into());
+    }
+    let raw = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+    });
+    let (mut body, reasoning_mode, reasoning_effort) = wb::take_reasoning(&raw);
+    skills::augment_chat_body(&mut body);
+    memory::augment_chat_body(&mut body);
+    knowledge::augment_chat_body(&mut body);
+    let (provider_name, model_id) = match model.split_once('/') {
+        Some(("official", id)) | Some(("workbuddy", id)) => (None, id.to_string()),
+        Some((p, id)) => (Some(p.to_string()), id.to_string()),
+        None => (None, model.clone()),
+    };
+    match provider_name {
+        None => {
+            let acc = wb::active_account()
+                .map_err(|e| format!("读取账号失败：{e}"))?
+                .ok_or_else(|| "未选择账号，无法调用官方模型".to_string())?;
+            wb::apply_official_reasoning(
+                &mut body,
+                reasoning_mode.as_deref(),
+                reasoning_effort.as_deref(),
+            );
+            let result = wb::official_chat(&acc, &model_id, &body)?;
+            let response = result.get("response").cloned().unwrap_or(Value::Null);
+            let text = response
+                .pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+                .or_else(|| response.get("content").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string();
+            if text.trim().is_empty() {
+                Err("模型返回空内容".into())
+            } else {
+                Ok(text)
+            }
+        }
+        Some(name) => {
+            let row = store::get_by_name(&state.db, &name)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("provider {name} not found"))?;
+            if !row.enabled {
+                return Err(format!("provider {name} is disabled"));
+            }
+            let protocol = probe::kind_to_protocol(&row.kind);
+            probe::apply_reasoning_payload(
+                &mut body,
+                protocol,
+                row.base_url.as_deref().unwrap_or(""),
+                &model_id,
+                reasoning_mode.as_deref(),
+                reasoning_effort.as_deref(),
+            );
+            let result = probe::chat_completions(&row, &model_id, &body);
+            if result.get("ok").and_then(Value::as_bool) == Some(true) {
+                let response = result.get("response").cloned().unwrap_or(Value::Null);
+                let text = probe::response_text(&response, protocol);
+                if text.trim().is_empty() {
+                    Err("模型返回空内容".into())
+                } else {
+                    Ok(text)
+                }
+            } else {
+                Err(result
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("upstream call failed")
+                    .to_string())
+            }
+        }
+    }
+}
+
+pub async fn run_task(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    let task = blocking(move || tasks::get(&id)).await?.map_err(task_err)?;
+    let id = task
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let st = state.clone();
+    let t = task.clone();
+    let (ok, payload) = match tokio::task::spawn_blocking(move || run_task_blocking(&st, &t)).await
+    {
+        Ok(Ok(text)) => (true, text),
+        Ok(Err(err)) => (false, err),
+        Err(err) => (false, format!("任务执行失败：{err}")),
+    };
+    let done_at = tasks::now_ms();
+    let run_id = id.clone();
+    let run_payload = payload.clone();
+    let updated = blocking(move || tasks::record_run(&run_id, done_at, ok, &run_payload))
+        .await?
+        .map_err(task_err)?;
+    let (result_text, error_text) = if ok {
+        (payload, String::new())
+    } else {
+        (String::new(), payload)
+    };
+    Ok(Json(json!({
+        "ok": ok,
+        "task": updated,
+        "result": result_text,
+        "error": error_text,
+    })))
+}
+
+/// Background loop: every 20 seconds run any task whose `next_run_at` is due.
+pub fn spawn_task_scheduler(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(20));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let now = tasks::now_ms();
+            let due_list = tasks::due(now);
+            for task in due_list {
+                let id = task
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if id.is_empty() {
+                    continue;
+                }
+                let st = state.clone();
+                let t = task.clone();
+                let result =
+                    tokio::task::spawn_blocking(move || run_task_blocking(&st, &t)).await;
+                let done_at = tasks::now_ms();
+                let (ok, payload) = match result {
+                    Ok(Ok(text)) => (true, text),
+                    Ok(Err(err)) => (false, err),
+                    Err(err) => (false, format!("任务执行失败：{err}")),
+                };
+                let run_id = id.clone();
+                let run_payload = payload.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    tasks::record_run(&run_id, done_at, ok, &run_payload)
+                })
+                .await;
+            }
+        }
+    });
+}
+
+// ───────────────────────── backup / restore ─────────────────────────
+
+pub async fn export_backup() -> Result<Response> {
+    let bytes = blocking(backup::export_zip)
+        .await?
+        .map_err(|e| fail(500, "BACKUP_EXPORT_FAILED", e))?;
+    let headers = [
+        (header::CONTENT_TYPE, "application/zip".to_string()),
+        (
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=\"octop-backup.zip\"".to_string(),
+        ),
+    ];
+    Ok((headers, bytes).into_response())
+}
+
+pub async fn import_backup(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let raw = body
+        .get("zip_base64")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if raw.trim().is_empty() {
+        return Err(bad("BACKUP_REQUIRED", "zip_base64 is required"));
+    }
+    let out = blocking(move || backup::import_base64(&raw))
+        .await?
+        .map_err(|e| fail(400, "BACKUP_IMPORT_FAILED", e))?;
+    Ok(Json(out))
+}
+
+// ───────────────────────── local Ollama probe ─────────────────────────
+
+pub async fn detect_ollama() -> Result<Json<Value>> {
+    let out = blocking(wb::detect_ollama)
+        .await?
+        .map_err(|e| fail(502, "OLLAMA_UNAVAILABLE", e))?;
+    Ok(Json(out))
+}
+
+// ─────── 1.9.0: WorkBuddy migration / official personalization / prompt-enhance model ───────
+
+fn migration_err(err: octop_core::personal_migration::MigrationError) -> ApiError {
+    ApiError::plain(
+        err.status,
+        json!({"error": {"code": err.code, "message": err.message}}),
+    )
+}
+
+pub async fn migration_preview() -> Result<Json<Value>> {
+    let out = blocking(octop_core::personal_migration::preview).await?;
+    Ok(Json(out))
+}
+
+pub async fn migration_run(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let out = blocking(move || octop_core::personal_migration::migrate(&body))
+        .await?
+        .map_err(migration_err)?;
+    Ok(Json(out))
+}
+
+pub async fn personalization_get() -> Json<Value> {
+    Json(octop_core::personal_migration::personalization())
+}
+
+pub async fn prompt_enhance_settings() -> Json<Value> {
+    Json(octop_core::personal_prompt_enhance::settings())
+}
+
+pub async fn prompt_enhance_save(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let out = blocking(move || octop_core::personal_prompt_enhance::save(&body))
+        .await?
+        .map_err(|e| bad("PROMPT_ENHANCE_INVALID", e))?;
+    Ok(Json(out))
+}
+
+// ───────── 1.12.0: per-model credit accounts ─────────
+
+fn credit_err(err: octop_core::personal_credit_accounts::CreditError) -> ApiError {
+    fail(err.status, err.code, err.message)
+}
+
+/// Attach the (optional) automatic debit result to a successful chat reply.
+/// The extra field is additive: existing consumers keep working unchanged.
+fn attach_chat_credit(result: Value, model: &str, request_id: &str) -> Value {
+    let usage = result
+        .pointer("/response/usage")
+        .or_else(|| result.get("usage"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    if usage.is_null() { return result; }
+    let Some(info) = credit_accounts::apply_chat_debit(model, &usage, request_id) else { return result; };
+    let mut out = result;
+    if let Some(map) = out.as_object_mut() {
+        map.insert("credit_account".into(), info);
+    }
+    out
+}
+
+fn chat_request_id(body: &Value) -> String {
+    let given = body.get("request_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    if let Some(s) = given { return s.to_string(); }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("auto-{nanos}")
+}
+
+pub async fn credit_accounts_list() -> Result<Json<Value>> {
+    let out = blocking(credit_accounts::list).await?.map_err(credit_err)?;
+    Ok(Json(out))
+}
+
+pub async fn credit_accounts_summary() -> Result<Json<Value>> {
+    let out = blocking(|| credit_accounts::list().map(|v| json!({
+        "ok": true, "summary": v.get("summary").cloned().unwrap_or(json!({})),
+        "units_per_credit": credit_accounts::UNITS_PER_CREDIT,
+    }))).await?.map_err(credit_err)?;
+    Ok(Json(out))
+}
+
+/// Aggregated credit usage by model and by local day (1.15.0), derived from
+/// the ledger only. `tz` follows JS `getTimezoneOffset()` (UTC − local, min).
+pub async fn credit_usage(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let tz = q.get("tz").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0).clamp(-840, 840);
+    Json(credit_accounts::usage_report(tz))
+}
+
+pub async fn credit_accounts_verify() -> Result<Json<Value>> {
+    let out = blocking(credit_accounts::list).await?.map_err(credit_err)?;
+    let summary = out.get("summary").cloned().unwrap_or(json!({}));
+    Ok(Json(json!({
+        "ok": true,
+        "consistent": summary.get("consistent").and_then(Value::as_bool).unwrap_or(false),
+        "issues": summary.get("issues").cloned().unwrap_or(json!([])),
+        "accounts": out.get("accounts").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0),
+        "units_per_credit": credit_accounts::UNITS_PER_CREDIT,
+    })))
+}
+
+pub async fn credit_accounts_get(
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Json<Value>> {
+    let limit = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+    let out = blocking(move || credit_accounts::get(&id, limit)).await?.map_err(credit_err)?;
+    Ok(Json(out))
+}
+
+pub async fn credit_accounts_create(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let out = blocking(move || credit_accounts::create(&body)).await?.map_err(credit_err)?;
+    Ok(Json(out))
+}
+
+pub async fn credit_accounts_sync(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let out = blocking(move || credit_accounts::sync(&body)).await?.map_err(credit_err)?;
+    Ok(Json(out))
+}
+
+pub async fn credit_accounts_update(Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let out = blocking(move || credit_accounts::update(&id, &body)).await?.map_err(credit_err)?;
+    Ok(Json(out))
+}
+
+pub async fn credit_accounts_delete(Path(id): Path<String>) -> Result<Json<Value>> {
+    let out = blocking(move || credit_accounts::remove(&id)).await?.map_err(credit_err)?;
+    Ok(Json(out))
+}
+
+async fn credit_entry(kind: &'static str, id: String, body: Value) -> Result<Json<Value>> {
+    let out = blocking(move || match kind {
+        "grant" => credit_accounts::grant(&id, &body),
+        "refund" => credit_accounts::refund(&id, &body),
+        "adjust" => credit_accounts::adjust(&id, &body),
+        _ => credit_accounts::consume(&id, &body),
+    }).await?.map_err(credit_err)?;
+    Ok(Json(out))
+}
+
+pub async fn credit_accounts_grant(Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    credit_entry("grant", id, body).await
+}
+pub async fn credit_accounts_consume(Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    credit_entry("consume", id, body).await
+}
+pub async fn credit_accounts_refund(Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    credit_entry("refund", id, body).await
+}
+pub async fn credit_accounts_adjust(Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    credit_entry("adjust", id, body).await
+}
+
+// ───────── MBTI personality test (1.14.0) ─────────
+
+fn mbti_result(result: std::result::Result<Value, (u16, String)>) -> Result<Json<Value>> {
+    match result {
+        Ok(v) => Ok(Json(v)),
+        Err((status, message)) => Err(fail(status, "MBTI_ERROR", message)),
+    }
+}
+
+pub async fn mbti_types() -> Result<Json<Value>> {
+    Ok(Json(mbti::types()))
+}
+
+pub async fn mbti_get_type(Path(code): Path<String>) -> Result<Json<Value>> {
+    Ok(Json(mbti::get_type(&code)))
+}
+
+pub async fn mbti_questions() -> Result<Json<Value>> {
+    Ok(Json(mbti::test_questions()))
+}
+
+pub async fn mbti_preview(
+    Path(code): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Json<Value>> {
+    let language = q.get("language").cloned().unwrap_or_else(|| "zh".to_string());
+    Ok(Json(mbti::preview(&code, &language)))
+}
+
+pub async fn mbti_submit(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let answers = body.get("answers").cloned().unwrap_or(json!({}));
+    let mut out = match mbti::score(&answers) {
+        Ok(v) => v,
+        Err(e) => return mbti_result(Err(e)),
+    };
+    // auto_apply writes the result into a local expert's system prompt.
+    if body.get("auto_apply").and_then(Value::as_bool) == Some(true) {
+        let expert_id = body.get("expert_id").and_then(Value::as_str).unwrap_or("");
+        if expert_id.is_empty() {
+            return Err(fail(400, "MBTI_EXPERT_REQUIRED", "自动应用需要指定 expert_id"));
+        }
+        let code = out.get("code").and_then(Value::as_str).unwrap_or("");
+        let language = body.get("language").and_then(Value::as_str).unwrap_or("zh");
+        match mbti::apply(expert_id, code, language) {
+            Ok(applied) => { out["applied"] = json!(true); out["application"] = applied; }
+            Err((status, message)) => return Err(fail(status, "MBTI_APPLY_FAILED", message)),
+        }
+    }
+    Ok(Json(out))
+}
+
+pub async fn mbti_apply(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let expert_id = body.get("expert_id").and_then(Value::as_str).unwrap_or("");
+    if expert_id.is_empty() {
+        return Err(fail(400, "MBTI_EXPERT_REQUIRED", "需要指定 expert_id"));
+    }
+    let code = body.get("code").and_then(Value::as_str).unwrap_or("");
+    let language = body.get("language").and_then(Value::as_str).unwrap_or("zh");
+    mbti_result(mbti::apply(expert_id, code, language))
+}
+
+pub async fn mbti_current(Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>> {
+    let expert_id = q.get("expert_id").cloned().unwrap_or_default();
+    if expert_id.is_empty() {
+        return Ok(Json(json!({ "ok": true, "code": null, "expert": null })));
+    }
+    let listing = experts::list();
+    let found = listing
+        .get("experts")
+        .and_then(Value::as_array)
+        .and_then(|all| all.iter().find(|e| e.get("id").and_then(Value::as_str) == Some(expert_id.as_str())));
+    Ok(Json(match found {
+        Some(e) => json!({
+            "ok": true,
+            "code": e.get("mbti").and_then(Value::as_str),
+            "expert": e,
+        }),
+        None => json!({ "ok": true, "code": null, "expert": null }),
+    }))
+}
+
+// ───────── Subagents / Teams / Agent files (1.14.0) ─────────
+
+use octop_core::personal_agent_files as agent_files;
+use octop_core::personal_subagents as subagents;
+use octop_core::personal_teams as teams;
+use octop_core::personal_uploads as uploads;
+use octop_core::personal_agent_mcp as agent_mcp;
+use octop_core::personal_plugins as plugins;
+use octop_core::personal_skill_packages as skill_pkgs;
+
+// Subagents
+pub async fn subagent_divisions() -> Result<Json<Value>> {
+    Ok(Json(subagents::divisions()))
+}
+pub async fn subagent_list(Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>> {
+    Ok(Json(subagents::list(
+        q.get("division").map(String::as_str),
+        q.get("locale").map(String::as_str),
+    )))
+}
+pub async fn subagent_get(
+    Path(slug): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Json<Value>> {
+    let locale = q.get("locale").map(String::as_str).unwrap_or("zh");
+    Ok(Json(subagents::get(&slug, locale)))
+}
+pub async fn subagent_install(Path(slug): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let locale = body.get("locale").and_then(Value::as_str);
+    match subagents::install(&slug, locale) {
+        Ok(v) => Ok(Json(v)),
+        Err((status, message)) => Err(fail(status, "SUBAGENT_INSTALL_FAILED", message)),
+    }
+}
+
+// Teams
+pub async fn team_list() -> Result<Json<Value>> { Ok(Json(teams::list())) }
+pub async fn team_template() -> Result<Json<Value>> { Ok(Json(teams::template())) }
+pub async fn team_get(Path(id): Path<String>) -> Result<Json<Value>> { Ok(Json(teams::get(&id))) }
+pub async fn team_create(Json(body): Json<Value>) -> Result<Json<Value>> {
+    teams::create(&body).map(Json).map_err(|e| fail(e.status, e.code, e.message))
+}
+pub async fn team_update(Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    teams::update(&id, &body).map(Json).map_err(|e| fail(e.status, e.code, e.message))
+}
+pub async fn team_delete(Path(id): Path<String>) -> Result<Json<Value>> {
+    teams::remove(&id).map(Json).map_err(|e| fail(e.status, e.code, e.message))
+}
+pub async fn team_add_member(Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let member = body.get("member_id").and_then(Value::as_str).unwrap_or("");
+    teams::add_member(&id, member).map(Json).map_err(|e| fail(e.status, e.code, e.message))
+}
+
+// Team jobs — local sequential executor with persisted state machine.
+pub async fn team_jobs_list(Query(q): Query<Value>) -> Result<Json<Value>> {
+    let tid = q.get("team_id").and_then(Value::as_str);
+    Ok(Json(teams::list_jobs(tid)))
+}
+pub async fn team_job_get(Path(id): Path<String>) -> Result<Json<Value>> { Ok(Json(teams::get_job(&id))) }
+pub async fn team_job_create(Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    teams::create_job(&id, &body).map(Json).map_err(|e| fail(e.status, e.code, e.message))
+}
+pub async fn team_job_start(Path(id): Path<String>) -> Result<Json<Value>> {
+    teams::start_job(&id).map(Json).map_err(|e| fail(e.status, e.code, e.message))
+}
+pub async fn team_job_member(Path((id, member)): Path<(String, String)>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    teams::complete_member(&id, &member, &body).map(Json).map_err(|e| fail(e.status, e.code, e.message))
+}
+pub async fn team_job_finish(Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    teams::finish_job(&id, &body).map(Json).map_err(|e| fail(e.status, e.code, e.message))
+}
+pub async fn team_job_cancel(Path(id): Path<String>) -> Result<Json<Value>> {
+    teams::cancel_job(&id).map(Json).map_err(|e| fail(e.status, e.code, e.message))
+}
+
+// ───────────────────────── plugin marketplace ─────────────────────────
+
+fn plugin_err(e: plugins::PluginError) -> ApiError {
+    ApiError::plain(e.status, json!({"error": {"code": e.code, "message": e.message}}))
+}
+
+pub async fn plugin_catalog() -> Json<Value> { Json(plugins::catalog()) }
+pub async fn plugin_settings_get() -> Json<Value> { Json(plugins::get_settings()) }
+pub async fn plugin_settings_put(Json(body): Json<Value>) -> Result<Json<Value>> {
+    blocking(move || plugins::save_settings(&body)).await?.map(Json).map_err(plugin_err)
+}
+pub async fn plugin_list() -> Json<Value> { Json(plugins::list()) }
+pub async fn plugin_get(Path(slug): Path<String>) -> Json<Value> { Json(plugins::get(&slug)) }
+pub async fn plugin_catalog_entry(Path(slug): Path<String>) -> Json<Value> { Json(plugins::catalog_entry(&slug)) }
+pub async fn plugin_install(Path(slug): Path<String>) -> Result<Json<Value>> {
+    blocking(move || plugins::install(&slug)).await?.map(Json).map_err(plugin_err)
+}
+pub async fn plugin_install_zip(Path(slug): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let encoded = body.get("base64").and_then(Value::as_str).unwrap_or("").to_string();
+    blocking(move || plugins::install_zip_b64(&slug, &encoded)).await?.map(Json).map_err(plugin_err)
+}
+pub async fn plugin_enable(Path(slug): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    blocking(move || plugins::set_enabled(&slug, enabled)).await?.map(Json).map_err(plugin_err)
+}
+pub async fn plugin_uninstall(Path(slug): Path<String>) -> Result<Json<Value>> {
+    blocking(move || plugins::uninstall(&slug)).await?.map(Json).map_err(plugin_err)
+}
+pub async fn plugin_expert_toggles(Path(id): Path<String>) -> Json<Value> { Json(plugins::expert_toggles(&id)) }
+pub async fn plugin_expert_toggle(Path((id, slug)): Path<(String, String)>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    blocking(move || plugins::toggle_expert(&id, &slug, enabled)).await?.map(Json).map_err(plugin_err)
+}
+
+// ───────────────────────── skill packages ─────────────────────────
+
+fn pkg_err(e: skill_pkgs::PkgError) -> ApiError {
+    ApiError::plain(e.status, json!({"error": {"code": e.code, "message": e.message}}))
+}
+
+pub async fn skill_pkg_list() -> Json<Value> { Json(skill_pkgs::list()) }
+pub async fn skill_pkg_kinds() -> Json<Value> { Json(skill_pkgs::kinds()) }
+pub async fn skill_pkg_get(Path(slug): Path<String>) -> Json<Value> { Json(skill_pkgs::get(&slug)) }
+pub async fn skill_pkg_create(Json(body): Json<Value>) -> Result<Json<Value>> {
+    blocking(move || skill_pkgs::create(&body)).await?.map(Json).map_err(pkg_err)
+}
+pub async fn skill_pkg_update(Path(slug): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    blocking(move || skill_pkgs::update(&slug, &body)).await?.map(Json).map_err(pkg_err)
+}
+pub async fn skill_pkg_delete(Path(slug): Path<String>) -> Result<Json<Value>> {
+    blocking(move || skill_pkgs::remove(&slug)).await?.map(Json).map_err(pkg_err)
+}
+pub async fn skill_pkg_visibility(Path(slug): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let shared = body.get("shared").and_then(Value::as_bool).unwrap_or(false);
+    blocking(move || skill_pkgs::set_visibility(&slug, shared)).await?.map(Json).map_err(pkg_err)
+}
+pub async fn skill_pkg_expert(Path(id): Path<String>) -> Json<Value> { Json(skill_pkgs::expert_packages(&id)) }
+pub async fn skill_pkg_mount(Path((id, slug)): Path<(String, String)>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let mounted = body.get("mounted").and_then(Value::as_bool).unwrap_or(true);
+    blocking(move || skill_pkgs::mount(&id, &slug, mounted)).await?.map(Json).map_err(pkg_err)
+}
+
+// Agent files & tools
+fn file_or_error(v: Value) -> Result<Json<Value>> {
+    if v.get("ok").and_then(Value::as_bool) == Some(false) {
+        let code = v.get("error").and_then(Value::as_str).unwrap_or("AGENT_FILE_ERROR");
+        let msg = v.get("message").and_then(Value::as_str).unwrap_or("文件操作失败");
+        return Err(fail(400, code, msg));
+    }
+    Ok(Json(v))
+}
+pub async fn agent_memory_get(Path(id): Path<String>) -> Result<Json<Value>> {
+    file_or_error(agent_files::get_strong_memory(&id))
+}
+pub async fn agent_memory_put(Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let content = body.get("content").and_then(Value::as_str).unwrap_or("");
+    file_or_error(agent_files::put_strong_memory(&id, content))
+}
+pub async fn agent_profile_get(Path(id): Path<String>) -> Result<Json<Value>> {
+    file_or_error(agent_files::get_user_profile(&id))
+}
+pub async fn agent_profile_put(Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let content = body.get("content").and_then(Value::as_str).unwrap_or("");
+    file_or_error(agent_files::put_user_profile(&id, content))
+}
+pub async fn agent_heartbeat_get(Path(id): Path<String>) -> Result<Json<Value>> {
+    file_or_error(agent_files::get_heartbeat(&id))
+}
+pub async fn agent_heartbeat_put(Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    file_or_error(agent_files::put_heartbeat(&id, &body))
+}
+pub async fn agent_daily_list(Path(id): Path<String>) -> Result<Json<Value>> {
+    file_or_error(agent_files::list_daily(&id))
+}
+pub async fn agent_daily_get(Path((id, filename)): Path<(String, String)>) -> Result<Json<Value>> {
+    file_or_error(agent_files::read_daily(&id, &filename))
+}
+pub async fn agent_daily_delete(Path((id, filename)): Path<(String, String)>) -> Result<Json<Value>> {
+    file_or_error(agent_files::delete_daily(&id, &filename))
+}
+pub async fn agent_tools_get(Path(id): Path<String>) -> Result<Json<Value>> {
+    file_or_error(agent_files::get_tool_settings(&id))
+}
+pub async fn agent_tools_put(Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    file_or_error(agent_files::put_tool_settings(&id, &body))
+}
+pub async fn agent_tools_patch(Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let tool = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    file_or_error(agent_files::patch_tool(&id, tool, enabled))
+}
+
+// ───────── cron enhancement + local workspace (1.14.0) ─────────
+
+use octop_core::personal_workspace as workspace;
+
+pub async fn cron_examples() -> Result<Json<Value>> {
+    Ok(Json(tasks::cron_examples()))
+}
+pub async fn cron_parse(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let text = body.get("text").and_then(Value::as_str).unwrap_or("");
+    Ok(Json(tasks::parse_natural_trigger(text)))
+}
+
+/// `/cron <时间描述> | <任务内容>` in one call: parse the slash text and
+/// create the local scheduled task. Used by the composer's `/cron` command.
+pub async fn cron_from_slash(Json(body): Json<Value>) -> Result<(StatusCode, Json<Value>)> {
+    let text = body.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+    let draft = blocking(move || slash::parse_cron(&text))
+        .await?
+        .map_err(slash_err)?;
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let mut payload = json!({
+        "name": draft.get("name").cloned().unwrap_or(Value::Null),
+        "prompt": draft.get("prompt").cloned().unwrap_or(Value::Null),
+        "schedule": draft.get("schedule").cloned().unwrap_or(Value::Null),
+        "enabled": true,
+    });
+    if !model.is_empty() {
+        payload.as_object_mut().unwrap().insert("model".into(), json!(model));
+    }
+    let out = blocking(move || tasks::create(&payload))
+        .await?
+        .map_err(task_err)?;
+    Ok((StatusCode::CREATED, Json(json!({"ok": true, "task": out.get("task").cloned().unwrap_or(out)}))))
+}
+
+fn ws_or_error(v: Value) -> Result<Json<Value>> {
+    if v.get("ok").and_then(Value::as_bool) == Some(false) {
+        let code = v.get("error").and_then(Value::as_str).unwrap_or("WS_ERROR");
+        let msg = v.get("message").and_then(Value::as_str).unwrap_or("操作失败");
+        let status = if code.contains("NOT_FOUND") { 404 } else { 400 };
+        return Err(fail(status, code, msg));
+    }
+    Ok(Json(v))
+}
+
+pub async fn ws_tree(Path(id): Path<String>) -> Result<Json<Value>> { ws_or_error(workspace::tree(&id)) }
+pub async fn ws_read(Path((id, rel)): Path<(String, String)>) -> Result<Json<Value>> { ws_or_error(workspace::read_file(&id, &rel)) }
+pub async fn ws_write(Path((id, rel)): Path<(String, String)>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let content = body.get("content").and_then(Value::as_str).unwrap_or("");
+    ws_or_error(workspace::write_file(&id, &rel, content))
+}
+pub async fn ws_mkdir(Path((id, rel)): Path<(String, String)>) -> Result<Json<Value>> { ws_or_error(workspace::mkdir(&id, &rel)) }
+pub async fn ws_delete(Path((id, rel)): Path<(String, String)>) -> Result<Json<Value>> { ws_or_error(workspace::delete(&id, &rel)) }
+pub async fn ws_move(Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let from = body.get("from").and_then(Value::as_str).unwrap_or("");
+    let to = body.get("to").and_then(Value::as_str).unwrap_or("");
+    ws_or_error(workspace::move_file(&id, from, to))
+}
+pub async fn ws_git_status(Path(id): Path<String>) -> Result<Json<Value>> { ws_or_error(workspace::git_status(&id)) }
+pub async fn ws_git_log(Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>> {
+    let limit = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(20);
+    ws_or_error(workspace::git_log(&id, limit))
+}
+pub async fn ws_git_diff(Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>> {
+    ws_or_error(workspace::git_diff(&id, q.get("path").map(String::as_str)))
+}
+pub async fn ws_git_stage(Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let paths: Vec<String> = body.get("paths").and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    ws_or_error(workspace::git_stage(&id, &paths))
+}
+pub async fn ws_git_commit(Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let message = body.get("message").and_then(Value::as_str).unwrap_or("");
+    ws_or_error(workspace::git_commit(&id, message))
+}
+pub async fn ws_git_init(Path(id): Path<String>) -> Result<Json<Value>> { ws_or_error(workspace::git_init(&id)) }
+pub async fn ws_checkpoints(Path(id): Path<String>) -> Result<Json<Value>> { ws_or_error(workspace::checkpoint_list(&id)) }
+pub async fn ws_checkpoint_create(Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let turn_id = body.get("turn_id").and_then(Value::as_str).unwrap_or("");
+    let paths: Vec<String> = body.get("paths").and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    ws_or_error(workspace::checkpoint_create(&id, turn_id, &paths))
+}
+pub async fn ws_checkpoint_rewind(Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let turn_id = body.get("turn_id").and_then(Value::as_str).unwrap_or("");
+    ws_or_error(workspace::checkpoint_rewind(&id, turn_id))
+}
+
+// ───────── local ops: approvals / TLS / observability (1.15.0 / follow-up four) ─────────
+
+use octop_core::personal_ops as ops;
+
+fn ops_result(res: ops::OpsResult<Value>) -> Result<Json<Value>> {
+    match res {
+        Ok(v) => Ok(Json(v)),
+        Err(e) => Err(fail(e.status, e.code, e.message)),
+    }
+}
+
+pub async fn ops_check_tool(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let tool = body.get("tool").and_then(Value::as_str).unwrap_or("");
+    let command = body.get("command").and_then(Value::as_str).unwrap_or("");
+    Ok(Json(ops::check_tool(tool, command)))
+}
+pub async fn ops_request_approval(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let tool = body.get("tool").and_then(Value::as_str).unwrap_or("");
+    let command = body.get("command").and_then(Value::as_str).unwrap_or("");
+    let summary = body.get("summary").and_then(Value::as_str).unwrap_or("");
+    ops_result(ops::request_approval(tool, command, summary))
+}
+pub async fn ops_list_approvals() -> Result<Json<Value>> {
+    Ok(Json(ops::list_approvals()))
+}
+pub async fn ops_decide_approval(
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    let approve = body.get("approve").and_then(Value::as_bool).unwrap_or(false);
+    let reason = body.get("reason").and_then(Value::as_str).unwrap_or("");
+    ops_result(ops::decide_approval(&id, approve, reason))
+}
+pub async fn ops_tls_status() -> Result<Json<Value>> {
+    Ok(Json(ops::tls_status()))
+}
+pub async fn ops_observability_status() -> Result<Json<Value>> {
+    Ok(Json(ops::observability_state()))
+}
+pub async fn ops_buffer_event(Json(body): Json<Value>) -> Result<Json<Value>> {
+    ops_result(ops::buffer_event(&body))
+}
+pub async fn ops_list_events() -> Result<Json<Value>> {
+    Ok(Json(ops::list_events()))
+}
+
+// ───────── pluggable retrieval enhancement (1.15.0 / follow-up four) ─────────
+
+use octop_core::personal_retrieval as retrieval;
+
+pub async fn retrieval_status() -> Result<Json<Value>> {
+    Ok(Json(retrieval::status()))
+}
+pub async fn retrieval_embedding_envelope(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let input = body.get("input").cloned().unwrap_or_else(|| json!([]));
+    Ok(Json(retrieval::embedding_envelope(&input)))
+}
+pub async fn retrieval_fuse(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let keyword = body.get("keyword").and_then(Value::as_array).cloned().unwrap_or_default();
+    let vector = body.get("vector").and_then(Value::as_array).cloned().unwrap_or_default();
+    let limit = body.get("limit").and_then(Value::as_u64).unwrap_or(5) as usize;
+    Ok(Json(retrieval::fuse_rrf(&keyword, &vector, limit)))
+}
+
+// ───────── external capability adapters (1.15.0 / follow-up four) ─────────
+
+use octop_core::personal_adapters as adapters;
+
+pub async fn adapter_capabilities() -> Result<Json<Value>> {
+    Ok(Json(adapters::capabilities()))
+}
+pub async fn adapter_describe(Path(capability): Path<String>) -> Result<Json<Value>> {
+    Ok(Json(adapters::describe(&capability)))
+}
+pub async fn adapter_prepare(
+    Path(capability): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    Ok(Json(adapters::prepare(&capability, &body)))
+}
+pub async fn adapter_channel_test(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let kind = body.get("kind").and_then(Value::as_str).unwrap_or("");
+    let creds = body.get("credentials").cloned().unwrap_or_else(|| json!({}));
+    Ok(Json(adapters::channel_test(kind, &creds)))
+}
+
+// ───────── external integrations config (1.14.0) ─────────
+
+use octop_core::personal_integrations as integrations;
+
+pub async fn integ_list() -> Result<Json<Value>> { Ok(Json(integrations::list())) }
+pub async fn integ_get(Path(domain): Path<String>) -> Result<Json<Value>> {
+    let v = integrations::get(&domain);
+    sanitize_integ(v)
+}
+pub async fn integ_put(Path(domain): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let v = integrations::put(&domain, &body);
+    sanitize_integ(v)
+}
+fn sanitize_integ(v: Value) -> Result<Json<Value>> {
+    if v.get("ok").and_then(Value::as_bool) == Some(false) {
+        let code = v.get("error").and_then(Value::as_str).unwrap_or("INTEG_ERROR");
+        let msg = v.get("message").and_then(Value::as_str).unwrap_or("操作失败");
+        return Err(fail(400, code, msg));
+    }
+    let domain = v.get("domain").and_then(Value::as_str).unwrap_or("");
+    let settings = v.get("settings").cloned().unwrap_or_else(|| v.clone());
+    let clean = integrations::sanitize(domain, &settings);
+    Ok(Json(json!({"ok": true, "domain": domain, "settings": clean})))
+}
+pub async fn integ_presets(Path(kind): Path<String>) -> Result<Json<Value>> {
+    Ok(Json(integrations::presets(&kind)))
+}
+pub async fn integ_probe(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let url = body.get("base_url").and_then(Value::as_str).unwrap_or("");
+    Ok(Json(integrations::probe(url)))
+}
+pub async fn integ_check_command(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let command = body.get("command").and_then(Value::as_str).unwrap_or("");
+    Ok(Json(integrations::check_command(command)))
+}

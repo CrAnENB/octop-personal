@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["crates/octop-core", "crates/octop-api", "crates/octop-cli"]
+
+[workspace.package]
+version = "1.0.3"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

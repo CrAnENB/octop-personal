@@ -1,0 +1,748 @@
+{
+ "codes": [
+  {
+   "code": "AUTH_FAILED",
+   "status": 401
+  },
+  {
+   "code": "MISSING_CREDENTIALS",
+   "status": 401
+  },
+  {
+   "code": "TOKEN_EXPIRED",
+   "status": 401
+  },
+  {
+   "code": "SETUP_REQUIRED",
+   "status": 409
+  },
+  {
+   "code": "DATABASE_NOT_EMPTY",
+   "status": 409
+  },
+  {
+   "code": "BACKUP_DRIVER_MISMATCH",
+   "status": 400
+  },
+  {
+   "code": "BACKUP_SCHEMA_INCOMPATIBLE",
+   "status": 400
+  },
+  {
+   "code": "BACKUP_IN_PROGRESS",
+   "status": 409
+  },
+  {
+   "code": "BACKUP_CLIENT_MISSING",
+   "status": 503
+  },
+  {
+   "code": "BACKUP_REMOTE_UNSUPPORTED",
+   "status": 400
+  },
+  {
+   "code": "BACKUP_REMOTE_FAILED",
+   "status": 502
+  },
+  {
+   "code": "FORBIDDEN",
+   "status": 403
+  },
+  {
+   "code": "UPDATE_TARGET_NOT_NEWER",
+   "status": 400
+  },
+  {
+   "code": "NOT_FOUND",
+   "status": 404
+  },
+  {
+   "code": "USER_DISABLED",
+   "status": 403
+  },
+  {
+   "code": "LOGIN_LOCKED",
+   "status": 429
+  },
+  {
+   "code": "USERNAME_TAKEN",
+   "status": 409
+  },
+  {
+   "code": "EMAIL_TAKEN",
+   "status": 409
+  },
+  {
+   "code": "EMAIL_INVALID",
+   "status": 400
+  },
+  {
+   "code": "PASSWORD_SAME_AS_OLD",
+   "status": 400
+  },
+  {
+   "code": "PASSWORD_NOT_SET",
+   "status": 400
+  },
+  {
+   "code": "PASSWORD_TOO_WEAK",
+   "status": 400
+  },
+  {
+   "code": "SETUP_PASSWORD_WRONG",
+   "status": 401
+  },
+  {
+   "code": "SETUP_RATE_LIMITED",
+   "status": 429
+  },
+  {
+   "code": "SETUP_TOKEN_INVALID",
+   "status": 401
+  },
+  {
+   "code": "AGENT_NOT_FOUND",
+   "status": 404
+  },
+  {
+   "code": "EXPERT_TEMPLATE_NOT_FOUND",
+   "status": 404
+  },
+  {
+   "code": "DEFAULT_EXPERT_FAILED",
+   "status": 500
+  },
+  {
+   "code": "AGENT_NOT_RUNNING",
+   "status": 409
+  },
+  {
+   "code": "CHECKPOINT_DELETE_FAILED",
+   "status": 409
+  },
+  {
+   "code": "THREAD_TURN_ACTIVE",
+   "status": 409
+  },
+  {
+   "code": "THREAD_CONTRIBUTE_REQUIRES_SHARE",
+   "status": 400
+  },
+  {
+   "code": "AGENT_FAILED",
+   "status": 500
+  },
+  {
+   "code": "AGENT_BUSY",
+   "status": 409
+  },
+  {
+   "code": "GIT_NO_CHANGES",
+   "status": 400
+  },
+  {
+   "code": "GIT_COMMIT_MESSAGE_INVALID",
+   "status": 400
+  },
+  {
+   "code": "GIT_PUSH_DETACHED",
+   "status": 400
+  },
+  {
+   "code": "AGENT_NAME_TAKEN",
+   "status": 409
+  },
+  {
+   "code": "AGENT_ID_INVALID",
+   "status": 400
+  },
+  {
+   "code": "AGENT_ID_TAKEN",
+   "status": 409
+  },
+  {
+   "code": "PROVIDER_NAME_TAKEN",
+   "status": 409
+  },
+  {
+   "code": "PROVIDER_NOT_VISIBLE",
+   "status": 400
+  },
+  {
+   "code": "PROVIDER_REFERENCED",
+   "status": 409
+  },
+  {
+   "code": "PROVIDER_LOCAL_PROTECTED",
+   "status": 409
+  },
+  {
+   "code": "CODEX_OAUTH_START_FAILED",
+   "status": 502
+  },
+  {
+   "code": "MEMORY_SERVICE_CONFLICT",
+   "status": 409
+  },
+  {
+   "code": "STORAGE_BACKEND_NAME_TAKEN",
+   "status": 409
+  },
+  {
+   "code": "RESOURCE_NOT_ALLOWED",
+   "status": 403
+  },
+  {
+   "code": "STORAGE_BACKEND_REFERENCED",
+   "status": 409
+  },
+  {
+   "code": "STORAGE_BACKEND_BACKUP_REMOTE",
+   "status": 409
+  },
+  {
+   "code": "STORAGE_BACKEND_DEPS_FAILED",
+   "status": 503
+  },
+  {
+   "code": "STORAGE_BROWSE_FAILED",
+   "status": 400
+  },
+  {
+   "code": "CHANNEL_KIND_UNSUPPORTED",
+   "status": 400
+  },
+  {
+   "code": "CHANNEL_INVALID_CREDENTIALS",
+   "status": 400
+  },
+  {
+   "code": "CHANNEL_OPTIONS_UNSUPPORTED",
+   "status": 400
+  },
+  {
+   "code": "CHANNEL_NAME_TAKEN",
+   "status": 409
+  },
+  {
+   "code": "CONNECTOR_NOT_FOUND",
+   "status": 404
+  },
+  {
+   "code": "CONNECTOR_NAME_TAKEN",
+   "status": 409
+  },
+  {
+   "code": "CONNECTOR_INVALID_CREDENTIALS",
+   "status": 400
+  },
+  {
+   "code": "CONNECTOR_OAUTH_HTTPS_REQUIRED",
+   "status": 400
+  },
+  {
+   "code": "CONNECTOR_MCP_URL_INVALID",
+   "status": 400
+  },
+  {
+   "code": "CONNECTOR_MCP_HTTPS_REQUIRED",
+   "status": 400
+  },
+  {
+   "code": "CONNECTOR_MCP_MASKED_SECRET",
+   "status": 400
+  },
+  {
+   "code": "CONNECTOR_MCP_SECRET_REAUTH_REQUIRED",
+   "status": 400
+  },
+  {
+   "code": "CONNECTOR_MCP_PATCH_TRANSPORT_MISMATCH",
+   "status": 400
+  },
+  {
+   "code": "CONNECTOR_MCP_PATCH_KEY_EMPTY",
+   "status": 400
+  },
+  {
+   "code": "CONNECTOR_MCP_PATCH_EMPTY",
+   "status": 400
+  },
+  {
+   "code": "CONNECTOR_KIND_UNSUPPORTED",
+   "status": 400
+  },
+  {
+   "code": "CONNECTOR_NOT_BOUND",
+   "status": 400
+  },
+  {
+   "code": "CONNECTOR_ALREADY_BOUND",
+   "status": 409
+  },
+  {
+   "code": "CONNECTOR_MCP_LOAD_FAILED",
+   "status": 502
+  },
+  {
+   "code": "CONNECTOR_AUTH_REQUIRED",
+   "status": 409
+  },
+  {
+   "code": "BRIDGE_NOT_FOUND",
+   "status": 404
+  },
+  {
+   "code": "BRIDGE_AUTH_FAILED",
+   "status": 400
+  },
+  {
+   "code": "BRIDGE_PEER_UNREACHABLE",
+   "status": 502
+  },
+  {
+   "code": "BRIDGE_NOT_CONNECTED",
+   "status": 503
+  },
+  {
+   "code": "BRIDGE_TUNNEL_FAILED",
+   "status": 502
+  },
+  {
+   "code": "BRIDGE_REMOTE_UNSUPPORTED",
+   "status": 403
+  },
+  {
+   "code": "BRIDGE_DISPLAY_NAME_TAKEN",
+   "status": 409
+  },
+  {
+   "code": "BRIDGE_PEER_ALREADY_LINKED",
+   "status": 409
+  },
+  {
+   "code": "BRIDGE_CONNECTION_LIMIT",
+   "status": 400
+  },
+  {
+   "code": "BRIDGE_SELF_CONNECT",
+   "status": 400
+  },
+  {
+   "code": "BRIDGE_INBOUND_PASSIVE",
+   "status": 400
+  },
+  {
+   "code": "BRIDGE_PEER_FORBIDDEN",
+   "status": 403
+  },
+  {
+   "code": "BRIDGE_PEER_CONNECTION_OWNED",
+   "status": 409
+  },
+  {
+   "code": "CRON_TRIGGER_INVALID",
+   "status": 400
+  },
+  {
+   "code": "CRON_ALREADY_RUNNING",
+   "status": 409
+  },
+  {
+   "code": "CRON_SCRIPT_BACKEND_UNSUPPORTED",
+   "status": 403
+  },
+  {
+   "code": "SLASH_UNKNOWN",
+   "status": 400
+  },
+  {
+   "code": "SLASH_BAD_ARGS",
+   "status": 400
+  },
+  {
+   "code": "ATTACHMENT_UNSUPPORTED_TYPE",
+   "status": 400
+  },
+  {
+   "code": "ATTACHMENT_TOO_LARGE",
+   "status": 413
+  },
+  {
+   "code": "VOICE_BROWSER_ONLY",
+   "status": 422
+  },
+  {
+   "code": "VOICE_KIND_UNSUPPORTED",
+   "status": 400
+  },
+  {
+   "code": "VOICE_CAPABILITY_MISMATCH",
+   "status": 400
+  },
+  {
+   "code": "VOICE_PROVIDER_DISABLED",
+   "status": 400
+  },
+  {
+   "code": "VOICE_REALTIME_UNAVAILABLE",
+   "status": 400
+  },
+  {
+   "code": "INTERNAL_ERROR",
+   "status": 500
+  },
+  {
+   "code": "TLS_NOT_ELIGIBLE",
+   "status": 403
+  },
+  {
+   "code": "TLS_ISSUE_IN_PROGRESS",
+   "status": 409
+  },
+  {
+   "code": "TLS_DOMAIN_MISMATCH",
+   "status": 400
+  },
+  {
+   "code": "WORKSPACE_OP_UNSUPPORTED",
+   "status": 400
+  },
+  {
+   "code": "SKILL_IMPORT_UNSUPPORTED_URL",
+   "status": 400
+  },
+  {
+   "code": "SKILL_IMPORT_FAILED",
+   "status": 502
+  },
+  {
+   "code": "SKILL_ALREADY_EXISTS",
+   "status": 409
+  },
+  {
+   "code": "SKILL_PACKAGE_NOT_FOUND",
+   "status": 404
+  },
+  {
+   "code": "SKILL_PACKAGE_NAME_TAKEN",
+   "status": 409
+  },
+  {
+   "code": "SKILL_PACKAGE_BACKEND_UNSUPPORTED",
+   "status": 400
+  },
+  {
+   "code": "SKILL_PACKAGE_COPY_DENIED",
+   "status": 403
+  },
+  {
+   "code": "SKILL_PACKAGE_DOWNLOAD_DENIED",
+   "status": 403
+  },
+  {
+   "code": "SKILL_PACKAGE_LOCKED",
+   "status": 403
+  },
+  {
+   "code": "ACP_BACKEND_UNSUPPORTED",
+   "status": 400
+  },
+  {
+   "code": "PUBLISHED_EXPERT_SLUG_TAKEN",
+   "status": 409
+  },
+  {
+   "code": "PUBLISHED_EXPERT_ALREADY_EXISTS",
+   "status": 409
+  },
+  {
+   "code": "OIDC_BAD_REQUEST",
+   "status": 400
+  },
+  {
+   "code": "SSO_IDENTITY_TAKEN",
+   "status": 409
+  },
+  {
+   "code": "SSO_UNBIND_REQUIRES_PASSWORD",
+   "status": 400
+  },
+  {
+   "code": "LDAP_BAD_REQUEST",
+   "status": 400
+  },
+  {
+   "code": "LDAP_UNAVAILABLE",
+   "status": 502
+  },
+  {
+   "code": "LDAP_USER_NOT_PROVISIONED",
+   "status": 403
+  },
+  {
+   "code": "LDAP_GROUP_NOT_ALLOWED",
+   "status": 403
+  },
+  {
+   "code": "LDAP_NOT_CONFIGURED",
+   "status": 400
+  },
+  {
+   "code": "EXPERT_MARKET_FAILED",
+   "status": 502
+  },
+  {
+   "code": "NETWORK_ERROR",
+   "status": 502
+  },
+  {
+   "code": "SKILLHUB_SSL_FAILED",
+   "status": 502
+  },
+  {
+   "code": "DESKTOP_SESSION_LIMIT",
+   "status": 429
+  },
+  {
+   "code": "DESKTOP_CAPTURE_FAILED",
+   "status": 503
+  },
+  {
+   "code": "BROWSER_NOT_ENABLED",
+   "status": 409
+  },
+  {
+   "code": "PLUGIN_INVALID_ARCHIVE",
+   "status": 400
+  },
+  {
+   "code": "PLUGIN_INSTALL_FAILED",
+   "status": 502
+  },
+  {
+   "code": "PLUGIN_MARKET_FAILED",
+   "status": 502
+  },
+  {
+   "code": "PLUGIN_ALREADY_EXISTS",
+   "status": 409
+  },
+  {
+   "code": "KNOWLEDGE_FEATURE_DISABLED",
+   "status": 403
+  },
+  {
+   "code": "KNOWLEDGE_PREREQUISITES_FAILED",
+   "status": 409
+  },
+  {
+   "code": "KNOWLEDGE_PREREQUISITES_RESTART_REQUIRED",
+   "status": 409
+  },
+  {
+   "code": "KNOWLEDGE_NOT_FOUND",
+   "status": 404
+  },
+  {
+   "code": "KNOWLEDGE_FORBIDDEN",
+   "status": 403
+  },
+  {
+   "code": "KNOWLEDGE_DOC_LIMIT",
+   "status": 409
+  },
+  {
+   "code": "KNOWLEDGE_DOC_TOO_LARGE",
+   "status": 413
+  },
+  {
+   "code": "KNOWLEDGE_BASE_LIMIT",
+   "status": 409
+  },
+  {
+   "code": "KNOWLEDGE_UNSUPPORTED_TYPE",
+   "status": 400
+  },
+  {
+   "code": "KNOWLEDGE_NAME_TAKEN",
+   "status": 409
+  },
+  {
+   "code": "KNOWLEDGE_NAME_INVALID",
+   "status": 400
+  },
+  {
+   "code": "KNOWLEDGE_PATH_INVALID",
+   "status": 400
+  },
+  {
+   "code": "KNOWLEDGE_MOVE_INVALID",
+   "status": 400
+  },
+  {
+   "code": "KNOWLEDGE_MOVE_BUSY",
+   "status": 409
+  },
+  {
+   "code": "KNOWLEDGE_MOVE_NAME_TAKEN",
+   "status": 409
+  },
+  {
+   "code": "KNOWLEDGE_RERANK_NOT_READY",
+   "status": 400
+  },
+  {
+   "code": "KNOWLEDGE_GRAPH_NOT_READY",
+   "status": 409
+  },
+  {
+   "code": "AVATAR_INVALID",
+   "status": 400
+  },
+  {
+   "code": "AVATAR_TOO_LARGE",
+   "status": 413
+  },
+  {
+   "code": "INVITE_INVALID",
+   "status": 400
+  },
+  {
+   "code": "INVITE_ROLE_MISSING",
+   "status": 409
+  },
+  {
+   "code": "USER_ROLE_IN_USE",
+   "status": 409
+  },
+  {
+   "code": "USER_ROLE_ID_INVALID",
+   "status": 400
+  },
+  {
+   "code": "USER_ROLE_ID_TAKEN",
+   "status": 409
+  },
+  {
+   "code": "USER_GROUP_ID_INVALID",
+   "status": 400
+  },
+  {
+   "code": "USER_GROUP_ID_TAKEN",
+   "status": 409
+  },
+  {
+   "code": "INVITE_USED",
+   "status": 409
+  },
+  {
+   "code": "INVITE_EXPIRED",
+   "status": 410
+  },
+  {
+   "code": "INVITE_REVOKED",
+   "status": 410
+  },
+  {
+   "code": "INVITE_DISABLED",
+   "status": 410
+  },
+  {
+   "code": "INVITE_EXHAUSTED",
+   "status": 409
+  },
+  {
+   "code": "INVITE_RATE_LIMITED",
+   "status": 429
+  },
+  {
+   "code": "WORKSPACE_ROOT_RESTRICTED",
+   "status": 400
+  },
+  {
+   "code": "WORKSPACE_ROOT_CONTAINER_UNSUPPORTED",
+   "status": 400
+  },
+  {
+   "code": "TOKEN_QUOTA_EXCEEDED",
+   "status": 403
+  },
+  {
+   "code": "AGENT_QUOTA_EXCEEDED",
+   "status": 403
+  },
+  {
+   "code": "BACKEND_TYPE_NOT_ALLOWED",
+   "status": 403
+  },
+  {
+   "code": "CAPTCHA_REQUIRED",
+   "status": 400
+  },
+  {
+   "code": "CAPTCHA_FAILED",
+   "status": 400
+  },
+  {
+   "code": "MFA_INVALID",
+   "status": 401
+  },
+  {
+   "code": "MFA_LOCKED",
+   "status": 429
+  },
+  {
+   "code": "MFA_REAUTH_REQUIRED",
+   "status": 401
+  },
+  {
+   "code": "MFA_LAST_FACTOR",
+   "status": 400
+  },
+  {
+   "code": "WEBAUTHN_CONFIG_INVALID",
+   "status": 400
+  },
+  {
+   "code": "WEBAUTHN_INVALID_DOMAIN",
+   "status": 400
+  },
+  {
+   "code": "WEBAUTHN_LOGIN_DISABLED",
+   "status": 403
+  },
+  {
+   "code": "CONFIG_FILE_CORRUPT",
+   "status": 400
+  },
+  {
+   "code": "APP_CONFIG_INVALID",
+   "status": 400
+  },
+  {
+   "code": "TEAM_NOT_FOUND",
+   "status": 404
+  },
+  {
+   "code": "TEAM_MEMBERS_TOO_FEW",
+   "status": 400
+  },
+  {
+   "code": "TEAM_MEMBER_INVALID",
+   "status": 400
+  },
+  {
+   "code": "TEAM_MEMBER_BUSY",
+   "status": 409
+  },
+  {
+   "code": "TEAM_NOT_SHAREABLE",
+   "status": 400
+  },
+  {
+   "code": "LOCAL_DOWNLOAD_UNAVAILABLE",
+   "status": 403
+  }
+ ]
+}

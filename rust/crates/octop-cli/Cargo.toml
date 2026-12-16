@@ -1,0 +1,15 @@
+[package]
+name = "octop-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Personal-edition CLI (octop-rs) — thin client over the local loopback API."
+
+[[bin]]
+name = "octop-rs"
+path = "src/main.rs"
+
+[dependencies]
+octop-core = { path = "../octop-core" }
+ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
+serde_json = { version = "1", features = ["preserve_order"] }
