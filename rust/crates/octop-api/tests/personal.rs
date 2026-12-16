@@ -148,6 +148,25 @@ async fn personal_edition_account_providers_and_no_admin() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(body["active_account"]["id"], "acc-1");
 
+    // Per-conversation account: a body-level account_id must select that
+    // account for this request only. An unknown id is rejected before any
+    // upstream call; an empty/guest id falls back to the global login.
+    let (st, body) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/official/chat",
+            Some(json!({"model": "auto", "messages": [], "account_id": "does-not-exist"})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "ACCOUNT_NOT_FOUND", "{body}");
+    // Selecting the real account by id keeps the global login unchanged.
+    let (st, body) = send(&app, req("GET", "/api/personal/status", None)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["active_account"]["id"], "acc-1", "per-request account must not switch global login");
+
     // No administrator routes / auth / setup wizard remain.
     for path in [
         "/api/auth/login",

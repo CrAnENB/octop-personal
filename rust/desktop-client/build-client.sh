@@ -15,7 +15,7 @@ API_EXE="${OCTOP_API_EXE:-$ROOT/rust/target/release/octop-api.exe}"
 # OCTOP_DASHBOARD_DIR to override (e.g. the upstream Python dashboard build).
 DASHBOARD_DIR="${OCTOP_DASHBOARD_DIR:-$HERE/personal-ui}"
 ICON="$ROOT/desktop/src/resources/icon.ico"
-VERSION="${OCTOP_VERSION:-1.15.0}"
+VERSION="${OCTOP_VERSION:-1.17.0}"
 
 for required in "$ELECTRON_DIST/electron.exe" "$API_EXE" "$DASHBOARD_DIR/index.html" "$ICON"; do
   if [ ! -e "$required" ]; then
@@ -48,6 +48,9 @@ EOF
 cp "$API_EXE" "$OUT/resources/bin/octop-api.exe"
 cp -R "$DASHBOARD_DIR" "$OUT/resources/dashboard"
 cp "$ICON" "$OUT/resources/icon.ico"
+# Local offline voice transcription helper (voice-input plugin).
+mkdir -p "$OUT/resources/voice"
+cp "$HERE/resources/voice/transcribe.py" "$OUT/resources/voice/transcribe.py"
 
 # Keep only the locales the shell ships with (matches upstream electronLanguages).
 if [ -d "$OUT/locales" ]; then

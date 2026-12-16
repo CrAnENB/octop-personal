@@ -48,6 +48,8 @@ const EXPERT_ZIP_MAX_ENTRIES: usize = 2000;
 const EXPERT_PROMPT_MAX: usize = 8000;
 
 const SKILL_SECTIONS: [&str; 6] = ["hot", "featured", "newest", "recommended", "trending", "paid"];
+/// Expert-market sections; must stay aligned with the front-end `EXPERT_SECTIONS`.
+const EXPERT_SECTIONS: [&str; 6] = ["recommended", "hot", "featured", "newest", "trending", "paid"];
 
 const UA_PORTAL: &str = "Octop";
 const UA_MARKET: &str = "octop-skillhub-market/1.0";
@@ -630,7 +632,133 @@ fn valid_expert_slug(s: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-pub fn expert_market_list(query: &str, scene: &str) -> Value {
+/// Group already-filtered expert items into one of the six market sections.
+/// Pure in-memory grouping: no new catalog fields are read and the upstream
+/// protocol is untouched. `degraded` means the remote catalog failed, in which
+/// case dynamic sections (newest/hot/trending) stay empty so the UI can show a
+/// "market unavailable" empty state while built-ins remain usable.
+fn expert_section_items(items: &[Value], section: &str, degraded: bool) -> Vec<Value> {
+    let is_builtin = |it: &Value| it.get("source").and_then(Value::as_str) == Some("builtin");
+    match section {
+        // Built-in curated cards are the only "featured" data we have when the
+        // catalog carries no featured-weight field.
+        "featured" => items.iter().filter(|it| is_builtin(it)).cloned().collect(),
+        // Built-ins first as the offline-safe base; the client overrides this
+        // section with local scoring when conversation context is available.
+        "recommended" => {
+            let mut ordered: Vec<Value> =
+                items.iter().filter(|it| is_builtin(it)).cloned().collect();
+            ordered.extend(items.iter().filter(|it| !is_builtin(it)).cloned());
+            ordered
+        }
+        "newest" | "hot" | "trending" => {
+            if degraded {
+                return Vec::new();
+            }
+            // hot/trending are PLACEHOLDER groupings: the expert catalog has no
+            // downloads / growth fields yet, so degrade to `updated_at` desc.
+            // No download or growth numbers are fabricated.
+            let mut ordered = items.to_vec();
+            ordered.sort_by(|a, b| {
+                let ka = a.get("updated_at").and_then(Value::as_str).unwrap_or("");
+                let kb = b.get("updated_at").and_then(Value::as_str).unwrap_or("");
+                kb.cmp(ka)
+            });
+            ordered
+        }
+        // Paid experts are not part of this release: explicit empty placeholder.
+        "paid" => Vec::new(),
+        // Empty / "all" / unknown section keeps the full list (backward compatible).
+        _ => items.to_vec(),
+    }
+}
+
+/// Pure assembly of the expert-market response from a merged item list.
+/// Split out from network I/O so q/scene filtering and section grouping are
+/// unit-testable without touching the remote catalog.
+fn expert_market_payload(
+    items: Vec<Value>,
+    query: &str,
+    scene: &str,
+    section: &str,
+    source: &str,
+    portal: &str,
+    remote_count: usize,
+    builtin_count: usize,
+    warning: String,
+) -> Value {
+    let q = query.trim().to_lowercase();
+    let sc = scene.trim();
+    let mut out: Vec<Value> = Vec::new();
+    for mut item in items {
+        if !sc.is_empty() && item.get("scene").and_then(Value::as_str).unwrap_or("") != sc {
+            continue;
+        }
+        if !q.is_empty() {
+            let hay = format!(
+                "{} {} {} {} {}",
+                item.get("slug").and_then(Value::as_str).unwrap_or(""),
+                localized(item.get("label"), "zh"),
+                localized(item.get("label"), "en"),
+                localized(item.get("description"), "zh"),
+                localized(item.get("description"), "en"),
+            )
+            .to_lowercase();
+            if !hay.contains(&q) {
+                continue;
+            }
+        }
+        if let Some(obj) = item.as_object_mut() {
+            if !obj.contains_key("source") {
+                obj.insert("source".into(), json!("remote"));
+            }
+            let slug = obj
+                .get("slug")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let installed_id = experts::market_installed_id(&slug);
+            obj.insert("installed".into(), json!(installed_id.is_some()));
+            obj.insert(
+                "installed_id".into(),
+                installed_id.map(Value::String).unwrap_or(Value::Null),
+            );
+        }
+        out.push(item);
+    }
+
+    let section = section.trim();
+    let echo_section = if section.is_empty() || section == "all" {
+        "all"
+    } else {
+        section
+    };
+    let degraded = remote_count == 0;
+    let mut sections = Map::new();
+    for sec in EXPERT_SECTIONS {
+        sections.insert(
+            sec.to_string(),
+            json!(expert_section_items(&out, sec, degraded).len()),
+        );
+    }
+    let section_items = expert_section_items(&out, echo_section, degraded);
+
+    json!({
+        "ok": true,
+        "items": out,
+        "total": out.len(),
+        "source": source,
+        "origin": portal,
+        "remote_count": remote_count,
+        "builtin_count": builtin_count,
+        "warning": warning,
+        "section": echo_section,
+        "sections": Value::Object(sections),
+        "section_items": section_items,
+    })
+}
+
+pub fn expert_market_list(query: &str, scene: &str, section: &str) -> Value {
     let s = effective_settings();
     let mut items: Vec<Value> = Vec::new();
     let mut source = "builtin";
@@ -662,52 +790,17 @@ pub fn expert_market_list(query: &str, scene: &str) -> Value {
     let remote_count = items.len();
     let builtin_count = builtin_experts().len();
     items.extend(builtin_experts().iter().cloned());
-
-    let q = query.trim().to_lowercase();
-    let sc = scene.trim();
-    let mut out: Vec<Value> = Vec::new();
-    for mut item in items {
-        if !sc.is_empty() && item.get("scene").and_then(Value::as_str).unwrap_or("") != sc {
-            continue;
-        }
-        if !q.is_empty() {
-            let hay = format!(
-                "{} {} {} {} {}",
-                item.get("slug").and_then(Value::as_str).unwrap_or(""),
-                localized(item.get("label"), "zh"),
-                localized(item.get("label"), "en"),
-                localized(item.get("description"), "zh"),
-                localized(item.get("description"), "en"),
-            )
-            .to_lowercase();
-            if !hay.contains(&q) {
-                continue;
-            }
-        }
-        if let Some(obj) = item.as_object_mut() {
-            if !obj.contains_key("source") {
-                obj.insert("source".into(), json!("remote"));
-            }
-            let slug = obj.get("slug").and_then(Value::as_str).unwrap_or("").to_string();
-            let installed_id = experts::market_installed_id(&slug);
-            obj.insert("installed".into(), json!(installed_id.is_some()));
-            obj.insert(
-                "installed_id".into(),
-                installed_id.map(Value::String).unwrap_or(Value::Null),
-            );
-        }
-        out.push(item);
-    }
-    json!({
-        "ok": true,
-        "items": out,
-        "total": out.len(),
-        "source": source,
-        "origin": portal,
-        "remote_count": remote_count,
-        "builtin_count": builtin_count,
-        "warning": warning,
-    })
+    expert_market_payload(
+        items,
+        query,
+        scene,
+        section,
+        source,
+        &portal,
+        remote_count,
+        builtin_count,
+        warning,
+    )
 }
 
 fn icon_emoji(name: &str) -> &'static str {
@@ -1805,5 +1898,279 @@ mod tests {
     fn url_encode_escapes_non_ascii_and_reserved() {
         assert_eq!(url_encode("a b+中"), "a%20b%2B%E4%B8%AD");
         assert_eq!(url_encode("excel-1.0_a"), "excel-1.0_a");
+    }
+
+    fn synthetic_expert(
+        slug: &str,
+        source: &str,
+        scene: &str,
+        updated_at: &str,
+        label: &str,
+    ) -> Value {
+        json!({
+            "slug": slug,
+            "id": slug,
+            "label": {"zh": label, "en": label},
+            "description": {"zh": label, "en": label},
+            "scene": scene,
+            "source": source,
+            "updated_at": updated_at,
+        })
+    }
+
+    #[test]
+    fn expert_section_items_groups_all_six_sections() {
+        let items = vec![
+            synthetic_expert(
+                "remote-old",
+                "remote",
+                "tech",
+                "2026-01-01T00:00:00Z",
+                "旧远程",
+            ),
+            synthetic_expert(
+                "builtin-new",
+                "builtin",
+                "tech",
+                "2026-06-01T00:00:00Z",
+                "新内置",
+            ),
+            synthetic_expert(
+                "remote-new",
+                "remote",
+                "finance",
+                "2026-10-01T00:00:00Z",
+                "新远程",
+            ),
+            synthetic_expert(
+                "builtin-old",
+                "builtin",
+                "content",
+                "2026-03-01T00:00:00Z",
+                "旧内置",
+            ),
+        ];
+
+        // featured: built-ins only, original order preserved
+        let featured = expert_section_items(&items, "featured", false);
+        assert_eq!(featured.len(), 2);
+        assert!(featured.iter().all(|i| i["source"] == "builtin"));
+        assert_eq!(featured[0]["slug"], "builtin-new");
+        assert_eq!(featured[1]["slug"], "builtin-old");
+
+        // recommended: built-ins first as the base, then the rest
+        let recommended = expert_section_items(&items, "recommended", false);
+        assert_eq!(recommended.len(), 4);
+        assert_eq!(recommended[0]["slug"], "builtin-new");
+        assert_eq!(recommended[1]["slug"], "builtin-old");
+        assert_eq!(recommended[2]["slug"], "remote-old");
+
+        // newest: every item sorted by updated_at descending
+        let newest = expert_section_items(&items, "newest", false);
+        assert_eq!(newest.len(), 4);
+        assert_eq!(newest[0]["slug"], "remote-new");
+        assert_eq!(newest[1]["slug"], "builtin-new");
+        assert_eq!(newest[2]["slug"], "builtin-old");
+        assert_eq!(newest[3]["slug"], "remote-old");
+
+        // hot/trending are placeholders degrading to the same updated_at order
+        assert_eq!(expert_section_items(&items, "hot", false), newest);
+        assert_eq!(expert_section_items(&items, "trending", false), newest);
+
+        // paid is an explicit empty placeholder
+        assert!(expert_section_items(&items, "paid", false).is_empty());
+
+        // empty / all / unknown keep the full list unchanged (compatibility)
+        assert_eq!(expert_section_items(&items, "all", false), items);
+        assert_eq!(expert_section_items(&items, "", false), items);
+        assert_eq!(expert_section_items(&items, "bogus", false), items);
+    }
+
+    #[test]
+    fn expert_section_items_degraded_keeps_dynamic_sections_empty() {
+        let builtins = vec![
+            synthetic_expert("builtin-a", "builtin", "tech", "2026-06-01T00:00:00Z", "甲"),
+            synthetic_expert(
+                "builtin-b",
+                "builtin",
+                "finance",
+                "2026-03-01T00:00:00Z",
+                "乙",
+            ),
+        ];
+        assert_eq!(
+            expert_section_items(&builtins, "recommended", true).len(),
+            2
+        );
+        assert_eq!(expert_section_items(&builtins, "featured", true).len(), 2);
+        for section in ["newest", "hot", "trending", "paid"] {
+            assert!(
+                expert_section_items(&builtins, section, true).is_empty(),
+                "{section} should be empty when degraded"
+            );
+        }
+        assert_eq!(expert_section_items(&builtins, "all", true), builtins);
+    }
+
+    #[test]
+    fn expert_market_payload_without_section_is_backward_compatible() {
+        let items = vec![
+            synthetic_expert(
+                "remote-a",
+                "remote",
+                "tech",
+                "2026-05-01T00:00:00Z",
+                "远程甲",
+            ),
+            synthetic_expert(
+                "builtin-a",
+                "builtin",
+                "tech",
+                "2026-04-01T00:00:00Z",
+                "内置乙",
+            ),
+        ];
+
+        for section in ["", "all"] {
+            let out = expert_market_payload(
+                items.clone(),
+                "",
+                "",
+                section,
+                "remote",
+                "https://octop.cloud",
+                1,
+                1,
+                String::new(),
+            );
+            assert_eq!(out["ok"], true);
+            assert_eq!(out["section"], "all");
+            assert_eq!(out["total"], 2);
+            assert_eq!(out["section_items"], out["items"]);
+            assert_eq!(out["sections"].as_object().unwrap().len(), 6);
+            for key in [
+                "ok",
+                "items",
+                "total",
+                "source",
+                "origin",
+                "remote_count",
+                "builtin_count",
+                "warning",
+            ] {
+                assert!(out.get(key).is_some(), "legacy field {key} missing");
+            }
+            assert_eq!(out["source"], "remote");
+            assert_eq!(out["origin"], "https://octop.cloud");
+            assert_eq!(out["remote_count"], 1);
+            assert_eq!(out["builtin_count"], 1);
+            assert_eq!(out["warning"], "");
+        }
+    }
+
+    #[test]
+    fn expert_market_payload_filters_before_grouping() {
+        let items = vec![
+            synthetic_expert(
+                "tech-builtin",
+                "builtin",
+                "tech",
+                "2026-09-01T00:00:00Z",
+                "代码审查甲",
+            ),
+            synthetic_expert(
+                "tech-remote",
+                "remote",
+                "tech",
+                "2026-08-01T00:00:00Z",
+                "代码审查乙",
+            ),
+            synthetic_expert(
+                "finance-remote",
+                "remote",
+                "finance",
+                "2026-12-01T00:00:00Z",
+                "财务",
+            ),
+        ];
+
+        // scene filter applies to items first, then grouping runs on the filtered list
+        let by_scene = expert_market_payload(
+            items.clone(),
+            "",
+            "tech",
+            "newest",
+            "remote",
+            "https://x",
+            2,
+            1,
+            String::new(),
+        );
+        assert_eq!(by_scene["total"], 2);
+        assert_eq!(by_scene["items"].as_array().unwrap().len(), 2);
+        assert_eq!(by_scene["section_items"][0]["slug"], "tech-builtin");
+        assert_eq!(by_scene["sections"]["newest"], json!(2));
+        assert_eq!(by_scene["sections"]["featured"], json!(1));
+
+        // q filter then featured: only the built-in match survives
+        let by_q = expert_market_payload(
+            items.clone(),
+            "代码审查",
+            "",
+            "featured",
+            "remote",
+            "https://x",
+            2,
+            1,
+            String::new(),
+        );
+        assert_eq!(by_q["total"], 2);
+        assert_eq!(by_q["section_items"].as_array().unwrap().len(), 1);
+        assert_eq!(by_q["section_items"][0]["slug"], "tech-builtin");
+
+        // q + scene + section combined
+        let combo = expert_market_payload(
+            items,
+            "代码审查",
+            "tech",
+            "recommended",
+            "remote",
+            "https://x",
+            2,
+            1,
+            String::new(),
+        );
+        assert_eq!(combo["total"], 2);
+        assert_eq!(combo["section_items"][0]["slug"], "tech-builtin");
+        assert_eq!(combo["section"], "recommended");
+    }
+
+    #[test]
+    fn expert_market_payload_degraded_uses_builtins_only() {
+        let builtins = builtin_experts().clone();
+        let n = builtins.len();
+        let out = expert_market_payload(
+            builtins,
+            "",
+            "",
+            "hot",
+            "builtin",
+            "",
+            0,
+            n,
+            "远程专家市场暂时不可用：测试".into(),
+        );
+        assert_eq!(out["ok"], true);
+        assert!(out["warning"].as_str().unwrap().contains("不可用"));
+        assert_eq!(out["source"], "builtin");
+        assert_eq!(out["remote_count"], 0);
+        assert_eq!(out["total"], json!(n));
+        assert_eq!(out["sections"]["recommended"], json!(n));
+        assert_eq!(out["sections"]["featured"], json!(n));
+        assert_eq!(out["sections"]["newest"], json!(0));
+        assert_eq!(out["sections"]["hot"], json!(0));
+        assert_eq!(out["sections"]["trending"], json!(0));
+        assert_eq!(out["sections"]["paid"], json!(0));
+        assert_eq!(out["section_items"].as_array().unwrap().len(), 0);
     }
 }

@@ -243,14 +243,6 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/personal/experts/{id}/bindings",
             post(routes_personal::expert_bindings),
         )
-        // MBTI personality types, 28-question test and per-expert apply.
-        .route("/api/personal/mbti/types", get(routes_personal::mbti_types))
-        .route("/api/personal/mbti/types/{code}", get(routes_personal::mbti_get_type))
-        .route("/api/personal/mbti/test/questions", get(routes_personal::mbti_questions))
-        .route("/api/personal/mbti/test/submit", post(routes_personal::mbti_submit))
-        .route("/api/personal/mbti/preview/{code}", get(routes_personal::mbti_preview))
-        .route("/api/personal/mbti/apply", post(routes_personal::mbti_apply))
-        .route("/api/personal/mbti/current", get(routes_personal::mbti_current))
         // Subagents catalog — bundled expert definitions installable as local experts.
         .route("/api/personal/subagents/divisions", get(routes_personal::subagent_divisions))
         .route("/api/personal/subagents", get(routes_personal::subagent_list))
@@ -285,6 +277,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/personal/plugins/{slug}/enabled", put(routes_personal::plugin_enable))
         .route("/api/personal/agents/{id}/plugins", get(routes_personal::plugin_expert_toggles))
         .route("/api/personal/agents/{id}/plugins/{slug}", put(routes_personal::plugin_expert_toggle))
+        // Local offline voice transcription (voice-input plugin).
+        .route("/api/personal/voice/status", get(routes_personal::voice_status))
+        .route("/api/personal/voice/config", get(routes_personal::voice_config_get).put(routes_personal::voice_config_put))
+        .route("/api/personal/voice/transcribe", post(routes_personal::voice_transcribe))
         // Skill packages.
         .route("/api/personal/skill-packages", get(routes_personal::skill_pkg_list).post(routes_personal::skill_pkg_create))
         .route("/api/personal/skill-packages/kinds", get(routes_personal::skill_pkg_kinds))
@@ -434,6 +430,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/personal/migration/workbuddy",
             get(routes_personal::migration_preview).post(routes_personal::migration_run),
+        )
+        .route(
+            "/api/personal/migration/experts-connectors/preview",
+            get(routes_personal::migration_experts_connectors_preview),
+        )
+        .route(
+            "/api/personal/migration/experts-connectors/run",
+            post(routes_personal::migration_experts_connectors_run),
         )
         .route(
             "/api/personal/personalization",

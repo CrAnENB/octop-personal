@@ -3,12 +3,12 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Octop</title>
+    <title>FerriOcto</title>
     <link rel="icon" type="image/svg+xml" href="/assets/img/favico.svg" />
-    <link rel="stylesheet" href="/assets/app.css?v=1.15.0" />
+    <link rel="stylesheet" href="/assets/app.css?v=1.17.0" />
   </head>
   <body>
-    <!-- 图标库（线性风格，沿用原版 Octop 的图标气质） -->
+    <!-- 图标库（线性风格，沿用 FerriOcto 的图标气质） -->
     <svg class="svg-defs" aria-hidden="true" focusable="false">
       <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
       <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></symbol>
@@ -59,8 +59,9 @@
     <div id="login-view" class="login-view">
       <div class="login-shell">
         <div class="login-hero">
-          <div class="login-logo"><img src="/assets/img/logo_mark.svg" alt="Octop" /></div>
-          <h1>Octop</h1>
+          <div class="login-logo"><img src="/assets/img/logo_mark.svg" alt="FerriOcto" /></div>
+          <h1>FerriOcto</h1>
+          <img class="login-mascot" src="/assets/img/ferriocto-mascot.png" alt="FerriOcto 吉祥物：Rust 螃蟹与 Octo 章鱼伙伴" />
           <p class="login-tag">本机 AI 客户端 · 个人版</p>
           <ul class="login-points">
             <li><span class="dot-ic"><svg class="ic"><use href="#i-key"/></svg></span>WorkBuddy 账号直连官方模型</li>
@@ -86,9 +87,9 @@
     <div id="app-view" class="app" hidden>
       <aside class="sidebar" id="sidebar">
         <div class="side-brand">
-          <img class="logo logo-light" src="/assets/img/logo_horizontal_dark.png" alt="Octop" />
-          <img class="logo logo-dark" src="/assets/img/logo_horizontal_white.png" alt="Octop" />
-          <img class="logo-mark logo-mark-only" src="/assets/img/logo_mark.svg" alt="Octop" />
+          <img class="logo logo-light" src="/assets/img/logo_horizontal_dark.png" alt="FerriOcto" />
+          <img class="logo logo-dark" src="/assets/img/logo_horizontal_white.png" alt="FerriOcto" />
+          <img class="logo-mark logo-mark-only" src="/assets/img/logo_mark.svg" alt="FerriOcto" />
           <span class="tag">个人版</span>
         </div>
 
@@ -123,7 +124,6 @@
               <button class="side-item" data-view="slash" title="快捷命令"><svg class="ic"><use href="#i-wand"/></svg><span class="side-label">快捷命令</span></button>
               <button class="side-item" data-view="providers" title="第三方模型"><svg class="ic"><use href="#i-plug"/></svg><span class="side-label">第三方模型</span></button>
               <button class="side-item" data-view="account" title="账号管理"><svg class="ic"><use href="#i-key"/></svg><span class="side-label">账号管理</span></button>
-              <button class="side-item" data-view="local" title="本地设置"><svg class="ic"><use href="#i-file"/></svg><span class="side-label">本地设置</span></button>
             </div>
           </div>
         </nav>
@@ -176,7 +176,7 @@
             <div class="composer" id="composer">
               <div class="slash-pop" id="slash-pop" hidden role="listbox" aria-label="斜杠命令补全"></div>
               <div class="attach-row" id="attach-row" hidden></div>
-              <textarea id="prompt" class="composer-input" rows="1" placeholder="给 Octop 发送消息…" spellcheck="false"></textarea>
+              <textarea id="prompt" class="composer-input" rows="1" placeholder="给 FerriOcto 发送消息…" spellcheck="false"></textarea>
               <div class="composer-tools">
                 <button class="pill-btn model-pill" id="model-btn" type="button" title="选择模型">
                   <img class="model-ic" id="model-btn-icon" alt="" hidden />
@@ -188,12 +188,13 @@
                   <span id="expert-btn-label">专家</span>
                   <svg class="ic chev"><use href="#i-chev-down"/></svg>
                 </button>
+                <select class="assist-kind chat-account-sel" id="chat-account" title="本对话使用哪个 WorkBuddy 账号的积分" aria-label="本对话账号"></select>
                 <button class="pill-btn reasoning-btn" id="reasoning-btn" type="button" title="思考模式与思考强度" hidden>
                   <svg class="ic"><use href="#i-brain"/></svg>
                   <span id="reasoning-btn-label">思考 · 自动</span>
                 </button>
                 <button class="icon-btn" id="attach-btn" type="button" title="添加文本文件作为上下文"><svg class="ic"><use href="#i-paperclip"/></svg></button>
-                <button class="icon-btn" id="mic-btn" type="button" title="语音输入：点击开始，再点停止"><svg class="ic"><use href="#i-mic"/></svg></button>
+                <button class="icon-btn" id="mic-btn" type="button" title="语音输入：点击开始，再点停止" hidden><svg class="ic"><use href="#i-mic"/></svg></button>
                 <span class="spacer"></span>
                 <button class="ctx-btn" id="ctx-btn" type="button" title="上下文占用">
                   <svg class="ctx-ring" viewBox="0 0 32 32" aria-hidden="true">
@@ -300,7 +301,7 @@
                   <button class="btn primary small" id="skill-new-btn"><svg class="ic"><use href="#i-plus"/></svg>新建技能</button>
                 </div>
               </div>
-              <p class="hint">技能遵循 <code>SKILL.md</code>（YAML frontmatter + Markdown 指令，可附带 <code>scripts/</code>、<code>references/</code> 等文件），保存在本机 <code>~/.octop/skills/&lt;slug&gt;/</code>。已启用的技能会自动注入对话系统提示词；导入与导出的 ZIP 可与原版 Octop / WorkBuddy 技能包互通。</p>
+              <p class="hint">技能遵循 <code>SKILL.md</code>（YAML frontmatter + Markdown 指令，可附带 <code>scripts/</code>、<code>references/</code> 等文件），保存在本机 <code>~/.ferriocto/skills/&lt;slug&gt;/</code>。已启用的技能会自动注入对话系统提示词；导入与导出的 ZIP 可与 FerriOcto / WorkBuddy 技能包互通。</p>
               <div id="skill-list" class="skill-grid"></div>
             </div>
             </div>
@@ -344,7 +345,7 @@
                 <h2>长期记忆</h2>
                 <label class="check-inline"><input type="checkbox" id="memory-enabled" /> <span>对话时注入相关记忆</span></label>
               </div>
-              <p class="hint">记忆仅保存在本机 <code>~/.octop/memory.json</code>。发送消息时按关键词相关性匹配最多 5 条写入系统提示词（与当前问题无关且记忆超过 5 条时不注入）；关闭开关后完全不注入，不会修改或上传记忆内容。</p>
+              <p class="hint">记忆仅保存在本机 <code>~/.ferriocto/memory.json</code>。发送消息时按关键词相关性匹配最多 5 条写入系统提示词（与当前问题无关且记忆超过 5 条时不注入）；关闭开关后完全不注入，不会修改或上传记忆内容。</p>
             </div>
             <div class="card">
               <div class="card-head"><h2 id="memory-form-title">添加记忆</h2></div>
@@ -370,7 +371,7 @@
           <div class="view-body">
             <div class="card">
               <div class="card-head"><h2>自定义命令</h2></div>
-              <p class="hint">在对话输入框键入 <code>/</code> 触发补全。模板支持 <code>{{args}}</code> 占位符：例如模板「请审查以下代码：\n{{args}}」，输入 <code>/review let x = 1</code> 会展开为完整消息；没有占位符时参数会追加在模板末尾。保存于本机 <code>~/.octop/slash-commands.json</code>。</p>
+              <p class="hint">在对话输入框键入 <code>/</code> 触发补全。模板支持 <code>{{args}}</code> 占位符：例如模板「请审查以下代码：\n{{args}}」，输入 <code>/review let x = 1</code> 会展开为完整消息；没有占位符时参数会追加在模板末尾。保存于本机 <code>~/.ferriocto/slash-commands.json</code>。</p>
               <div class="row">
                 <input id="slash-slug" class="input" placeholder="命令名（如 review，不含 /）" autocomplete="off" spellcheck="false" />
                 <input id="slash-name" class="input" placeholder="显示名称（如 代码审查）" autocomplete="off" />
@@ -407,7 +408,7 @@
                 <h2>知识库</h2>
                 <label class="check-inline"><input type="checkbox" id="knowledge-enabled" /> <span>对话时检索知识库</span></label>
               </div>
-              <p class="hint">文档保存在本机 <code>~/.octop/knowledge/</code>。发送消息时按关键词相关性从启用知识库中检索最相关的片段（最多 5 段、约 4000 字）注入系统提示词；单个知识库最多 200 篇、每篇最多 20 万字符，适合放产品文档、笔记、FAQ 等文本资料。</p>
+              <p class="hint">文档保存在本机 <code>~/.ferriocto/knowledge/</code>。发送消息时按关键词相关性从启用知识库中检索最相关的片段（最多 5 段、约 4000 字）注入系统提示词；单个知识库最多 200 篇、每篇最多 20 万字符，适合放产品文档、笔记、FAQ 等文本资料。</p>
               <div class="row">
                 <input id="kb-name" class="input" placeholder="知识库名称（如 产品文档）" autocomplete="off" />
                 <input id="kb-desc" class="input" placeholder="说明（可选）" autocomplete="off" />
@@ -554,6 +555,14 @@
                     <option value="mysticism">玄学命理</option>
                   </select>
                 </div>
+                <div class="market-tabs" id="expert-market-tabs">
+                  <button class="seg-btn active" data-expert-section="recommended" type="button">推荐</button>
+                  <button class="seg-btn" data-expert-section="hot" type="button">热门</button>
+                  <button class="seg-btn" data-expert-section="featured" type="button">精选</button>
+                  <button class="seg-btn" data-expert-section="newest" type="button">最新</button>
+                  <button class="seg-btn" data-expert-section="trending" type="button">上升</button>
+                  <button class="seg-btn" data-expert-section="paid" type="button">付费</button>
+                </div>
                 <p class="hint inline" id="expert-market-msg"></p>
                 <div id="expert-market-list" class="mk-grid"></div>
               </div>
@@ -613,7 +622,7 @@
                   <button class="btn ghost small" id="conn-export-btn" type="button"><svg class="ic"><use href="#i-download"/></svg>导出 MCP 配置</button>
                 </div>
               </div>
-              <p class="hint">内置连接器目录、从市场安装的连接器与自定义 MCP 服务。个人版本机保存启用状态与凭据（<code>~/.octop/connectors.json</code>，敏感字段不回显），自定义 HTTP MCP 可测试握手，并可导出通用 <code>mcpServers</code> 配置；OAuth 回调与聊天内工具调用尚未接入。</p>
+              <p class="hint">内置连接器目录、从市场安装的连接器与自定义 MCP 服务。个人版本机保存启用状态与凭据（<code>~/.ferriocto/connectors.json</code>，敏感字段不回显），自定义 HTTP MCP 可测试握手，并可导出通用 <code>mcpServers</code> 配置；支持 OAuth 授权回环（客户端外壳处理）与聊天内工具调用（进程内专家 MCP 网关）。</p>
               <div class="market-toolbar">
                 <div class="market-search">
                   <svg class="ic"><use href="#i-search"/></svg>
@@ -709,7 +718,7 @@
                   <label class="btn ghost small file-btn">恢复备份<input type="file" id="backup-import-file" accept=".zip,application/zip" hidden /></label>
                 </div>
               </div>
-              <p class="hint">备份为 ZIP，包含 <code>~/.octop</code> 下的记忆、快捷命令、专家、定时任务、知识库文档与技能。不包含账号令牌、第三方模型密钥与浏览器本地会话；恢复时用备份中的同名文件覆盖本机文件，不会删除备份中没有的数据。</p>
+              <p class="hint">备份为 ZIP，包含 <code>~/.ferriocto</code> 下的记忆、快捷命令、专家、定时任务、知识库文档与技能。不包含账号令牌、第三方模型密钥与浏览器本地会话；恢复时用备份中的同名文件覆盖本机文件，不会删除备份中没有的数据。</p>
               <p class="hint inline" id="backup-msg"></p>
             </div>
             <div id="usage-card-slot" hidden></div>
@@ -809,13 +818,14 @@
             <div class="setting-title">功能中心 <span class="hint inline">点击以独立小窗打开</span></div>
             <div class="feature-grid" id="feature-grid">
               <button class="feature-item" type="button" data-feature="migration"><svg class="ic"><use href="#i-download"/></svg><span>技能迁移</span><small>WorkBuddy 技能与官方个性化配置</small></button>
+              <button class="feature-item" type="button" data-feature="expertmigration"><svg class="ic"><use href="#i-brain"/></svg><span>专家迁移</span><small>从 WorkBuddy 导入自定义专家</small></button>
+              <button class="feature-item" type="button" data-feature="connectormigration"><svg class="ic"><use href="#i-link"/></svg><span>连接器迁移</span><small>从 WorkBuddy 导入 MCP 配置</small></button>
               <button class="feature-item" type="button" data-feature="prompt-enhance"><svg class="ic"><use href="#i-wand"/></svg><span>提示词增强模型</span><small>选择并配置增强用模型</small></button>
               <button class="feature-item" type="button" data-feature="theme"><svg class="ic"><use href="#i-sun"/></svg><span>主题包</span><small>预设与自定义主题</small></button>
               <button class="feature-item" type="button" data-feature="market-source"><svg class="ic"><use href="#i-settings"/></svg><span>市场源</span><small>官方源 / 第三方源切换</small></button>
               <button class="feature-item" type="button" data-feature="installed"><svg class="ic"><use href="#i-package"/></svg><span>已安装市场项</span><small>版本检查与更新提示</small></button>
               <button class="feature-item" type="button" data-feature="backup"><svg class="ic"><use href="#i-download"/></svg><span>备份与恢复</span><small>本地 ZIP 备份</small></button>
               <button class="feature-item" type="button" data-feature="credit-accounts"><svg class="ic"><use href="#i-key"/></svg><span>模型积分账户</span><small>按模型绑定、消耗与余额</small></button>
-              <button class="feature-item" type="button" data-feature="mbti"><svg class="ic"><use href="#i-brain"/></svg><span>MBTI 人格测试</span><small>16 型人格与专家人格应用</small></button>
               <button class="feature-item" type="button" data-feature="subagents"><svg class="ic"><use href="#i-user"/></svg><span>子代理库</span><small>内置专家按需安装为本地专家</small></button>
               <button class="feature-item" type="button" data-feature="teams"><svg class="ic"><use href="#i-link"/></svg><span>专家团队</span><small>协调者 + 成员本地编排</small></button>
               <button class="feature-item" type="button" data-feature="agentfiles"><svg class="ic"><use href="#i-file"/></svg><span>专家文件与工具</span><small>记忆 / 画像 / 心跳 / 工具开关</small></button>
@@ -832,6 +842,7 @@
               <button class="feature-item" type="button" data-feature="data"><svg class="ic"><use href="#i-trash"/></svg><span>数据清理</span><small>清空会话记录</small></button>
               <button class="feature-item" type="button" data-feature="shortcuts"><svg class="ic"><use href="#i-key"/></svg><span>快捷键</span><small>全局快捷操作</small></button>
               <button class="feature-item" type="button" data-feature="mcp"><svg class="ic"><use href="#i-link"/></svg><span>MCP 工具</span><small>列出并调用连接器工具</small></button>
+              <button class="feature-item" type="button" data-feature="agentsettings"><svg class="ic"><use href="#i-brain"/></svg><span>智能体设置</span><small>17 项官方智能体选项</small></button>
             </div>
           </div>
           <div class="setting-group">
@@ -889,7 +900,7 @@
           <div id="set-data-group-slot" hidden></div>
           <div class="setting-group">
             <div class="setting-title">关于</div>
-            <p class="hint" id="about-text">Octop 个人版 1.15.0 · 本机回环服务</p>
+            <p class="hint" id="about-text">FerriOcto 个人版 1.17.0 · 本机回环服务</p>
             <div class="row" id="about-update-row">
               <button class="btn ghost small" id="about-check-update" type="button">检查更新</button>
               <span class="hint inline" id="about-update-status">启动时与每 6 小时自动检查</span>
@@ -1128,6 +1139,37 @@
       </div>
     </div>
 
+    <!-- 从 WorkBuddy 迁移：自定义专家 + 连接器（共用弹窗） -->
+    <div class="modal-mask" id="transfer-modal" hidden>
+      <div class="modal squircle wide" role="dialog" aria-modal="true" aria-label="从 WorkBuddy 迁移">
+        <div class="modal-head"><h2>从 WorkBuddy 迁移</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body">
+          <p class="hint">从本机 WorkBuddy 一次性迁移两类数据，迁移后可重复执行（幂等，已存在项默认跳过）：</p>
+          <ul class="hint tm-scope">
+            <li><strong>自定义专家</strong>：<code>~/.workbuddy/plugins/marketplaces/experts</code> 下的专家包（人格提示词 + 简介），导入到本机专家库。</li>
+            <li><strong>连接器</strong>：<code>~/.workbuddy/mcp.json</code> 的 <code>mcpServers</code> 配置（url / 命令 / 参数 / 环境变量），导入到本机自定义 MCP；迁移后<strong>默认关闭（enabled=false）</strong>，需在个人版手动启用。</li>
+          </ul>
+          <p class="hint"><strong style="color:var(--danger,#ef4444)">注意</strong>：凭据 / 加密的 <code>connector-states</code> 不会迁移，需迁移后自行重填；部分超长人格提示词（&gt;8000 字）会被截断。源目录只读，不会被修改或删除。</p>
+          <div id="tm-warnings" class="tm-warnings" hidden></div>
+          <div class="row"><button class="btn ghost small" id="tm-refresh" type="button">重新扫描</button><span class="hint inline" id="tm-source"></span></div>
+          <div class="row tm-select-row">
+            <label><input type="checkbox" id="tm-experts" checked /> 自定义专家</label>
+            <label><input type="checkbox" id="tm-connectors" checked /> 连接器</label>
+            <label><input type="checkbox" id="tm-overwrite" /> 覆盖同名</label>
+          </div>
+          <div class="setting-group"><div class="setting-title">专家 <span class="hint inline" id="tm-expert-count"></span></div>
+            <div id="tm-expert-preview" class="tm-list hint">读取中…</div>
+          </div>
+          <div class="setting-group"><div class="setting-title">连接器 <span class="hint inline" id="tm-connector-count"></span></div>
+            <div id="tm-connector-preview" class="tm-list hint">读取中…</div>
+          </div>
+          <p class="hint err" id="tm-msg" hidden></p>
+          <div class="hint tm-result" id="tm-result" style="max-height:200px;overflow:auto" hidden></div>
+        </div>
+        <div class="modal-foot"><button class="btn ghost" data-sq-close type="button">关闭</button><button class="btn primary" id="tm-run" type="button">开始迁移</button></div>
+      </div>
+    </div>
+
     <div class="modal-mask" id="prompt-enhance-modal" hidden>
       <div class="modal squircle" role="dialog" aria-modal="true" aria-label="提示词增强模型">
         <div class="modal-head"><h2>提示词增强模型</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
@@ -1225,7 +1267,7 @@
           <button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button>
         </div>
         <div class="modal-body window-body ca-body">
-          <p class="hint">每个对话模型绑定一个独立的本机积分账户；已消耗与剩余均由流水重算，扣减按请求幂等，余额不足时拒绝扣减。账户数据仅保存在本机。</p>
+          <p class="hint">每个模型可绑定一个 WorkBuddy 账号，用那个账号的真实积分支付对话；不绑定则跟随当前登录账号。本机只额外记录各模型已消耗。<strong>账号凭据仅保存在本机，绝不出本机。</strong></p>
           <div class="ca-summary credits-stats" id="ca-summary"></div>
           <p class="hint err" id="ca-consistency" hidden></p>
           <div class="ca-toolbar">
@@ -1235,7 +1277,7 @@
           </div>
           <div class="ca-create">
             <select class="input" id="ca-create-model" aria-label="选择未绑定模型"></select>
-            <input class="input" id="ca-create-amount" type="text" inputmode="decimal" placeholder="初始积分（可选）" />
+            <select class="input" id="ca-create-account" aria-label="绑定哪个账号的积分"></select>
             <button class="btn primary small" id="ca-create-btn" type="button">绑定账户</button>
           </div>
           <div class="ca-list" id="ca-list"></div>
@@ -1285,25 +1327,7 @@
       </div>
     </div>
 
-    <!-- 1.14.0 专家体系进阶：MBTI / 子代理 / 团队 / 专家文件 -->
-    <div class="modal-mask" id="mbti-window" hidden>
-      <div class="modal squircle wide" role="dialog" aria-modal="true" aria-label="MBTI 人格测试">
-        <div class="modal-head"><h2>MBTI 人格测试</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
-        <div class="modal-body window-body adv-body">
-          <p class="hint">16 型人格档案、28 道测试题，计分规则与原版一致。测试后可把人格应用到任一本地专家，影响其回答风格。</p>
-          <div class="seg" role="tablist"><button class="seg-btn active" type="button" data-mbti-tab="test" aria-selected="true">开始测试</button><button class="seg-btn" type="button" data-mbti-tab="types" aria-selected="false">16 型人格</button></div>
-          <div id="mbti-pane-test">
-            <div class="mbti-progress" id="mbti-progress"></div>
-            <div id="mbti-questions" class="mbti-questions"></div>
-            <div class="ca-toolbar"><button class="btn primary" id="mbti-submit" type="button">提交并查看结果</button><select class="input narrow-input" id="mbti-apply-expert" aria-label="应用到的专家"></select><button class="btn ghost small" id="mbti-apply" type="button">应用到专家</button></div>
-            <div id="mbti-result" class="mbti-result" hidden></div>
-          </div>
-          <div id="mbti-pane-types" hidden><div id="mbti-types" class="mbti-grid"></div></div>
-          <p class="hint inline" id="mbti-msg"></p>
-        </div>
-        <div class="modal-foot"><button class="btn primary" data-sq-close type="button">完成</button></div>
-      </div>
-    </div>
+    <!-- 1.14.0 专家体系进阶：子代理 / 团队 / 专家文件 -->
 
     <div class="modal-mask" id="subagents-window" hidden>
       <div class="modal squircle wide" role="dialog" aria-modal="true" aria-label="子代理库">
@@ -1368,6 +1392,10 @@
         <div class="modal-body window-body adv-body">
           <p class="hint">团队由协调者与至少 2 名成员专家组成；协调者负责分发与汇总。个人版在本地保存名册与调度提示词。</p>
           <div class="ca-toolbar"><button class="btn ghost small" id="team-new" type="button">新建团队</button><button class="btn ghost small" id="team-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button></div>
+          <div class="tpl-section">
+            <div class="setting-title">推荐模板</div>
+            <div id="team-template-list" class="tpl-grid"></div>
+          </div>
           <div id="team-form" class="team-form" hidden>
             <input class="input" id="team-name" placeholder="团队名称" />
             <input class="input" id="team-desc" placeholder="一句话说明（可选）" />
@@ -1408,6 +1436,13 @@
       </div>
     </div>
 
+    <div class="modal-mask" id="expert-detail-modal" hidden>
+      <div class="modal squircle" role="dialog" aria-modal="true" aria-label="专家详情">
+        <div class="modal-head"><h2>专家详情</h2><button class="icon-btn" id="expert-detail-close" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body window-body adv-body" id="expert-detail-body"></div>
+      </div>
+    </div>
+
     <div class="modal-mask" id="teamjobs-window" hidden>
       <div class="modal squircle wide" role="dialog" aria-modal="true" aria-label="团队任务">
         <div class="modal-head"><h2>团队任务</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
@@ -1433,6 +1468,100 @@
           <div class="af-section"><div class="setting-title">心跳提醒</div><label class="ca-inline"><input type="checkbox" id="af-heartbeat-on" /> 启用</label><input class="input" id="af-heartbeat-text" placeholder="提醒指令" /><button class="btn ghost small" id="af-heartbeat-save" type="button">保存心跳</button></div>
           <div class="af-section"><div class="setting-title">内置工具开关</div><div id="af-tools" class="af-tools"></div></div>
           <p class="hint inline" id="af-msg"></p>
+        </div>
+        <div class="modal-foot"><button class="btn primary" data-sq-close type="button">完成</button></div>
+      </div>
+    </div>
+
+    <div class="modal-mask" id="agentsettings-window" hidden>
+      <div class="modal squircle wide" role="dialog" aria-modal="true" aria-label="智能体设置">
+        <div class="modal-head"><h2>智能体设置</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body window-body adv-body">
+          <p class="hint">官方 17 项智能体选项在 FerriOcto 的对应实现。标注「不可用」的是依赖云端账号或原生运行时的项目，已置灰并给出本地替代入口；其余项目与既有设置为同一份数据。设置仅存本机。</p>
+
+          <!-- 组 1：智能体（ExtensionsSettingsPanel） -->
+          <div class="setting-group">
+            <div class="setting-title">智能体</div>
+            <!-- #1 智能体团队管理 -->
+            <div class="setting-row" id="settings-agent-teams"><span>智能体团队管理</span><select class="input narrow-input" id="as-teams-enabled"><option value="on">启用</option><option value="off">禁用</option></select></div>
+            <p class="hint">与「专家团队 / 团队任务」为同一项；禁用后隐藏其入口。</p>
+            <!-- #2 经济模式 -->
+            <div class="setting-row" id="settings-economy-mode"><label class="check-inline"><input type="checkbox" id="as-economy-mode" /> 经济模式（降低推理开销）</label></div>
+            <p class="hint">开启时把思考强度钳制为模型出厂配置中的最低档；不新增模型变体。</p>
+            <!-- #3 Agent 全应用检索（不可用）+ 本地替代 -->
+            <div class="setting-row" id="settings-all-app-search"><span>Agent 全应用检索</span><select class="input narrow-input" id="as-all-app-search" disabled><option value="unavailable">不可用</option></select></div>
+            <p class="hint">Agent 全应用检索需云端账号与全应用索引，个人版不可用。可使用下方「本地知识库检索」或 <code>Ctrl+K</code> 会话搜索替代。</p>
+            <div class="setting-row"><label class="check-inline"><input type="checkbox" id="as-local-search" /> 本地知识库检索（替代）</label></div>
+            <p class="hint">与「知识库」中的「对话时检索知识库」为同一项；关闭后对话不会注入知识库片段。</p>
+            <!-- #4 电脑操控 Beta（不可用）+ 替代 -->
+            <div class="setting-row" id="settings-computer-use"><span>电脑操控 (Beta)</span><span><button class="btn ghost small" type="button" id="as-computer-install" disabled>安装</button> <label class="check-inline"><input type="checkbox" id="as-computer-switch" disabled /> 启用</label></span></div>
+            <p class="hint">电脑操控依赖原生运行时，个人版不提供。可改用「专家工作区」进行本机文件操作，并用「命令护栏」限制危险命令。</p>
+            <div class="row"><button class="btn ghost small" type="button" data-as-goto="workspace">打开专家工作区</button><button class="btn ghost small" type="button" data-as-goto="integrations">打开命令护栏</button></div>
+            <!-- #5 禁止 {name} 操作的应用（#4 子项，不可用）+ 替代 -->
+            <div class="setting-row" id="computer-use-blocked-apps-settings" style="padding-left:18px"><span>禁止 FerriOcto 操作的应用</span><select class="input narrow-input" disabled><option>（不可用）</option></select></div>
+            <p class="hint" style="padding-left:18px">电脑操控子项。「禁止操作的应用」依赖电脑操控，个人版不可用。可在「专家文件与工具」中关闭内置工具，或在「命令护栏」中配置命令黑名单。</p>
+            <div class="row" style="padding-left:18px"><button class="btn ghost small" type="button" data-as-goto="agentfiles">专家文件与工具 · 内置工具开关</button><button class="btn ghost small" type="button" data-as-goto="integrations">命令护栏</button></div>
+          </div>
+
+          <!-- 组 2：记忆与进化（MemorySettingsPanel） -->
+          <div class="setting-group">
+            <div class="setting-title">记忆与进化</div>
+            <!-- #6 云端记忆（复用本地长期记忆注入） -->
+            <div class="setting-row" id="settings-generate-memory"><label class="check-inline"><input type="checkbox" id="as-generate-memory" /> 云端记忆（本地长期记忆注入）</label></div>
+            <p class="hint">与「记忆」中的「对话时注入相关记忆」为同一项。</p>
+            <!-- #7 本地记忆与技能 -->
+            <div class="setting-row" id="settings-local-skills-memory"><label class="check-inline"><input type="checkbox" id="as-local-skills-memory" /> 本地记忆与技能</label></div>
+            <p class="hint">开启时注入已启用技能片段与当前专家 USER.md / 心跳提醒。</p>
+            <!-- #8 本地记忆 -->
+            <div class="setting-row" id="settings-local-memory-switch"><label class="check-inline"><input type="checkbox" id="as-local-memory" /> 本地记忆（当前专家 MEMORY.md）</label></div>
+          </div>
+
+          <!-- 组 3：个性化（PersonalizationPanel） -->
+          <div class="setting-group">
+            <div class="setting-title">个性化</div>
+            <!-- #9 人设 Persona（复用系统提示词） -->
+            <div id="settings-local-memory-soul">
+              <div class="setting-row"><span>人设设定 Persona</span></div>
+              <textarea class="input" id="as-persona" rows="3" placeholder="定义 FerriOcto 的角色、风格与输出要求"></textarea>
+              <p class="hint">与「设置 → 对话 → 系统提示词」中的 <code>#set-system</code> 为同一项。</p>
+            </div>
+            <!-- #10 长期记忆（复用本地长期记忆库） -->
+            <div id="settings-local-memory-body">
+              <div class="setting-row"><span>长期记忆</span><button class="btn ghost small" type="button" data-as-goto="memory">编辑长期记忆</button></div>
+              <p class="hint" id="as-memory-summary"></p>
+              <p class="hint">与「记忆」视图中的长期记忆库为同一项。</p>
+            </div>
+            <!-- #11 {name} 对你的称呼 -->
+            <div class="setting-row" id="settings-local-memory-user-call-name"><span>FerriOcto 对你的称呼</span><input class="input narrow-input" id="as-user-call-name" placeholder="留空则不指定" /></div>
+            <!-- #12 {name} 的名字 -->
+            <div class="setting-row" id="settings-local-memory-ai-name"><span>FerriOcto 的名字</span><input class="input narrow-input" id="as-agent-name" placeholder="FerriOcto" /></div>
+            <!-- #13 回复风格 -->
+            <div class="setting-row" id="settings-tone-style"><span>回复风格 toneStyle</span><select class="input narrow-input" id="as-tone-style"></select></div>
+            <!-- #14 给 {name} 的指令 -->
+            <div id="settings-custom-prompt">
+              <div class="setting-row"><span>给 FerriOcto 的指令</span></div>
+              <textarea class="input" id="as-custom-prompt" rows="4" placeholder="追加到系统提示词的自定义指令"></textarea>
+            </div>
+          </div>
+
+          <!-- 组 4：跨页 · 工具与运行时 -->
+          <div class="setting-group">
+            <div class="setting-title">跨页 · 工具与运行时</div>
+            <!-- #15 智能体工具管控（复用内置工具 / 连接器 / 命令护栏） -->
+            <div id="as-tool-control-wrap">
+              <div class="setting-row" id="as-tool-control"><span>智能体工具管控</span><select class="input narrow-input" id="as-tool-expert" aria-label="选择专家"></select></div>
+              <div id="as-tool-mirror"></div>
+            </div>
+            <div class="row"><button class="btn ghost small" type="button" data-as-goto="agentfiles">专家文件与工具</button><button class="btn ghost small" type="button" data-as-goto="connectors">连接器启停</button><button class="btn ghost small" type="button" data-as-goto="integrations">命令护栏</button></div>
+            <!-- #16 让 {name} 控制浏览器（不可用）+ 替代 -->
+            <div class="setting-row" id="settings-browser-control"><span>让 FerriOcto 控制浏览器</span><span><button class="btn ghost small" type="button" id="as-browser-install" disabled>安装</button> <label class="check-inline"><input type="checkbox" id="as-browser-control" disabled /> 启用</label></span></div>
+            <p class="hint">浏览器控制依赖原生运行时，个人版不提供。可在「连接器」中配置浏览器类 MCP 服务（需自行提供运行时与凭据）。</p>
+            <div class="row"><button class="btn ghost small" type="button" data-as-goto="connectors">打开连接器</button></div>
+            <!-- #17 允许模型调用智能体运行时工具 -->
+            <div class="setting-row" id="as-runtime-tools"><label class="check-inline"><input type="checkbox" id="as-runtime-tools-cb" /> 允许模型调用智能体运行时工具</label></div>
+            <p class="hint">个人版工具调用默认可用；关闭后隐藏并拦截「MCP 工具」入口，模型无法经前端面板发起运行时工具调用。</p>
+          </div>
+          <p class="hint inline" id="agentsettings-msg"></p>
         </div>
         <div class="modal-foot"><button class="btn primary" data-sq-close type="button">完成</button></div>
       </div>
@@ -1483,6 +1612,6 @@
     </div>
 
     <div id="toast" class="toast"></div>
-    <script src="/assets/app.js?v=1.15.0"></script>
+    <script src="/assets/app.js?v=1.17.0"></script>
   </body>
 </html>

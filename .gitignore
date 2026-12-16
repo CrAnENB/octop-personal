@@ -127,3 +127,6 @@ scripts/lh_image_install_octop_tencentos.sh
 
 # Personal-edition installer (too large for git; shipped via GitHub Release)
 dist/*.exe
+
+# Promo video project (large textures + real UI captures; not source)
+promo-video/

@@ -1,16 +1,16 @@
-/* Octop 个人版 1.15.0 — 原版 Octop 风格 UI 与功能移植
+/* FerriOcto 个人版 1.17.0 — 经典风格 UI 与功能移植
    对话（流式 / 思考过程 / 用量 / 附件 / 重新生成 / 编辑重发）、会话管理、
    账号管理、头像区积分弹层、第三方模型、设置面板、主题切换、快捷键、
    模型图标 / 倍率 / 右键简介 / 思考强度档位 / 出厂上下文占用 / AI 润色提示词、
    本地技能（SKILL.md 管理、启用停用、ZIP / 链接导入导出、对话注入、技能市场）、
    本地长期记忆、斜杠命令与补全、本地用量统计、WorkBuddy 本机对话一键转移、
-   本地知识库（RAG）、知识库市场与 WorkBuddy 调用入口、专家 / MBTI 人格 / 专家市场、
+   本地知识库（RAG）、知识库市场与 WorkBuddy 调用入口、专家 / 专家模板 / 专家市场、
    定时任务、连接器与自定义 MCP、
    主题包、备份恢复、会话分享、Ollama 探测。 */
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const APP_VERSION = "1.15.0";
+const APP_VERSION = "1.17.0";
 
 /* Many render functions rebuild an entire list on every refresh. When the
    generated markup is unchanged, skip the innerHTML write (and the handler
@@ -41,6 +41,7 @@ const state = {
   creditsAt: 0,
   creditsError: "",
   creditAccounts: { loaded: false, loading: false, accounts: [], summary: null, selectedId: "", ledger: [], msg: "" },
+  creditLive: {}, // account_id -> real upstream balance (total_remaining)
   pendingFiles: [],
   renamingId: "",
   editingIdx: -1,
@@ -87,7 +88,8 @@ const state = {
   expertTplTab: "general",
   expertId: "",
   expertTab: "mine",
-  expertMarket: { q: "", scene: "", loading: false, loaded: false, source: "", origin: "", warning: "", items: [], installing: "" },
+  expertMarket: { q: "", scene: "", section: "recommended", loading: false, loaded: false, source: "", origin: "", warning: "", items: [], sectionItems: [], sections: {}, catalog: [], installing: "" },
+  expertRecommend: { loading: false, items: [] },
   connectors: {
     loaded: false, loading: false, catalog: [], custom: [], categories: [],
     cat: "all", search: "", editing: null, modalKind: null, testingId: "", msg: "",
@@ -101,7 +103,22 @@ const state = {
   ollamaDetect: null,
 };
 
-const SETTINGS_KEY = "octop.settings.v1";
+const SETTINGS_KEY = "ferriocto.settings.v1";
+/* 1.17.0 智能体设置：17 项官方选项中的 10 个新字段全部收进既有 settings 的
+   agent 子对象，不新增 localStorage 键。seeded 为个性化播种一次性标记。 */
+const DEFAULT_AGENT = {
+  teamsEnabled: true,          // #1 个人版适配：默认启用本地团队（R3）
+  economyMode: true,           // #2 正值；官方 cb-max-mode-enabled 存反值
+  localSearchEnabled: true,    // #3 替代：本地知识库检索
+  localSkillsMemory: true,     // #7
+  localMemoryEnabled: false,   // #8 严格对齐官方默认关
+  userCallName: "",            // #11
+  agentName: "FerriOcto",      // #12
+  toneStyle: "",               // #13 播种 personalization.tone_style
+  customPrompt: "",            // #14 播种 personalization.custom_prompt
+  runtimeToolsEnabled: true,   // #17
+  seeded: false,               // 播种一次性标记
+};
 const DEFAULT_SETTINGS = {
   theme: "system",         // system | light | dark
   sendKey: "enter",        // enter | ctrl
@@ -111,6 +128,7 @@ const DEFAULT_SETTINGS = {
   sidebarCollapsed: false,
   themePack: "default",
   navMoreOpen: false,
+  agent: { ...DEFAULT_AGENT },
 };
 
 function loadSettings() {
@@ -121,7 +139,18 @@ function loadSettings() {
   } catch { /* ignore */ }
   // 1.10.0：上下文窗口只采用模型出厂配置，丢弃旧版手动覆盖值。
   if (s && typeof s === "object") delete s.contextWindow;
-  return { ...DEFAULT_SETTINGS, ...s };
+  // 1.17.0：agent 子对象必须嵌套合并，否则老用户缺 agent 时子字段全丢、
+  // 有新 agent 时整体覆盖默认值（R5）。
+  const savedAgent = (s && s.agent && typeof s.agent === "object") ? s.agent : {};
+  return { ...DEFAULT_SETTINGS, ...s, agent: { ...DEFAULT_AGENT, ...savedAgent } };
+}
+/* 统一读取 agent 子对象，所有写入都经 state.settings.agent，不硬编码存储键。 */
+function agentSettings() {
+  if (!state.settings) state.settings = {};
+  if (!state.settings.agent || typeof state.settings.agent !== "object") {
+    state.settings.agent = { ...DEFAULT_AGENT };
+  }
+  return state.settings.agent;
 }
 function saveSettings() {
   try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(state.settings)); } catch { /* ignore */ }
@@ -293,7 +322,7 @@ function showView(view) {
 /* ==========================================================================
    对话存储（按账号 / 游客隔离，最多保留 30 个会话 / 200 条消息）
    ========================================================================== */
-const CHAT_STORE_PREFIX = "octop.chat.v1:";
+const CHAT_STORE_PREFIX = "ferriocto.chat.v1:";
 const CHAT_SESSION_LIMIT = 30;
 const CHAT_MESSAGE_LIMIT = 200;
 
@@ -315,6 +344,9 @@ function newSession() {
     createdAt: Date.now(),
     pinned: false,
     expertId: "",
+    // Which WorkBuddy account this conversation spends credits from. Empty
+    // means "follow the global login". Never a token — just an account id.
+    accountId: "",
   };
 }
 
@@ -357,6 +389,7 @@ function normalizeSession(s) {
     createdAt: typeof s.createdAt === "number" ? s.createdAt : (typeof s.updatedAt === "number" ? s.updatedAt : Date.now()),
     pinned: s.pinned === true,
     expertId: typeof s.expertId === "string" ? s.expertId : "",
+    accountId: typeof s.accountId === "string" && s.accountId !== "guest" ? s.accountId : "",
   };
 }
 
@@ -622,7 +655,7 @@ const QUICK_PROMPTS = [
 
 function welcomeHtml() {
   return `<div class="welcome">
-    <img class="welcome-mascot" src="/assets/img/octop-mascot-empty.png" alt="" />
+    <img class="welcome-mascot" src="/assets/img/ferriocto-mascot.png" alt="FerriOcto 吉祥物：Rust 螃蟹与 Octo 章鱼伙伴" />
     <h2>我可以帮你做什么？</h2>
     <p class="hint">在下方选择模型并输入消息。${state.guest ? "游客模式可使用第三方模型。" : "已登录 WorkBuddy，可使用官方模型与第三方模型。"}</p>
     <div class="quick-grid">
@@ -801,7 +834,7 @@ function modelTagHtml(value) {
 /* ==========================================================================
    思考模式 / 思考强度
    ========================================================================== */
-const REASONING_KEY = "octop.reasoning.v1";
+const REASONING_KEY = "ferriocto.reasoning.v1";
 const EFFORT_LABELS = { minimal: "极低", low: "低", medium: "中", high: "高", xhigh: "超高", max: "最高" };
 const MODE_LABELS = { auto: "自动", enabled: "开启", disabled: "关闭" };
 
@@ -1298,9 +1331,9 @@ function messageNode(m, idx) {
   else contentHtml = renderMarkdown(m.content || "") || `<span class="md-note">${m.error ? "" : "（空回复）"}</span>`;
   const stoppedNote = m.stopped && m.content ? '<p class="md-note">（已停止生成）</p>' : "";
   return `<div class="msg assistant" data-idx="${idx}">
-    <div class="msg-avatar">O</div>
+    <img class="msg-avatar" src="/assets/img/ferriocto-mascot.png" alt="FerriOcto 助手" />
     <div class="msg-main">
-      <div class="who-mini"><strong>Octop</strong>
+      <div class="who-mini"><strong>FerriOcto</strong>
         ${modelTagHtml(m.model)}
         ${m.reasoningEffortLabel ? `<span class="msg-tag">${esc(m.reasoningEffortLabel)}</span>` : ""}
         ${m.ts ? `<span>${esc(fmtTime(m.ts))}</span>` : ""}
@@ -1444,6 +1477,48 @@ function renderAttachRow() {
 let sending = false;
 let streamController = null;
 
+/* 1.17.0 #7/#8：当前专家的 USER.md / heartbeat / MEMORY.md 由本地 API 读取后缓存，
+   供同步的 buildApiMessages() 注入。零云端请求，仅 localhost。 */
+const agentDocCache = Object.create(null); // expertId -> {memory, profile, heartbeat}
+async function prefetchAgentDocs(id) {
+  if (!id || agentDocCache[id]) return;
+  try {
+    const [mem, prof, hb] = await Promise.all([
+      api(`/api/personal/agents/${encodeURIComponent(id)}/memory`),
+      api(`/api/personal/agents/${encodeURIComponent(id)}/profile`),
+      api(`/api/personal/agents/${encodeURIComponent(id)}/heartbeat`),
+    ]);
+    agentDocCache[id] = {
+      memory: String((mem && mem.content) || ""),
+      profile: String((prof && prof.content) || ""),
+      heartbeat: (hb && hb.enabled) ? String((hb && hb.instruction) || "") : "",
+    };
+  } catch (_) {
+    agentDocCache[id] = { memory: "", profile: "", heartbeat: "" };
+  }
+}
+
+/* 官方 PersonalizationPanel 实测唯一数据源：8 项（1 默认 + 7 命名）。
+   value 是英文 slug（与 WorkBuddy tone_style 原样透传一致），label 是 zh-cn 显示名。 */
+const AGENT_TONE_STYLES = [
+  { value: "", label: "（默认）" },
+  { value: "professional", label: "专业严谨" },
+  { value: "friendly", label: "亲和友善" },
+  { value: "straightforward", label: "直言不讳" },
+  { value: "creative", label: "天马行空" },
+  { value: "efficient", label: "高效务实" },
+  { value: "sarcastic", label: "毒舌吐槽" },
+  { value: "socratic", label: "启发引导" },
+];
+const AGENT_TONE_STYLE_MAP = Object.create(null);
+AGENT_TONE_STYLES.forEach((it) => { AGENT_TONE_STYLE_MAP[it.value] = it.label; });
+/* 注入时使用中文 label；未知/旧中文串原样 fallback，不丢用户已有选择。 */
+function toneStyleLabel(value) {
+  const v = String(value || "").trim();
+  if (!v) return "";
+  return Object.prototype.hasOwnProperty.call(AGENT_TONE_STYLE_MAP, v) ? AGENT_TONE_STYLE_MAP[v] : v;
+}
+
 function buildApiMessages(messages) {
   const out = [];
   const sysParts = [];
@@ -1451,6 +1526,38 @@ function buildApiMessages(messages) {
   if (expert && expert.system_prompt) sysParts.push(String(expert.system_prompt).trim());
   const sys = (state.settings.systemPrompt || "").trim();
   if (sys) sysParts.push(sys);
+  // 1.17.0 #11/#12/#13/#14/#7/#8：全部读 state.settings.agent，本地注入，不上传。
+  const ag = agentSettings();
+  const agentBits = [];
+  const agentName = String(ag.agentName || "").trim();
+  if (agentName) agentBits.push(`你是 ${agentName}。`);
+  const userCall = String(ag.userCallName || "").trim();
+  if (userCall) agentBits.push(`用户希望你称呼其为 ${userCall}。`);
+  const tone = toneStyleLabel(ag.toneStyle);
+  if (tone) agentBits.push(`请始终以「${tone}」的风格回复。`);
+  const custom = String(ag.customPrompt || "").trim();
+  if (custom) agentBits.push(custom);
+  if (ag.localSkillsMemory) {
+    const enabledSkills = (Array.isArray(state.skills) ? state.skills : []).filter((s) => s && s.enabled);
+    const skillBits = enabledSkills.map((s) => {
+      const label = s.name || s.slug;
+      const snippet = String(s.content || s.description || "").trim().slice(0, 120);
+      return snippet ? `${label}（${snippet}）` : label;
+    }).filter(Boolean);
+    if (skillBits.length) agentBits.push(`当前已启用技能：${skillBits.join("；")}。请在合适时运用这些技能。`);
+    if (expert && expert.id) {
+      const doc = agentDocCache[expert.id] || {};
+      if (doc.profile) agentBits.push(`用户画像（USER.md）：\n${doc.profile}`);
+      if (doc.heartbeat) agentBits.push(`心跳提醒：\n${doc.heartbeat}`);
+      if (!agentDocCache[expert.id]) void prefetchAgentDocs(expert.id); // 首次缺省，后续消息带上
+    }
+  }
+  if (ag.localMemoryEnabled && expert && expert.id) {
+    const doc = agentDocCache[expert.id] || {};
+    if (doc.memory) agentBits.push(`该专家的长期记忆（MEMORY.md）：\n${doc.memory}`);
+    if (!agentDocCache[expert.id]) void prefetchAgentDocs(expert.id);
+  }
+  if (agentBits.length) sysParts.push(agentBits.join("\n\n"));
   if (sysParts.length) out.push({ role: "system", content: sysParts.join("\n\n") });
   for (const m of messages) {
     if (m.role === "user") {
@@ -1479,6 +1586,11 @@ function buildChatBody(model, messages) {
     ? crypto.randomUUID()
     : `c-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const body = { model, messages: buildApiMessages(messages), request_id: requestId };
+  // Per-conversation account: the backend looks up this id in the local
+  // account store and sends as that account, spending its real credits.
+  // Empty/unset falls back to the global login; no token ever crosses the wire.
+  const acctId = currentSession().accountId;
+  if (acctId) body.account_id = acctId;
   // 4.1: forward image metadata for the last user message. The backend only
   // turns these into image_url blocks when the model declares supports_images.
   const entry = modelEntries().find((e) => e.value === model) || currentModelEntry();
@@ -1514,6 +1626,24 @@ function buildChatBody(model, messages) {
     } else {
       body.reasoning_mode = rp.mode;
       if (rp.effort) body.reasoning_effort = rp.effort;
+    }
+  }
+  // #2 经济模式：把推理 effort 钳制为该模型出厂 cap.efforts 中的最低一档。
+  // 硬约束：effort 只能取自模型出厂配置，绝不凭空造 "minimal"；无 efforts 则不动。
+  // 取舍：设计中的「优先 lite 变体」涉及切换实际模型、影响计费与用户可见模型身份，
+  // 风险高且个人版没有可靠的变体映射，本期只做 effort 钳制，lite 变体不实现。
+  if (agentSettings().economyMode !== false && body.reasoning_mode !== "disabled") {
+    const rs = reasoningForModel(model);
+    const efforts = (rs && rs.cap && Array.isArray(rs.cap.efforts)) ? rs.cap.efforts : [];
+    if (efforts.length) {
+      const rank = { low: 0, medium: 1, high: 2 };
+      const tierRank = (e) => {
+        const t = effortTier(e);
+        return Object.prototype.hasOwnProperty.call(rank, t) ? rank[t] : 99;
+      };
+      let min = efforts[0];
+      for (const e of efforts) if (tierRank(e) < tierRank(min)) min = e;
+      body.reasoning_effort = min; // 来自出厂配置，不伪造
     }
   }
   return body;
@@ -1618,36 +1748,82 @@ async function requestAssistant() {
 
   try {
     const body = buildChatBody(model, state.messages.slice(0, idx));
-    try {
-      result = await streamAnswer(model, body, {
-        onDelta: (text) => {
-          full = text;
-          pending.content = full;
-          schedulePaint();
-        },
-        onThinking: (text) => {
-          thinking = text;
-          pending.reasoning = thinking;
-          pending._thinking = true;
-          paintThinking();
-        },
-        onToolCall: (t) => { pending.toolCalls = (pending.toolCalls || []).concat([t]); },
-        onToolResult: () => { pending._toolDirty = true; },
-      }, streamController.signal);
-    } catch (e) {
-      if (e.name === "AbortError") throw e;
-      if (/^HTTP 404/.test(e.message)) {
-        // 旧版后端没有流式接口：回退到非流式调用
-        const d = await api("/api/personal/chat", "POST", body);
-        const text = answerOf(d);
-        const think = reasoningOf(d);
-        const usage = usageOf(d);
+    const handlers = {
+      onDelta: (text) => {
         full = text;
-        thinking = think || "";
-        result = { text, reasoning: think || "", usage, credit: d.credit_account || null };
-        if (thinking) { pending.reasoning = thinking; paintThinking(); }
-        paintBubble();
-      } else {
+        pending.content = full;
+        schedulePaint();
+      },
+      onThinking: (text) => {
+        thinking = text;
+        pending.reasoning = thinking;
+        pending._thinking = true;
+        paintThinking();
+      },
+      onToolCall: (t) => { pending.toolCalls = (pending.toolCalls || []).concat([t]); },
+      onToolResult: () => { pending._toolDirty = true; },
+    };
+    // 额度耗尽时，官方会问"是否用积分继续"。我们复刻这个交互：把上游原文
+    // 弹给用户，确认后用同一请求体重发一次（上游按该账号的真实积分结算）。
+    // 只重试一次，避免账号积分真的不足时反复弹窗。
+    let retriedQuota = false;
+    for (;;) {
+      try {
+        result = await streamAnswer(model, body, handlers, streamController.signal);
+        break;
+      } catch (e) {
+        if (e.name === "AbortError") throw e;
+        if (e.code === "QUOTA_EXHAUSTED" && !retriedQuota) {
+          const ok = await askConfirm(
+            "额度已用完",
+            (e.message || "该模型的免费额度已用完。") + "\n\n是否使用当前账号的积分继续完成本次调用？积分由该账号承担。",
+            "用积分继续"
+          );
+          if (!ok) throw e;
+          retriedQuota = true;
+          // 丢弃失败前可能已产出的零星内容，从干净状态重发。
+          full = ""; thinking = "";
+          pending.content = ""; pending.reasoning = "";
+          delete pending.toolCalls;
+          if (thinkEl) thinkEl.hidden = true;
+          continue;
+        }
+        if (/^HTTP 404/.test(e.message)) {
+          // 旧版后端没有流式接口：回退到非流式调用
+          try {
+            const d = await api("/api/personal/chat", "POST", body);
+            const text = answerOf(d);
+            const think = reasoningOf(d);
+            const usage = usageOf(d);
+            full = text;
+            thinking = think || "";
+            result = { text, reasoning: think || "", usage, credit: d.credit_account || null };
+            if (thinking) { pending.reasoning = thinking; paintThinking(); }
+            paintBubble();
+          } catch (de) {
+            // 非流式回退同样可能报额度耗尽，走同一个确认逻辑。
+            if (de.code === "QUOTA_EXHAUSTED" && !retriedQuota) {
+              const ok = await askConfirm(
+                "额度已用完",
+                (de.message || "该模型的免费额度已用完。") + "\n\n是否使用当前账号的积分继续完成本次调用？积分由该账号承担。",
+                "用积分继续"
+              );
+              if (!ok) throw de;
+              retriedQuota = true;
+              const d = await api("/api/personal/chat", "POST", body);
+              const text = answerOf(d);
+              const think = reasoningOf(d);
+              const usage = usageOf(d);
+              full = text; thinking = think || "";
+              result = { text, reasoning: think || "", usage, credit: d.credit_account || null };
+              if (thinking) { pending.reasoning = thinking; paintThinking(); }
+              paintBubble();
+            } else {
+              throw de;
+            }
+          }
+          break;
+        }
         throw e;
       }
     }
@@ -1768,7 +1944,9 @@ async function streamAnswer(model, body, handlers, signal) {
       } else if (ev.type === "notice") {
         if (typeof ev.message === "string" && ev.message) toast(ev.message);
       } else if (ev.type === "error") {
-        throw new Error(ev.message || "上游返回错误");
+        const err = new Error(ev.message || "上游返回错误");
+        if (ev.code) err.code = ev.code;
+        throw err;
       }
     }
   }
@@ -1897,11 +2075,25 @@ async function polishPrompt() {
   }
 }
 
-/* ---- 语音输入（浏览器原生 Web Speech API，需在线识别服务） ---- */
-const voice = { rec: null, listening: false, base: "", final: "", interim: "" };
+/* ---- 语音输入（本地离线转写，走 voice-input 插件） ----
+   参考 DeepSeek Harness：浏览器只负责录音（getUserMedia + MediaRecorder），
+   重采样为 16kHz 单声道 WAV 后交后端本地 Whisper 转写。不依赖浏览器在线识别，
+   Electron 内可用。麦克风按钮只在「voice-input」插件已安装且启用时显示。 */
+const voice = { enabled: false, listening: false, recorder: null, stream: null, chunks: [], base: "", busy: false };
 
-function voiceSupported() {
-  return !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+function voiceRecordingSupported() {
+  return !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
+}
+
+// 只在插件已安装且启用时暴露麦克风入口。
+async function refreshVoicePlugin() {
+  try {
+    const d = await api("/api/personal/plugins");
+    const p = (d.plugins || []).find((x) => x.slug === "voice-input");
+    voice.enabled = !!(p && p.enabled !== false);
+  } catch (_) { voice.enabled = false; }
+  const btn = $("mic-btn");
+  if (btn) btn.hidden = !voice.enabled;
 }
 
 function voiceSetListening(on) {
@@ -1909,69 +2101,125 @@ function voiceSetListening(on) {
   const btn = $("mic-btn");
   if (btn) {
     btn.classList.toggle("recording", on);
-    btn.title = on ? "语音输入：正在聆听，点击结束" : "语音输入：点击开始，再点停止";
+    btn.title = on ? "语音输入：正在录音，点击结束并转写" : "语音输入：点击开始，再点停止";
   }
 }
 
 function voiceStop() {
-  if (voice.rec) {
-    try { voice.rec.stop(); } catch (_) {}
-  }
+  try { if (voice.recorder && voice.recorder.state === "recording") voice.recorder.stop(); } catch (_) {}
   voiceSetListening(false);
 }
 
-function voiceApplyText() {
-  const ta = $("prompt");
-  const spoken = (voice.final + voice.interim).trim();
-  // base 是开始录音时输入框里已有的内容；语音结果接在其后，用空格分隔
-  ta.value = voice.base ? (voice.base + (spoken ? " " + spoken : "")) : spoken;
-  autoResizePrompt();
-  updateCharCount();
-  updateComposerState();
+// 把录音 blob 解码并重采样成 16kHz 单声道 PCM16 WAV（Harness audio.ts 同款）。
+async function voiceEncodeWav(blob) {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) throw new Error("当前环境不支持音频解码");
+  const ctx = new Ctx();
+  try {
+    const decoded = await ctx.decodeAudioData(await blob.arrayBuffer());
+    const rate = 16000;
+    const len = Math.max(1, Math.floor(decoded.duration * rate));
+    const offline = new OfflineAudioContext(1, len, rate);
+    const src = offline.createBufferSource();
+    src.buffer = decoded;
+    src.connect(offline.destination);
+    src.start();
+    const rendered = await offline.startRendering();
+    const samples = rendered.getChannelData(0);
+    const bytes = new Uint8Array(44 + samples.length * 2);
+    const view = new DataView(bytes.buffer);
+    const text = (at, s) => { for (let i = 0; i < s.length; i++) bytes[at + i] = s.charCodeAt(i); };
+    text(0, "RIFF"); view.setUint32(4, bytes.length - 8, true); text(8, "WAVE"); text(12, "fmt ");
+    view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+    view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true);
+    view.setUint16(32, 2, true); view.setUint16(34, 16, true); text(36, "data");
+    view.setUint32(40, samples.length * 2, true);
+    for (let i = 0; i < samples.length; i++) {
+      const v = Math.max(-1, Math.min(1, samples[i]));
+      view.setInt16(44 + i * 2, Math.round(v * (v < 0 ? 32768 : 32767)), true);
+    }
+    return bytes;
+  } finally { try { await ctx.close(); } catch (_) {} }
 }
 
-function toggleVoiceInput() {
-  if (voice.listening) { voiceStop(); return; }
+function voiceBytesToBase64(bytes) {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  return btoa(s);
+}
+
+async function voiceFinish() {
+  if (!voice.recorder || voice.busy) return;
+  voice.busy = true;
+  voiceSetListening(false);
+  try {
+    await new Promise((resolve) => {
+      voice.recorder.onstop = resolve;
+      try { voice.recorder.stop(); } catch (_) { resolve(); }
+    });
+    voice.stream && voice.stream.getTracks().forEach((t) => t.stop());
+    voice.stream = null;
+    const blob = new Blob(voice.chunks, { type: voice.recorder.mimeType || "audio/webm" });
+    voice.chunks = [];
+    if (!blob.size) { toast("没有录到声音，请重试"); return; }
+    if (blob.size > 12 * 1024 * 1024) { toast("录音过长，请控制在 12 秒内重试"); return; }
+    toast("正在本地转写…");
+    const wav = await voiceEncodeWav(blob);
+    const d = await api("/api/personal/voice/transcribe", "POST", { audio: voiceBytesToBase64(wav) });
+    const text = String(d.text || "").trim();
+    if (!text) { toast("没有识别到语音，请靠近麦克风再试"); return; }
+    const ta = $("prompt");
+    const base = voice.base ? ta.value.trim() : "";
+    ta.value = base ? (base + (base.endsWith(" ") ? "" : " ") + text) : text;
+    autoResizePrompt();
+    updateCharCount();
+    updateComposerState();
+    ta.focus();
+  } catch (e) {
+    const code = e && e.code;
+    if (code === "VOICE_NOT_INSTALLED") {
+      toast("语音依赖未安装：" + ((e.message || "").slice(0, 60)));
+    } else if (code === "VOICE_NO_SPEECH") {
+      toast("没有识别到语音，请靠近麦克风再试");
+    } else {
+      toast("语音转写失败：" + ((e && e.message) || "未知错误"));
+    }
+  } finally {
+    voice.busy = false;
+    voice.recorder = null;
+  }
+}
+
+async function toggleVoiceInput() {
+  if (voice.listening) { voiceFinish(); return; }
+  if (voice.busy) { toast("正在转写中，请稍候"); return; }
   if (sending) { toast("请等当前回复结束再使用语音输入"); return; }
-  if (!voiceSupported()) {
-    toast("当前浏览器不支持语音输入，请用新版 Edge / Chrome 打开");
+  if (!voice.enabled) { toast("请先在插件市场安装并启用「语音输入」插件"); return; }
+  if (!voiceRecordingSupported()) { toast("当前浏览器不支持录音，请用新版 Edge / Chrome 打开"); return; }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true }, video: false,
+    });
+  } catch (e) {
+    toast(e && e.name === "NotAllowedError" ? "麦克风权限被拒绝，请在设置里允许" : "无法打开麦克风，请检查设备");
     return;
   }
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  let rec;
-  try { rec = new SR(); } catch (_) { toast("语音输入初始化失败"); return; }
-  voice.rec = rec;
-  rec.lang = "zh-CN";
-  rec.continuous = true;
-  rec.interimResults = true;
-  const ta = $("prompt");
-  voice.base = ta.value.trim();
-  voice.final = "";
-  voice.interim = "";
-  rec.onstart = () => voiceSetListening(true);
-  rec.onresult = (e) => {
-    let finalTxt = "", interimTxt = "";
-    for (let i = 0; i < e.results.length; i++) {
-      const seg = e.results[i][0].transcript;
-      if (e.results[i].isFinal) finalTxt += seg; else interimTxt += seg;
-    }
-    voice.final = finalTxt;
-    voice.interim = interimTxt;
-    voiceApplyText();
-  };
-  rec.onerror = (ev) => {
-    voiceSetListening(false);
-    const m = {
-      "not-allowed": "麦克风权限被拒绝，请在浏览器设置里允许",
-      "service-not-allowed": "语音服务不可用或被禁用",
-      "audio-capture": "未检测到麦克风设备",
-      "no-speech": "没有听清，请靠近麦克风再试",
-      "network": "语音识别需要联网，请检查网络后重试"
-    };
-    toast(m[ev.error] || ("语音识别出错：" + ev.error));
-  };
-  rec.onend = () => voiceSetListening(false);
-  try { rec.start(); } catch (_) { toast("语音输入启动失败，请重试"); voiceSetListening(false); }
+  try {
+    voice.stream = stream;
+    voice.chunks = [];
+    voice.base = ($("prompt").value || "").trim() ? "1" : "";
+    const rec = new MediaRecorder(stream);
+    voice.recorder = rec;
+    rec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) voice.chunks.push(ev.data); };
+    rec.onerror = () => { voiceSetListening(false); toast("录音出错，请重试"); };
+    rec.start();
+    voiceSetListening(true);
+  } catch (e) {
+    stream.getTracks().forEach((t) => t.stop());
+    voice.stream = null;
+    toast("语音输入启动失败，请重试");
+  }
 }
 
 async function sendMessage() {
@@ -2375,6 +2623,30 @@ async function doLogin(body, okMsg) {
   }
 }
 
+/** Render the per-conversation account picker. Value "" = follow global login. */
+function renderChatAccount() {
+  const sel = $("chat-account");
+  if (!sel) return;
+  const cur = state.sessions.find((s) => s.id === state.sessionId);
+  const bound = cur ? (cur.accountId || "") : "";
+  const accounts = Array.isArray(state.accounts) ? state.accounts : [];
+  // Only keep the current value if it still exists in the local store.
+  const valid = accounts.some((a) => a.id === bound);
+  const chosen = valid ? bound : "";
+  if (cur && chosen !== bound) cur.accountId = "";
+  const opts = [`<option value="">${state.guest ? "游客（默认）" : "使用当前登录账号"}</option>`];
+  for (const a of accounts) {
+    opts.push(`<option value="${esc(a.id)}">${esc(a.nickname || a.name || a.id)}</option>`);
+  }
+  const html = opts.join("");
+  if (sel.dataset.sig !== html) { sel.innerHTML = html; sel.dataset.sig = html; }
+  sel.value = chosen;
+  sel.disabled = !accounts.length;
+  sel.title = chosen
+    ? `本对话使用「${esc((accounts.find((a) => a.id === chosen) || {}).nickname || chosen)}」的积分`
+    : "本对话跟随当前登录账号（可在账号管理里切换）";
+}
+
 function updateChatSub() {
   const cur = state.sessions.find((s) => s.id === state.sessionId);
   const status = state.guest ? "游客模式 · 仅第三方模型可用"
@@ -2384,6 +2656,7 @@ function updateChatSub() {
   } else {
     $("chat-sub").textContent = status;
   }
+  renderChatAccount();
 }
 
 async function loadStatus() {
@@ -3110,7 +3383,7 @@ function renderLocalInfo() {
   if (!grid) return;
   const who = state.guest ? "游客" : state.active ? (state.active.nickname + "（WorkBuddy）") : "未登录";
   grid.innerHTML = `
-    <div class="kv"><div class="k">客户端版本</div><div class="v">Octop 个人版 ${esc(APP_VERSION)}</div></div>
+    <div class="kv"><div class="k">客户端版本</div><div class="v">FerriOcto 个人版 ${esc(APP_VERSION)}</div></div>
     <div class="kv"><div class="k">当前身份</div><div class="v">${esc(who)}</div></div>
     <div class="kv"><div class="k">主题</div><div class="v">${state.settings.theme === "system" ? "跟随系统" : state.settings.theme === "dark" ? "深色" : "浅色"}</div></div>
     <div class="kv"><div class="k">发送快捷键</div><div class="v">${state.settings.sendKey === "ctrl" ? "Ctrl + Enter" : "Enter"}</div></div>
@@ -3128,7 +3401,7 @@ function exportCurrentSession() {
       if (m.files && m.files.length) lines.push(`附件：${m.files.map((f) => f.name).join("、")}`, "");
       lines.push(m.content || "", "");
     } else if (m.content) {
-      lines.push("## Octop", "", m.content, "");
+      lines.push("## FerriOcto", "", m.content, "");
     }
   });
   const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
@@ -3153,13 +3426,45 @@ function openSettings() {
   $("set-system").value = s.systemPrompt || "";
   $("set-temp").value = s.temperature ?? "";
   $("set-max").value = s.maxTokens ?? "";
-  $("about-text").textContent = `Octop 个人版 ${APP_VERSION} · 本机回环服务 · 本地数据仅存于本机`;
+  $("about-text").textContent = `FerriOcto 个人版 ${APP_VERSION} · 本机回环服务 · 本地数据仅存于本机`;
   applyTheme();
   renderThemePacks();
   $("settings-modal").hidden = false;
   applySquircle($("settings-modal").querySelector(".modal"));
 }
 function closeSettings() { $("settings-modal").hidden = true; }
+/* 系统提示词唯一写源：#set-system 与 #as-persona 共用，保证「一套数据」。 */
+function applySystemPrompt(value) {
+  state.settings.systemPrompt = value;
+  saveSettings();
+  if ($("set-system") && $("set-system").value !== value) $("set-system").value = value;
+  if ($("as-persona") && $("as-persona").value !== value) $("as-persona").value = value;
+}
+/* #3 本地知识库检索：agent.localSearchEnabled 与既有 knowledge/settings 同步。
+   后端知识库开关才是“是否向对话注入知识库片段”的权威源；本函数同时更新
+   agent 字段（供设置窗口显示）与知识库开关（真正影响对话注入），不新增存储键。 */
+async function setLocalSearchEnabled(enabled) {
+  const on = !!enabled;
+  const a = agentSettings();
+  const previousAgent = a.localSearchEnabled !== false;
+  const previousServer = !!(state.knowledge && state.knowledge.enabled !== false);
+  a.localSearchEnabled = on;
+  saveSettings();
+  try {
+    await api("/api/personal/knowledge/settings", "POST", { enabled: on });
+    if (!state.knowledge || typeof state.knowledge !== "object") state.knowledge = {};
+    state.knowledge.enabled = on;
+    const kb = $("knowledge-enabled"); if (kb && kb.checked !== on) kb.checked = on;
+    const mirror = $("as-local-search"); if (mirror && mirror.checked !== on) mirror.checked = on;
+    toast(on ? "已开启知识库检索（对话将注入本地知识库片段）" : "已关闭知识库检索，对话不会注入知识库片段");
+  } catch (err) {
+    a.localSearchEnabled = previousAgent;
+    saveSettings();
+    const kb = $("knowledge-enabled"); if (kb) kb.checked = previousServer;
+    const mirror = $("as-local-search"); if (mirror) mirror.checked = previousAgent;
+    toast("设置失败：" + ((err && err.message) || ""));
+  }
+}
 
 function bindSettings() {
   $("set-theme").addEventListener("click", (e) => {
@@ -3174,10 +3479,7 @@ function bindSettings() {
     saveSettings();
     updateHint();
   });
-  $("set-system").addEventListener("input", (e) => {
-    state.settings.systemPrompt = e.target.value;
-    saveSettings();
-  });
+  $("set-system").addEventListener("input", (e) => { applySystemPrompt(e.target.value); });
   $("set-temp").addEventListener("input", (e) => {
     state.settings.temperature = e.target.value;
     saveSettings();
@@ -3816,7 +4118,7 @@ function resolveSlashCommand(raw) {
 /* ==========================================================================
    本地用量统计（按账号存 localStorage，不离开本机）
    ========================================================================== */
-function usageStorageKey() { return "octop.usage.v1:" + chatScope(); }
+function usageStorageKey() { return "ferriocto.usage.v1:" + chatScope(); }
 
 function loadUsage() {
   try {
@@ -3931,7 +4233,7 @@ function clearUsageStats() {
 /* ==========================================================================
    主题包（预设 + 自定义 JSON 导入/导出）
    ========================================================================== */
-const THEME_PACK_KEY = "octop.themepacks.v1";
+const THEME_PACK_KEY = "ferriocto.themepacks.v1";
 const THEME_VAR_WHITELIST = [
   "--bg-page", "--bg-layout", "--bg-sidebar", "--bg-secondary", "--bg-tertiary", "--bg-elevated",
   "--bg-hover", "--bg-active", "--bg-selected", "--bg-code", "--bg-subtle",
@@ -4390,7 +4692,7 @@ async function installKbMarketItem(slug) {
 }
 
 /* ==========================================================================
-   专家 / 助手与 MBTI 模板（/api/personal/experts*）
+   专家 / 助手与模板（/api/personal/experts*）
    ========================================================================== */
 function currentExpert() {
   const id = state.expertId || "";
@@ -4773,7 +5075,7 @@ async function exportBackup() {
       throw new Error(text);
     }
     const blob = await resp.blob();
-    downloadBlob(blob, `octop-backup-${new Date().toISOString().slice(0, 10)}.zip`);
+    downloadBlob(blob, `ferriocto-backup-${new Date().toISOString().slice(0, 10)}.zip`);
     if (msg) msg.textContent = `已导出备份（${prettySize(blob.size)}）`;
     toast("备份已导出");
   } catch (e) { if (msg) msg.textContent = "导出失败：" + ((e && e.message) || ""); }
@@ -4815,17 +5117,17 @@ function shareBuildMarkdown(s) {
       if (m.files && m.files.length) lines.push(`附件：${m.files.map((f) => f.name).join("、")}`, "");
       lines.push(m.content || "", "");
     } else if (m.content) {
-      lines.push("## Octop", "", m.content, "");
+      lines.push("## FerriOcto", "", m.content, "");
     }
   });
   return lines.join("\n");
 }
 function shareBuildPlain(s) {
-  return s.messages.filter((m) => m.content).map((m) => `${m.role === "user" ? "你" : "Octop"}：\n${m.content}`).join("\n\n");
+  return s.messages.filter((m) => m.content).map((m) => `${m.role === "user" ? "你" : "FerriOcto"}：\n${m.content}`).join("\n\n");
 }
 function shareBuildHtml(s) {
   const rows = s.messages.filter((m) => m.content).map((m) =>
-    `<section class="m ${m.role === "user" ? "user" : "assistant"}"><h3>${m.role === "user" ? "你" : "Octop"}</h3><pre>${esc(m.content)}</pre></section>`
+    `<section class="m ${m.role === "user" ? "user" : "assistant"}"><h3>${m.role === "user" ? "你" : "FerriOcto"}</h3><pre>${esc(m.content)}</pre></section>`
   ).join("\n");
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(s.title || "会话")}</title><style>body{font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif;max-width:820px;margin:32px auto;padding:0 16px;line-height:1.6;color:#111827}h1{font-size:22px}.meta{color:#6b7280;font-size:13px;margin-bottom:20px}.m{margin:16px 0;padding:12px 14px;border-radius:10px;background:#f7f8fa}.m.user{background:#eef2ff}.m h3{font-size:12px;color:#6b7280;margin:0 0 6px}pre{white-space:pre-wrap;word-break:break-word;font-family:inherit;margin:0}</style></head><body><h1>${esc(s.title || "会话")}</h1><div class="meta">模型：${esc(modelLabel(s.model || state.model) || "未选择")} · 导出时间：${esc(new Date().toLocaleString())}</div>${rows}</body></html>`;
 }
@@ -4920,6 +5222,45 @@ async function saveOllamaProvider() {
    ========================================================================== */
 const SKILL_SECTIONS = ["recommended", "hot", "featured", "newest", "trending", "paid"];
 const SKILL_SECTION_LABELS = { recommended: "推荐", hot: "热门", featured: "精选", newest: "最新", trending: "上升", paid: "付费" };
+const EXPERT_SECTIONS = ["recommended", "hot", "featured", "newest", "trending", "paid"];
+const EXPERT_SECTION_LABELS = { recommended: "推荐", hot: "热门", featured: "精选", newest: "最新", trending: "上升", paid: "付费" };
+/* 团队组合模板：随版本内置，离线可用；成员 slug 均为已存在的内置专家 slug，
+   保证断网时也能通过既有安装接口补装。recommend_reasons 第三项冷启动为「暂无数据」。 */
+const TEAM_TEMPLATES = [
+  {
+    slug: "code-review-team", name: "代码审查团", type: "expert_team",
+    scenarios: ["tech", "code-review"], priority: 100,
+    description: "架构师把控设计、审查员逐行审阅、测试员补齐用例，覆盖从设计到交付的质量闭环。",
+    members: [
+      { slug: "builtin-prompt-engineer", name: "架构师", role: "设计评审", source: "builtin", icon: "🧩" },
+      { slug: "builtin-code-reviewer", name: "审查员", role: "代码审查", source: "builtin", icon: "🔍" },
+      { slug: "builtin-data-analyst", name: "测试员", role: "质量测试", source: "builtin", icon: "📊" },
+    ],
+    recommend_reasons: ["适用：技术研发 / 代码审查", "成员覆盖 设计 / 审查 / 测试", "暂无数据"],
+  },
+  {
+    slug: "content-creation-team", name: "内容创作团", type: "expert_team",
+    scenarios: ["content-creation", "marketing"], priority: 90,
+    description: "策划拆解需求、撰稿产出正文、双语教练润色校对，一条龙完成内容与文案交付。",
+    members: [
+      { slug: "builtin-prompt-engineer", name: "策划", role: "需求拆解", source: "builtin", icon: "🧩" },
+      { slug: "builtin-weekly-report", name: "撰稿", role: "内容撰写", source: "builtin", icon: "📝" },
+      { slug: "builtin-english-coach", name: "校对", role: "双语润色", source: "builtin", icon: "🗣️" },
+    ],
+    recommend_reasons: ["适用：内容创作 / 市场营销", "成员覆盖 策划 / 撰写 / 润色", "暂无数据"],
+  },
+  {
+    slug: "data-analysis-team", name: "数据分析团", type: "expert_team",
+    scenarios: ["finance", "tech"], priority: 80,
+    description: "先把问题拆成可验证的分析路径，再由数据顾问定义指标口径，最后汇总成重点清晰的结论报告。",
+    members: [
+      { slug: "builtin-prompt-engineer", name: "分析师", role: "需求拆解", source: "builtin", icon: "🧩" },
+      { slug: "builtin-data-analyst", name: "数据顾问", role: "指标与计算", source: "builtin", icon: "📊" },
+      { slug: "builtin-weekly-report", name: "报告员", role: "结论呈现", source: "builtin", icon: "📝" },
+    ],
+    recommend_reasons: ["适用：金融财务 / 技术研发", "成员覆盖 拆解 / 分析 / 呈现", "暂无数据"],
+  },
+];
 const OFFICIAL_SKILL_ORIGIN = "https://api.skillhub.cn";
 const OFFICIAL_EXPERT_ORIGIN = "https://octop.cloud";
 const EXPERT_SCENES = {
@@ -5092,6 +5433,198 @@ async function installSkillFromMarket(slug) {
   }
 }
 
+/* ---------- 本地推荐评分（纯函数，零网络；对话正文不出本机） ----------
+   硬约束：本区块函数体内不得出现任何网络调用（请求封装 / 浏览器取数均禁止）。
+   理由文案只输出命中的关键词 / 技能名 / 任务类型标签，绝不拼接消息正文。 */
+const EXPERT_CONTEXT_DICT = [
+  "代码审查", "代码", "审查", "评审", "重构", "调试", "性能", "安全", "单元测试", "测试", "用例",
+  "写文档", "文档", "周报", "文案", "撰写", "翻译", "口语", "英语", "规划", "计划", "行程", "方案",
+  "数据分析", "数据", "分析", "指标", "提示词", "架构", "设计", "运维", "接口", "算法", "SQL", "bug",
+];
+const TASK_TYPE_LABELS = { write: "内容撰写", review: "代码审查", test: "质量测试", translate: "翻译", plan: "规划" };
+const EXPERT_W = { topic: 10, skill: 8, task: 12, local: 15, inUse: 22 };
+
+function expertMsgText(m) {
+  const c = m && m.content;
+  if (typeof c === "string") return c;
+  if (Array.isArray(c)) return c.map((p) => (p && (p.text || p.content)) || "").join(" ");
+  return "";
+}
+function expertHaystack(it) {
+  if (!it) return "";
+  const ex = it.task_examples;
+  const parts = [
+    it.name, it.label, pickLocalizedText(it.label), it.description, pickLocalizedText(it.description),
+    it.scene, it.sub_scene, pickLocalizedText(it.content),
+    Array.isArray(ex) ? ex.map((x) => pickLocalizedText(x)).join(" ") : (ex ? String(ex) : ""),
+  ];
+  return parts.filter(Boolean).map((x) => String(x).toLowerCase()).join(" ");
+}
+
+/* -> string[]：仅关键词，不含正文。优先领域词表命中，英文标识次之；
+   整段中文无命中时才用双字片段兜底，避免把句子拼进理由。 */
+function extractContextKeywords(messages, maxMsgs = 6, maxKeys = 8) {
+  if (!Array.isArray(messages)) return [];
+  const recent = messages.filter((m) => m && m.role === "user").slice(-maxMsgs);
+  const found = [];
+  const add = (k) => { const s = String(k || "").trim(); if (s && found.indexOf(s) === -1) found.push(s); };
+  for (const m of recent) {
+    const text = expertMsgText(m).toLowerCase();
+    if (!text) continue;
+    let hit = false;
+    for (const kw of EXPERT_CONTEXT_DICT) {
+      if (text.indexOf(kw.toLowerCase()) !== -1) { add(kw); hit = true; }
+    }
+    const en = text.match(/[a-z][a-z0-9+#._-]{2,}/g) || [];
+    en.forEach((w) => { add(w); hit = true; });
+    if (!hit) {
+      const cjk = text.match(/[\u4e00-\u9fa5]{2,}/g) || [];
+      for (const run of cjk) {
+        for (let i = 0; i + 2 <= run.length && found.length < maxKeys; i++) add(run.slice(i, i + 2));
+      }
+    }
+  }
+  return found.slice(0, maxKeys);
+}
+
+/* -> "write"|"review"|"test"|"translate"|"plan"|"" */
+function detectTaskType(keywords) {
+  const ks = (Array.isArray(keywords) ? keywords : []).map((k) => String(k).toLowerCase());
+  const has = (arr) => arr.some((k) => ks.some((x) => x.indexOf(k) !== -1));
+  if (has(["审查", "review", "评审"])) return "review";
+  if (has(["测试", "test", "用例"])) return "test";
+  if (has(["翻译", "translate", "口语", "英语"])) return "translate";
+  if (has(["规划", "计划", "行程", "方案", "plan"])) return "plan";
+  if (has(["写文档", "文档", "周报", "文案", "撰写", "write", "doc"])) return "write";
+  return "";
+}
+
+/* -> Candidate[]。本地专家先入（去重时优先保留），市场条目后入。 */
+function scoreExpertCandidates({ keywords, enabledSkillSlugs, taskType, localExperts, marketItems, inUseExpertId } = {}) {
+  const kws = (Array.isArray(keywords) ? keywords : []).filter(Boolean).map((k) => String(k));
+  const skills = (Array.isArray(enabledSkillSlugs) ? enabledSkillSlugs : [])
+    .map((s) => (s && typeof s === "object" ? (s.slug || s.id) : s)).filter(Boolean).map(String);
+  const locals = Array.isArray(localExperts) ? localExperts : [];
+  const markets = Array.isArray(marketItems) ? marketItems : [];
+  const results = [];
+  const seen = Object.create(null);
+
+  const consider = (item, isLocal) => {
+    if (!item) return;
+    const key = String(item.id || item.slug || "");
+    if (!key || seen[key]) return;
+    seen[key] = true;
+    const hay = expertHaystack(item);
+    const hitKw = kws.filter((k) => hay.indexOf(k.toLowerCase()) !== -1);
+    const itemSkills = Array.isArray(item.skill_slugs) ? item.skill_slugs.map(String) : [];
+    const hitSkills = skills.filter((s) => itemSkills.indexOf(s) !== -1);
+    const reasons = [];
+    let score = 0;
+    if (hitKw.length) {
+      score += hitKw.length * EXPERT_W.topic;
+      reasons.push(`匹配当前话题：${hitKw.slice(0, 3).join("、")}`);
+    }
+    if (hitSkills.length) {
+      score += hitSkills.length * EXPERT_W.skill;
+      reasons.push(`与你启用的『${hitSkills.slice(0, 3).join("、")}』技能相关`);
+    }
+    if (taskType && TASK_TYPE_LABELS[taskType]) {
+      const tagHit = hay.indexOf(TASK_TYPE_LABELS[taskType].toLowerCase()) !== -1
+        || (taskType === "review" && /审查|review|评审/.test(hay))
+        || (taskType === "test" && /测试|test|用例/.test(hay))
+        || (taskType === "translate" && /翻译|translate|英语|口语/.test(hay))
+        || (taskType === "plan" && /规划|计划|方案|行程|plan/.test(hay))
+        || (taskType === "write" && /文档|周报|文案|撰写|write|doc/.test(hay));
+      if (tagHit) {
+        score += EXPERT_W.task;
+        reasons.push(`适合任务类型：${TASK_TYPE_LABELS[taskType]}`);
+      }
+    }
+    const installed = isLocal || !!item.installed || !!item.installed_id;
+    if (isLocal) score += EXPERT_W.local;
+    const inUse = !!inUseExpertId && String(item.id || item.slug) === String(inUseExpertId);
+    if (inUse) { score -= EXPERT_W.inUse; reasons.push("使用中"); }
+    if (score <= 0) return;
+    results.push({
+      slug: item.slug || item.id || key,
+      id: item.id || item.slug || "",
+      key,
+      name: pickLocalizedText(item.label) || item.name || key,
+      icon: item.icon || "🎭",
+      source: isLocal ? "local" : "market",
+      itemSource: item.source || (isLocal ? "local" : "market"),
+      installed,
+      inUse,
+      reason: reasons,
+      score,
+      item,
+    });
+  };
+
+  locals.forEach((e) => consider(e, true));
+  markets.forEach((it) => consider(it, false));
+  return results;
+}
+
+/* -> top3：使用中降权 → 本地优先 → 分数降序，按 id||slug 全局去重。 */
+function rankAndDedupe(candidates) {
+  const seen = Object.create(null);
+  const list = (Array.isArray(candidates) ? candidates : []).filter((c) => {
+    if (!c || !c.key) return false;
+    if (seen[c.key]) return false;
+    seen[c.key] = true;
+    return true;
+  });
+  list.sort((a, b) => {
+    if (!!a.inUse !== !!b.inUse) return a.inUse ? 1 : -1;
+    const al = a.source === "local" ? 0 : 1;
+    const bl = b.source === "local" ? 0 : 1;
+    if (al !== bl) return al - bl;
+    return (b.score || 0) - (a.score || 0);
+  });
+  return list.slice(0, 3);
+}
+
+/* 团队模板：场景匹配 + 成员互补性 + 历史成功率（冷启动中性分，第三项固定「暂无数据」）。 */
+function scoreTeamTemplates({ scene, keywords } = {}) {
+  const kws = (Array.isArray(keywords) ? keywords : []).map(String).filter(Boolean);
+  return (Array.isArray(TEAM_TEMPLATES) ? TEAM_TEMPLATES : []).map((t) => {
+    const reasons = Array.isArray(t.recommend_reasons) ? t.recommend_reasons.slice() : [];
+    let score = Number(t.priority) || 0;
+    const scenarios = (t.scenarios || []).map(String);
+    const sceneHit = scene && scenarios.some((s) => s === scene || s.toLowerCase() === String(scene).toLowerCase());
+    if (sceneHit) { score += 30; reasons[0] = `适用：${scenarios.join(" / ")}`; }
+    const kwHit = kws.filter((k) => scenarios.some((s) => String(s).toLowerCase().indexOf(k.toLowerCase()) !== -1 || k.toLowerCase().indexOf(String(s).toLowerCase()) !== -1));
+    if (kwHit.length) score += kwHit.length * 6;
+    const roles = (t.members || []).map((m) => m.role).filter(Boolean);
+    if (roles.length && new Set(roles).size >= 2) {
+      score += new Set(roles).size * 4;
+      reasons[1] = `成员覆盖 ${roles.join(" / ")}`;
+    }
+    reasons[2] = "暂无数据";
+    return Object.assign({}, t, { score, reasons });
+  }).sort((a, b) => b.score - a.score);
+}
+
+/* 依据当前会话上下文重算推荐位（纯本地，零网络）。 */
+function recomputeExpertRecommendation() {
+  const r = state.expertRecommend;
+  const kws = extractContextKeywords(state.messages);
+  if (!kws.length) { r.items = []; return r.items; }
+  const skills = (Array.isArray(state.skills) ? state.skills : [])
+    .filter((s) => s && s.enabled).map((s) => s.slug).filter(Boolean);
+  const candidates = scoreExpertCandidates({
+    keywords: kws,
+    enabledSkillSlugs: skills,
+    taskType: detectTaskType(kws),
+    localExperts: state.experts,
+    marketItems: state.expertMarket.items,
+    inUseExpertId: state.expertId,
+  });
+  r.items = rankAndDedupe(candidates);
+  return r.items;
+}
+
 /* ---------- 专家市场 ---------- */
 function applyExpertTab() {
   const tab = state.expertTab === "market" ? "market" : "mine";
@@ -5109,6 +5642,17 @@ function applyExpertTab() {
     else renderExpertMarket();
   }
 }
+/* 后端 T0 并行开发中：section_items/sections/catalog 可能暂缺。
+   缺字段时用全量 m.items 按同一分组规则本地兜底，不报错。 */
+function localExpertSectionItems(items, section) {
+  const arr = Array.isArray(items) ? items.slice() : [];
+  if (section === "featured" || section === "recommended") return arr.filter((it) => it && it.source === "builtin");
+  if (section === "paid") return [];
+  if (section === "newest" || section === "hot" || section === "trending") {
+    return arr.sort((a, b) => String((b && b.updated_at) || "").localeCompare(String((a && a.updated_at) || "")));
+  }
+  return arr;
+}
 async function loadExpertMarket(force = false) {
   const m = state.expertMarket;
   if (m.loading) return;
@@ -5120,18 +5664,27 @@ async function loadExpertMarket(force = false) {
     const params = new URLSearchParams();
     if (m.q.trim()) params.set("q", m.q.trim());
     if (m.scene) params.set("scene", m.scene);
+    params.set("section", EXPERT_SECTIONS.indexOf(m.section) !== -1 ? m.section : "recommended");
     const d = await api("/api/personal/market/experts" + (params.toString() ? "?" + params.toString() : ""));
     m.items = Array.isArray(d.items) ? d.items : [];
+    m.catalog = Array.isArray(d.catalog) ? d.catalog.slice() : m.items.slice();
+    m.sectionItems = Array.isArray(d.section_items) ? d.section_items : localExpertSectionItems(m.items, m.section);
+    m.sections = (d.sections && typeof d.sections === "object") ? d.sections : {};
+    if (typeof d.section === "string" && EXPERT_SECTIONS.indexOf(d.section) !== -1) m.section = d.section;
     m.source = d.source || "builtin";
     m.origin = d.origin || "";
     m.warning = d.warning || "";
     m.loaded = true;
   } catch (e) {
     m.items = [];
+    m.catalog = [];
+    m.sectionItems = [];
+    m.sections = {};
     m.loaded = true;
     m.warning = "读取专家市场失败：" + ((e && e.message) || e);
   } finally {
     m.loading = false;
+    recomputeExpertRecommendation();
     renderExpertMarket();
   }
 }
@@ -5142,10 +5695,55 @@ function expertMarketIconHtml(it) {
   }
   return `<span class="mk-emoji">${esc(emoji)}</span>`;
 }
+function expertSourceBadge(it) {
+  const s = String((it && it.source) || "");
+  if (s === "builtin") return '<span class="mk-badge src-builtin">内置精选</span>';
+  if (s === "local") return '<span class="mk-badge src-local">本地</span>';
+  if (s === "market") return '<span class="mk-badge src-market">来自市场</span>';
+  return "";
+}
+function expertCardHtml(it, opts = {}) {
+  const slug = it.slug || it.id || "";
+  if (!slug) return "";
+  const m = state.expertMarket;
+  const busy = m.installing === slug;
+  const name = pickLocalizedText(it.label) || it.name || slug;
+  const desc = pickLocalizedText(it.description) || "";
+  const scene = EXPERT_SCENES[it.scene] || it.scene || "其他";
+  const skillCount = Number(it.skill_count) || 0;
+  const reasonHtml = (Array.isArray(opts.reasons) && opts.reasons.length)
+    ? `<div class="rec-reason">${opts.reasons.map((r) => `<span>${esc(r)}</span>`).join("")}</div>` : "";
+  const action = opts.use
+    ? `<button class="btn primary small mk-action" type="button" data-expert-use="${esc(it.id || slug)}">选用</button>`
+    : `<button class="btn ${it.installed ? "ghost" : "primary"} small mk-action" type="button" data-expert-install="${esc(slug)}" ${busy ? "disabled" : ""}>${busy ? "安装中…" : (it.installed ? "重新安装" : "安装")}</button>`;
+  return `<div class="${opts.rec ? "mk-card rec-card" : "mk-card"}">
+    <div class="mk-head">
+      <div class="mk-icon">${expertMarketIconHtml(it)}</div>
+      <div class="mk-title">
+        <div class="mk-name">${esc(name)}${opts.inUse ? ' <span class="msg-tag">使用中</span>' : ""}</div>
+        <div class="mk-sub">${esc(scene)}${it.source === "builtin" ? " · 内置" : ""}</div>
+      </div>
+      ${expertSourceBadge(it)}
+      ${it.installed && !opts.rec ? '<span class="mk-badge">已安装</span>' : ""}
+    </div>
+    ${reasonHtml}
+    <p class="mk-desc">${esc(desc || "（暂无简介）")}</p>
+    <div class="mk-foot">
+      <span class="msg-tag">${esc(scene)}</span>
+      ${skillCount > 0 ? `<span class="msg-tag">${skillCount} 个技能</span>` : ""}
+      <button class="btn ghost small" type="button" data-expert-detail="${esc(slug)}">详情</button>
+      ${action}
+    </div>
+  </div>`;
+}
 function renderExpertMarket() {
   const box = $("expert-market-list");
   if (!box) return;
   const m = state.expertMarket;
+  const tabs = $("expert-market-tabs");
+  if (tabs) tabs.querySelectorAll("[data-expert-section]").forEach((b) => {
+    b.classList.toggle("active", !m.q.trim() && b.dataset.expertSection === m.section);
+  });
   const msg = $("expert-market-msg");
   if (msg) {
     if (m.loading) { msg.textContent = "正在读取专家市场…"; msg.className = "hint inline"; }
@@ -5155,39 +5753,95 @@ function renderExpertMarket() {
       const src = m.source === "remote"
         ? `${official ? "官方目录" : "自定义目录"} ${m.origin} + 内置精选`
         : "内置精选（离线可用）";
-      msg.textContent = `共 ${m.items.length} 个专家${m.q.trim() ? `（搜索「${m.q.trim()}」）` : ""} · ${src}`;
+      const label = EXPERT_SECTION_LABELS[m.section] || "推荐";
+      const secCount = (Array.isArray(m.sectionItems) ? m.sectionItems : m.items).length;
+      msg.textContent = m.q.trim()
+        ? `搜索「${m.q.trim()}」：${m.items.length} 个结果 · ${src}`
+        : `${label} · 共 ${m.items.length} 个专家（本区 ${secCount}） · ${src}`;
       msg.className = "hint inline";
     }
   }
-  if (!m.items.length) {
-    setHtml(box, `<div class="mk-empty">${m.loading ? "正在读取专家市场…" : "没有匹配的专家"}</div>`);
+
+  // recommended 分区：有上下文用本地评分 top3 覆盖；无上下文回退内置精选（二选一，不重复渲染）。
+  if (m.section === "recommended" && !m.q.trim() && !m.scene && !m.loading) {
+    const recs = recomputeExpertRecommendation();
+    if (recs.length) {
+      setHtml(box, recs.map((c) => {
+        const it = c.item || { slug: c.slug, id: c.id, label: c.name, icon: c.icon, source: c.itemSource, skill_count: 0 };
+        return expertCardHtml(it, { rec: true, reasons: c.reason, inUse: c.inUse, use: c.source === "local" });
+      }).join(""));
+      return;
+    }
+  }
+
+  let items = Array.isArray(m.sectionItems) ? m.sectionItems.slice() : localExpertSectionItems(m.items, m.section);
+  if (m.q.trim() || m.scene) items = m.items.slice(); // 搜索 / 场景跨分区汇总
+  const offlineDegraded = !!m.warning && !m.q.trim() && m.section !== "recommended" && m.section !== "featured";
+  if (!items.length) {
+    const text = m.loading ? "正在读取专家市场…"
+      : offlineDegraded ? "市场暂时不可用"
+      : m.section === "paid" ? "付费专区即将上线，敬请期待"
+      : (m.q.trim() ? "没有匹配的专家" : "该分区暂无专家");
+    setHtml(box, `<div class="mk-empty">${esc(text)}</div>`);
     return;
   }
-  setHtml(box, m.items.map((it) => {
-    const slug = it.slug || it.id || "";
-    if (!slug) return "";
-    const busy = m.installing === slug;
-    const name = pickLocalizedText(it.label) || slug;
-    const desc = pickLocalizedText(it.description) || "";
+  setHtml(box, items.map((it) => expertCardHtml(it)).join(""));
+}
+/* 详情：只读目录缓存（items / catalog），按 slug||id 取条目，绝不发起 /{id} 请求。
+   sub_scene / quick_prompts / task_examples 等上游缺失字段有则展示、无则省略；提示词展示摘要。 */
+function openExpertDetail(slug) {
+  if (!slug) return;
+  const m = state.expertMarket;
+  const pool = (Array.isArray(m.items) ? m.items : []).concat(Array.isArray(m.catalog) ? m.catalog : []);
+  const it = pool.find((x) => x && (x.slug || x.id) === slug) || null;
+  const body = $("expert-detail-body");
+  const modal = $("expert-detail-modal");
+  if (!body || !modal) return;
+  if (!it) {
+    setHtml(body, '<p class="hint">未找到该专家的市场条目。</p>');
+  } else {
+    const name = pickLocalizedText(it.label) || it.name || slug;
     const scene = EXPERT_SCENES[it.scene] || it.scene || "其他";
-    const skillCount = Number(it.skill_count) || 0;
-    return `<div class="mk-card">
-      <div class="mk-head">
+    const subScene = it.sub_scene ? (EXPERT_SCENES[it.sub_scene] || it.sub_scene) : "";
+    const srcLabel = it.source === "builtin" ? "内置精选" : it.source === "market" ? "来自市场" : (it.source || "");
+    const skills = Array.isArray(it.skill_slugs) && it.skill_slugs.length
+      ? it.skill_slugs.map((s) => `<span class="msg-tag">${esc(s)}</span>`).join("") : "";
+    const prompt = String(pickLocalizedText(it.system_prompt) || pickLocalizedText(it.content) || "");
+    const summary = prompt.length > 420 ? prompt.slice(0, 420) + "…（完整提示词安装后可在「我的专家」查看）" : prompt;
+    const tasks = (Array.isArray(it.task_examples) && it.task_examples.length)
+      ? `<div class="expert-detail-section"><div class="setting-title">任务示例</div><ul>${it.task_examples.map((t) => `<li>${esc(pickLocalizedText(t))}</li>`).join("")}</ul></div>` : "";
+    const quick = (Array.isArray(it.quick_prompts) && it.quick_prompts.length)
+      ? `<div class="expert-detail-section"><div class="setting-title">快捷提示词</div><ul>${it.quick_prompts.map((p) => `<li>${esc(pickLocalizedText(p && (p.title || p.label || p)))}${p && p.prompt ? `：${esc(pickLocalizedText(p.prompt))}` : ""}</li>`).join("")}</ul></div>` : "";
+    setHtml(body, `
+      <div class="expert-detail-head">
         <div class="mk-icon">${expertMarketIconHtml(it)}</div>
-        <div class="mk-title">
-          <div class="mk-name">${esc(name)}</div>
-          <div class="mk-sub">${esc(scene)}${it.source === "builtin" ? " · 内置" : ""}</div>
+        <div>
+          <div class="expert-detail-name">${esc(name)}</div>
+          <div class="expert-detail-meta">${esc(scene)}${subScene ? " · " + esc(subScene) : ""}${srcLabel ? " · " + esc(srcLabel) : ""}${it.version ? " · v" + esc(it.version) : ""}</div>
         </div>
-        ${it.installed ? '<span class="mk-badge">已安装</span>' : ""}
       </div>
-      <p class="mk-desc">${esc(desc || "（暂无简介）")}</p>
-      <div class="mk-foot">
-        <span class="msg-tag">${esc(scene)}</span>
-        ${skillCount > 0 ? `<span class="msg-tag">${skillCount} 个技能</span>` : ""}
-        <button class="btn ${it.installed ? "ghost" : "primary"} small mk-action" type="button" data-expert-install="${esc(slug)}" ${busy ? "disabled" : ""}>${busy ? "安装中…" : (it.installed ? "重新安装" : "安装")}</button>
-      </div>
-    </div>`;
-  }).join(""));
+      <p class="expert-detail-desc">${esc(pickLocalizedText(it.description) || "（暂无简介）")}</p>
+      ${it.content ? `<div class="expert-detail-section"><div class="setting-title">能力说明</div><p>${esc(pickLocalizedText(it.content))}</p></div>` : ""}
+      ${skills ? `<div class="expert-detail-section"><div class="setting-title">绑定技能</div><div class="expert-detail-tags">${skills}</div></div>` : ""}
+      ${summary ? `<div class="expert-detail-section"><div class="setting-title">系统提示词摘要</div><pre class="expert-detail-prompt">${esc(summary)}</pre></div>` : ""}
+      ${tasks}${quick}
+      ${it.updated_at ? `<div class="expert-detail-foot">更新时间：${esc(it.updated_at)}</div>` : ""}
+    `);
+  }
+  modal.hidden = false;
+  applySquircle(modal.querySelector(".modal"));
+}
+function closeExpertDetail() { const m = $("expert-detail-modal"); if (m) m.hidden = true; }
+function useRecommendedExpert(id) {
+  if (!id) return;
+  state.expertId = id;
+  const s = (typeof currentSession === "function") ? currentSession() : null;
+  if (s) s.expertId = id;
+  if (typeof updateExpertUI === "function") updateExpertUI();
+  showView("chat");
+  toast("已选择专家：" + (currentExpert() ? currentExpert().name : ""));
+  recomputeExpertRecommendation();
+  renderExpertMarket();
 }
 async function installExpertFromMarket(slug) {
   const m = state.expertMarket;
@@ -5209,6 +5863,7 @@ async function installExpertFromMarket(slug) {
     toast("安装失败：" + ((e && e.message) || e));
   } finally {
     m.installing = "";
+    recomputeExpertRecommendation();
     renderExpertMarket();
   }
 }
@@ -5737,13 +6392,13 @@ async function exportConnectors() {
       await copyText(text);
     } catch (e) {
       copied = false;
-      downloadBlob(new Blob([text], { type: "application/json" }), "octop-mcp-servers.json");
+      downloadBlob(new Blob([text], { type: "application/json" }), "ferriocto-mcp-servers.json");
     }
     state.connectors.msg = copied
       ? `已复制 MCP 配置（${d.count || 0} 个自定义服务，含凭据，请妥善保存）`
-      : `已下载 MCP 配置文件 octop-mcp-servers.json（${d.count || 0} 个自定义服务，含凭据，请妥善保存）`;
+      : `已下载 MCP 配置文件 ferriocto-mcp-servers.json（${d.count || 0} 个自定义服务，含凭据，请妥善保存）`;
     renderConnectors();
-    toast(copied ? "MCP 配置已复制到剪贴板" : "MCP 配置已下载为 octop-mcp-servers.json");
+    toast(copied ? "MCP 配置已复制到剪贴板" : "MCP 配置已下载为 ferriocto-mcp-servers.json");
   } catch (e) { toast("导出失败：" + ((e && e.message) || e)); }
 }
 function connModalError(msg) {
@@ -5963,7 +6618,7 @@ function exportUsageCsv() {
   const blob = new Blob(["\ufeff" + lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
-  a.download = "octop-usage.csv";
+  a.download = "ferriocto-usage.csv";
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   toast("已导出用量 CSV");
@@ -6204,6 +6859,17 @@ function bindEvents() {
     e.stopPropagation();
     if ($("model-popover").hidden) openModelPopover(); else closeModelPopover();
   });
+  // 本对话账号：只改当前会话的绑定，不切换全局登录账号
+  if ($("chat-account")) {
+    $("chat-account").addEventListener("change", (e) => {
+      const cur = currentSession();
+      cur.accountId = e.target.value || "";
+      saveChatStore();
+      renderChatAccount();
+      updateChatSub();
+      toast(cur.accountId ? `本对话已切换账号：${e.target.selectedOptions[0]?.textContent || cur.accountId}` : "本对话改为跟随当前登录账号");
+    });
+  }
   $("model-search").addEventListener("input", renderModelList);
   $("model-list").addEventListener("click", (e) => {
     const reasonBtn = e.target.closest("[data-reasoning-for]");
@@ -6312,7 +6978,7 @@ function bindEvents() {
   $("provider-cancel-btn").addEventListener("click", cancelEditProvider);
   $("providers-refresh").addEventListener("click", async () => { await loadModels(); toast("列表已刷新"); });
 
-  // WorkBuddy 对话转移（入口在「本地设置」页）
+  // WorkBuddy 对话转移（入口在「设置 → 功能中心 → WorkBuddy 对话转移」）
   if ($("local-wb-btn")) $("local-wb-btn").addEventListener("click", openWbTransfer);
   $("wb-modal-close").addEventListener("click", closeWbTransfer);
   $("wb-cancel").addEventListener("click", closeWbTransfer);
@@ -6438,14 +7104,7 @@ function bindEvents() {
   $("skill-delete-btn").addEventListener("click", deleteSkillFromModal);
 
   // 知识库
-  $("knowledge-enabled").addEventListener("change", async (e) => {
-    const enabled = e.target.checked;
-    try {
-      await api("/api/personal/knowledge/settings", "POST", { enabled });
-      state.knowledge.enabled = enabled;
-      toast(enabled ? "已开启知识库检索" : "已关闭知识库检索，对话不会注入知识库片段");
-    } catch (err) { e.target.checked = !enabled; toast("设置失败：" + ((err && err.message) || "")); }
-  });
+  $("knowledge-enabled").addEventListener("change", async (e) => { await setLocalSearchEnabled(e.target.checked); });
   $("kb-create-btn").addEventListener("click", createKnowledgeBase);
   $("kb-list").addEventListener("click", async (e) => {
     const btn = e.target.closest("[data-kb-action]");
@@ -6632,10 +7291,25 @@ function bindEvents() {
     state.expertMarket.loaded = false;
     loadExpertMarket(true);
   });
+  if ($("expert-market-tabs")) $("expert-market-tabs").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-expert-section]");
+    if (!b) return;
+    state.expertMarket.section = b.dataset.expertSection;
+    state.expertMarket.q = "";
+    if ($("expert-market-search")) $("expert-market-search").value = "";
+    state.expertMarket.loaded = false;
+    loadExpertMarket(true);
+  });
   $("expert-market-list").addEventListener("click", (e) => {
+    const d = e.target.closest("[data-expert-detail]");
+    if (d) { openExpertDetail(d.dataset.expertDetail); return; }
+    const u = e.target.closest("[data-expert-use]");
+    if (u) { useRecommendedExpert(u.dataset.expertUse); return; }
     const b = e.target.closest("[data-expert-install]");
     if (b) installExpertFromMarket(b.dataset.expertInstall);
   });
+  if ($("expert-detail-close")) $("expert-detail-close").addEventListener("click", closeExpertDetail);
+  if ($("expert-detail-modal")) $("expert-detail-modal").addEventListener("click", (e) => { if (e.target === $("expert-detail-modal")) closeExpertDetail(); });
 
   // 市场源设置
   $("skill-market-source-btn").addEventListener("click", openMarketSource);
@@ -6729,6 +7403,9 @@ function bindEvents() {
 
   // 设置弹窗
   bindSettings();
+  bindAgentSettings();
+  applyTeamGate();
+  applyRuntimeToolsGate();
   $("settings-close").addEventListener("click", closeSettings);
   $("settings-done").addEventListener("click", closeSettings);
   $("settings-modal").addEventListener("click", (e) => { if (e.target === $("settings-modal")) closeSettings(); });
@@ -6787,9 +7464,48 @@ function bindEvents() {
 }
 
 /* ==========================================================================
+   1.16.0 改名迁移：把 octop.* 旧键的数据复制到 ferriocto.* 新键。
+   只复制不删除旧键（幂等、可回滚）；任何异常都吞掉，不阻断启动。
+   ========================================================================== */
+function migrateLocalStorageKeys() {
+  try {
+    // 普通键：新键不存在且旧键存在时，复制值
+    const plain = [
+      ["octop.settings.v1", "ferriocto.settings.v1"],
+      ["octop.reasoning.v1", "ferriocto.reasoning.v1"],
+      ["octop.themepacks.v1", "ferriocto.themepacks.v1"],
+    ];
+    plain.forEach(([oldKey, newKey]) => {
+      if (localStorage.getItem(newKey) === null && localStorage.getItem(oldKey) !== null) {
+        localStorage.setItem(newKey, localStorage.getItem(oldKey));
+      }
+    });
+    // 前缀键：迁移所有同前缀项，保留后缀
+    const prefixes = [
+      ["octop.chat.v1:", "ferriocto.chat.v1:"],
+      ["octop.usage.v1:", "ferriocto.usage.v1:"],
+    ];
+    const keys = Object.keys(localStorage);
+    prefixes.forEach(([oldPrefix, newPrefix]) => {
+      keys.forEach((oldKey) => {
+        if (!oldKey.startsWith(oldPrefix)) return;
+        const newKey = newPrefix + oldKey.slice(oldPrefix.length);
+        if (localStorage.getItem(newKey) === null && localStorage.getItem(oldKey) !== null) {
+          localStorage.setItem(newKey, localStorage.getItem(oldKey));
+        }
+      });
+    });
+  } catch (e) {
+    // 迁移失败不影响启动；保留旧键，用户数据不丢失
+    console.warn("FerriOcto: localStorage 键迁移跳过", e);
+  }
+}
+
+/* ==========================================================================
    启动
    ========================================================================== */
 (async function boot() {
+  migrateLocalStorageKeys(); // 1.16.0 改名迁移：先迁移旧 localStorage 键，再读取设置
   state.settings = loadSettings();
   state.reasoning = loadReasoningPrefs();
   applyTheme();
@@ -6809,6 +7525,7 @@ function bindEvents() {
   updateComposerState();
   autoResizePrompt();
   await loadStatus();
+  void refreshVoicePlugin();
   // Guarantee one credit account per available chat model, then render badges.
   void autoSyncCreditAccounts();
 })();
@@ -6863,17 +7580,27 @@ function applySquircle(modal) {
     modal.parentNode.insertBefore(shell, modal);
     shell.appendChild(modal);
   }
+  let lastW = 0, lastH = 0, scheduled = false;
   const draw = () => {
-    // offsetWidth/Height are layout (border-box) sizes and are immune to the
-    // pop-in transform, which would otherwise skew the clip path.
     const w = modal.offsetWidth, h = modal.offsetHeight;
     if (w < 8 || h < 8) return;
+    // Rebuilding the 60+ point path is software-rasterized and expensive. The
+    // pop-in animation fires ResizeObserver every frame even though the
+    // border-box size never changes — skip those no-op frames, and coalesce
+    // genuine resizes into one paint per animation frame.
+    if (w === lastW && h === lastH) return;
+    lastW = w; lastH = h;
     const r = Math.min(30, Math.min(w, h) / 4);
     modal.style.clipPath = `path('${squirclePath(w, h, r)}')`;
   };
-  draw();
+  const scheduleDraw = () => {
+    if (scheduled) return;
+    scheduled = true;
+    requestAnimationFrame(() => { scheduled = false; draw(); });
+  };
+  scheduleDraw();
   if (!SQUIRCLE_OBSERVERS.has(modal) && window.ResizeObserver) {
-    const ro = new ResizeObserver(() => draw());
+    const ro = new ResizeObserver(scheduleDraw);
     ro.observe(modal);
     SQUIRCLE_OBSERVERS.set(modal, ro);
   }
@@ -6881,6 +7608,8 @@ function applySquircle(modal) {
 
 const FEATURE_MODALS = {
   "migration": "migration-modal",
+  "expertmigration": "transfer-modal",
+  "connectormigration": "transfer-modal",
   "prompt-enhance": "prompt-enhance-modal",
   "theme": "theme-window",
   "data": "data-window",
@@ -6892,7 +7621,6 @@ const FEATURE_MODALS = {
   "installed": "installed-window",
   "shortcuts": "shortcuts-window",
   "credit-accounts": "credit-accounts-window",
-  "mbti": "mbti-window",
   "subagents": "subagents-window",
   "teams": "teams-window",
   "agentfiles": "agentfiles-window",
@@ -6902,6 +7630,7 @@ const FEATURE_MODALS = {
   "skillpkgs": "skillpkgs-window",
   "expertbind": "expertbind-window",
   "teamjobs": "teamjobs-window",
+  "agentsettings": "agentsettings-window",
 };
 const FEATURE_MOVES = {
   theme: { card: "set-theme-group", body: "theme-window-body", slot: "set-theme-group-slot" },
@@ -6956,7 +7685,16 @@ function closeAllFeatureWindows() {
 
 function openFeature(name) {
   closeAllFeatureWindows();
+  // #1 团队管理 gate：禁用时拦截 teams/teamjobs 入口（feature-item 同时在 applyTeamGate 中隐藏）
+  if ((name === "teams" || name === "teamjobs") && agentSettings().teamsEnabled === false) {
+    toast("智能体团队已在「智能体设置」中关闭");
+    return;
+  }
   if (name === "market-source") { closeSettings(); openMarketSource(); setTimeout(() => applySquircle($("market-source-modal").querySelector(".modal")), 0); return; }
+  if (name === "mcp" && agentSettings().runtimeToolsEnabled === false) {
+    toast("模型调用运行时工具已在「智能体设置」中关闭");
+    return;
+  }
   if (name === "mcp") {
     closeSettings();
     // Default to the in-process local-expert gateway; HTTP connectors remain
@@ -6971,10 +7709,10 @@ function openFeature(name) {
   moveFeatureCard(name);
   openFeatureWindow(id);
   if (name === "migration") loadMigrationPreview();
+  else if (name === "expertmigration" || name === "connectormigration") loadTransferPreview();
   else if (name === "prompt-enhance") loadPromptEnhanceSettings();
   else if (name === "installed") loadInstalledWindow();
   else if (name === "credit-accounts") loadCreditAccounts();
-  else if (name === "mbti") loadMbtiWindow();
   else if (name === "subagents") loadSubagentsWindow();
   else if (name === "teams") loadTeamsWindow();
   else if (name === "agentfiles") loadAgentFilesWindow();
@@ -6984,6 +7722,7 @@ function openFeature(name) {
   else if (name === "skillpkgs") loadSkillPkgsWindow();
   else if (name === "expertbind") loadExpertBindWindow();
   else if (name === "teamjobs") loadTeamJobsWindow();
+  else if (name === "agentsettings") loadAgentSettingsWindow();
   else if (name === "shortcuts") renderShortcutsWindow();
   else if (name === "usage") { try { renderUsageStats(); loadCreditUsage(); } catch { /* ignore */ } }
   else if (name === "localinfo") { try { renderLocalInfo(); } catch { /* ignore */ } }
@@ -7047,13 +7786,22 @@ async function runMigration() {
       try {
         const p = await api("/api/personal/personalization");
         const custom = String(p.custom_prompt || "").trim();
+        const tone = String(p.tone_style || "").trim();
+        const a = agentSettings();
         if (custom) {
+          // R4 de-dup：老版曾把迁移值 append 到 systemPrompt；剥离后写入 agent.customPrompt，
+          // 避免两处重复注入。仅剥离完整命中的那段，不动用户自己写的其余内容。
           const old = String(state.settings.systemPrompt || "").trim();
-          state.settings.systemPrompt = old && old !== custom ? `${old}\n\n${custom}` : custom;
-          saveSettings();
-          if ($("set-system")) $("set-system").value = state.settings.systemPrompt;
-          toast("已应用 WorkBuddy 官方个性化提示词");
+          if (old && old.indexOf(custom) !== -1) {
+            state.settings.systemPrompt = old.split(custom).join("").replace(/\n{3,}/g, "\n\n").trim();
+            if ($("set-system")) $("set-system").value = state.settings.systemPrompt;
+          }
+          if (!a.customPrompt) a.customPrompt = custom;
         }
+        if (tone && !a.toneStyle) a.toneStyle = tone;
+        a.seeded = true;
+        saveSettings();
+        toast("已应用 WorkBuddy 官方个性化提示词");
       } catch { /* ignore */ }
     }
     try { await loadSkills(); } catch { /* ignore */ }
@@ -7065,6 +7813,147 @@ async function runMigration() {
   } finally {
     migState.busy = false;
     $("mig-run").disabled = false;
+  }
+}
+
+// ───────────────────── 专家 / 连接器迁移（共用弹窗） ─────────────────────
+// 后端在并行开发，preview/run 的字段可能暂缺：一律按空数组 / 0 兜底。
+const tmState = { data: null, busy: false };
+
+function tmCounts(kind, summary, list) {
+  const s = summary && typeof summary === "object" ? summary : {};
+  const arr = Array.isArray(list) ? list : [];
+  const pick = (key, fallback) => (typeof s[key] === "number" ? s[key] : fallback);
+  const base = arr.length;
+  const dup = pick(kind === "expert" ? "expert_dup" : "connector_dup", arr.filter((it) => it && it.exists).length);
+  const fresh = pick(kind === "expert" ? "expert_new" : "connector_new", Math.max(0, base - dup));
+  const total = pick(kind === "expert" ? "expert_total" : "connector_total", base);
+  return { total, fresh, dup };
+}
+
+function tmRenderWarnings(list) {
+  const box = $("tm-warnings");
+  if (!box) return;
+  const arr = Array.isArray(list) ? list.filter((w) => typeof w === "string" && w.trim()) : [];
+  if (!arr.length) { box.hidden = true; setHtml(box, ""); return; }
+  box.hidden = false;
+  setHtml(box, arr.map((w) => `<div class="tm-warn">注意：${esc(w)}</div>`).join(""));
+}
+
+function tmRenderExperts(list, summary) {
+  const box = $("tm-expert-preview");
+  if (!box) return;
+  const arr = Array.isArray(list) ? list : [];
+  const { total, fresh, dup } = tmCounts("expert", summary, arr);
+  const cnt = $("tm-expert-count");
+  if (cnt) cnt.textContent = `共 ${total} 项 · 待迁移 ${fresh} · 已存在 ${dup}`;
+  if (!arr.length) { setHtml(box, '<span class="hint">未检测到可迁移的自定义专家。</span>'); return; }
+  setHtml(box, arr.map((it) => {
+    const exists = !!(it && it.exists);
+    const src = it && it.source ? `<span class="tm-src">${esc(it.source)}</span>` : "";
+    const desc = it && it.description ? `<span class="tm-desc" title="${esc(it.description)}">${esc(it.description)}</span>` : "";
+    return `<div class="tm-row">
+      <span class="tm-name">${esc((it && (it.name || it.slug)) || "未命名")}</span>
+      ${desc}${src}
+      <span class="tm-tag ${exists ? "warn" : ""}">${exists ? "已存在" : "待迁移"}</span>
+      <span class="tm-tag">${Number(it && it.prompt_chars) || 0} 字提示词</span>
+      ${it && it.prompt_truncated ? '<span class="tm-tag warn" title="人格正文超过 8000 字符，导入时会截断">正文已截断</span>' : ""}
+      ${it && it.source_version ? `<span class="tm-src">v${esc(it.source_version)}</span>` : ""}
+    </div>`;
+  }).join(""));
+}
+
+function tmRenderConnectors(list, summary) {
+  const box = $("tm-connector-preview");
+  if (!box) return;
+  const arr = Array.isArray(list) ? list : [];
+  const { total, fresh, dup } = tmCounts("connector", summary, arr);
+  const cnt = $("tm-connector-count");
+  if (cnt) cnt.textContent = `共 ${total} 项 · 待迁移 ${fresh} · 已存在 ${dup}`;
+  if (!arr.length) { setHtml(box, '<span class="hint">未检测到可迁移的 MCP 连接器。</span>'); return; }
+  setHtml(box, arr.map((it) => {
+    const exists = !!(it && it.exists);
+    const credList = (Array.isArray(it?.credentials_skipped) && it.credentials_skipped.length)
+      ? it.credentials_skipped
+      : (Array.isArray(it?.credential_headers_skipped) ? it.credential_headers_skipped : []);
+    const credTag = credList.length ? `<span class="tm-tag warn" title="敏感凭据不会迁移，迁移后请自行重填：${esc(credList.join(", "))}">${credList.length} 个凭据跳过</span>` : "";
+    const desc = it && (it.note || it.transport) ? `<span class="tm-desc" title="${esc(it.note || it.transport)}">${esc(it.note || it.transport)}</span>` : "";
+    return `<div class="tm-row">
+      <span class="tm-name">${esc((it && it.name) || "未命名")}</span>
+      ${desc}
+      ${credTag}
+      <span class="tm-tag ${exists ? "warn" : ""}">${exists ? "已存在" : "待迁移"}</span>
+    </div>`;
+  }).join(""));
+}
+
+async function loadTransferPreview() {
+  const msg = $("tm-msg"); if (msg) msg.hidden = true;
+  tmRenderWarnings([]);
+  const ebox = $("tm-expert-preview"), cbox = $("tm-connector-preview");
+  if (ebox) setHtml(ebox, "读取中…");
+  if (cbox) setHtml(cbox, "读取中…");
+  try {
+    const d = await api("/api/personal/migration/experts-connectors/preview");
+    tmState.data = d || {};
+    const src = $("tm-source");
+    if (src) src.textContent = `来源：${(d && d.home) || "未检测到"}${d && d.found === false ? "（目录不存在）" : ""}`;
+    tmRenderExperts(d && d.experts, d && d.summary);
+    tmRenderConnectors(d && d.connectors, d && d.summary);
+    tmRenderWarnings(d && d.warnings);
+  } catch (e) {
+    const text = "预览读取失败：" + ((e && e.message) || e);
+    if (ebox) setHtml(ebox, esc(text));
+    if (cbox) setHtml(cbox, esc(text));
+    if (msg) { msg.textContent = text; msg.hidden = false; }
+    toast((e && e.message) || text);
+  }
+}
+
+function tmRenderResult(r) {
+  const result = $("tm-result");
+  if (!result) return;
+  const e = (r && r.experts) || {}, c = (r && r.connectors) || {};
+  let html = `<div class="tm-stat">自定义专家：迁移 <b>${Number(e.migrated) || 0}</b> · 跳过 <b>${Number(e.skipped) || 0}</b> · 失败 <b>${Number(e.failed) || 0}</b></div>`;
+  html += `<div class="tm-stat">连接器：迁移 <b>${Number(c.migrated) || 0}</b> · 跳过 <b>${Number(c.skipped) || 0}</b> · 失败 <b>${Number(c.failed) || 0}</b></div>`;
+  const failed = [...(Array.isArray(e.items) ? e.items : []), ...(Array.isArray(c.items) ? c.items : [])]
+    .filter((i) => i && i.status === "failed");
+  failed.forEach((i) => { html += `<div class="tm-fail">失败：${esc(i.name || "未命名")} · ${esc(i.reason || "未知原因")}</div>`; });
+  html += '<div class="tm-note">连接器迁移后默认关闭（enabled=false），需在个人版手动启用；敏感凭据请重新填写。</div>';
+  result.hidden = false;
+  setHtml(result, html);
+  tmRenderWarnings(r && r.warnings);
+}
+
+async function runTransfer() {
+  if (tmState.busy) return;
+  const msg = $("tm-msg"), result = $("tm-result"), btn = $("tm-run");
+  tmState.busy = true;
+  if (btn) btn.disabled = true;
+  if (msg) msg.hidden = true;
+  if (result) { result.hidden = false; setHtml(result, '<div class="tm-running">正在迁移…</div>'); }
+  const body = {
+    experts: !!($("tm-experts") && $("tm-experts").checked),
+    connectors: !!($("tm-connectors") && $("tm-connectors").checked),
+    overwrite: !!($("tm-overwrite") && $("tm-overwrite").checked),
+  };
+  try {
+    const r = await api("/api/personal/migration/experts-connectors/run", "POST", body);
+    tmRenderResult(r);
+    toast("迁移完成");
+    // 刷新本机列表（函数缺失时忽略，不影响迁移结果展示）
+    try { if (typeof loadExperts === "function") await loadExperts(); } catch { /* ignore */ }
+    try { if (typeof loadConnectors === "function") await loadConnectors(); } catch { /* ignore */ }
+    // 幂等：执行后自动刷新预览，让「待迁移」归零、已存在项标出
+    await loadTransferPreview();
+  } catch (e) {
+    const text = (e && e.message) || String(e);
+    if (msg) { msg.textContent = "迁移失败：" + text; msg.hidden = false; }
+    if (result) result.hidden = true;
+    toast(text);
+  } finally {
+    tmState.busy = false;
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -7209,6 +8098,8 @@ function renderShortcutsWindow() {
   }, true);
   $("mig-refresh").addEventListener("click", loadMigrationPreview);
   $("mig-run").addEventListener("click", runMigration);
+  $("tm-refresh").addEventListener("click", loadTransferPreview);
+  $("tm-run").addEventListener("click", runTransfer);
   $("mig-all").addEventListener("change", (e) => {
     document.querySelectorAll(".mig-skill").forEach((c) => { c.checked = e.target.checked; });
   });
@@ -7411,6 +8302,45 @@ function fmtCreditUnits(units) {
 function creditAccountFor(model) {
   return (state.creditAccounts.accounts || []).find((a) => a.model === model) || null;
 }
+
+/** Options for the "which WorkBuddy account" picker. "" = follow global login. */
+function caAccountOptions(selected) {
+  const accounts = Array.isArray(state.accounts) ? state.accounts : [];
+  const opts = [`<option value="">跟随当前登录账号</option>`];
+  for (const a of accounts) {
+    opts.push(`<option value="${esc(a.id)}"${a.id === selected ? " selected" : ""}>${esc(a.nickname || a.name || a.id)}</option>`);
+  }
+  return opts.join("");
+}
+
+/** Which bound account ids need a real-balance lookup at next render. */
+function caBoundAccountIds() {
+  const ids = new Set();
+  for (const a of (state.creditAccounts.accounts || [])) {
+    if (a && a.account_id) ids.add(a.account_id);
+  }
+  return [...ids];
+}
+
+/** Preload real upstream balances for all accounts referenced by bindings. */
+async function loadLiveCredits() {
+  const ids = caBoundAccountIds();
+  await Promise.all(ids.map(async (id) => {
+    try {
+      const d = await api(`/api/personal/credits?account_id=${encodeURIComponent(id)}`);
+      state.creditLive[id] = Number(d.total_remaining) || 0;
+    } catch { /* stale/unavailable account: leave previous value */ }
+  }));
+}
+
+function fmtLiveCredits(id) {
+  if (!id) {
+    const d = state.credits;
+    return d && d.total_remaining != null ? fmtCreditNumber(d.total_remaining) : "—";
+  }
+  const v = state.creditLive[id];
+  return v == null ? "查询中…" : fmtCreditNumber(v);
+}
 function caModelItems() {
   return modelEntries().map((e) => ({
     model: e.value, label: e.label, group: e.group, credits_rate: e.credits || "",
@@ -7459,11 +8389,12 @@ async function autoSyncCreditAccounts() {
 function renderCreditAccounts() {
   const ca = state.creditAccounts;
   const s = ca.summary || {};
+  const boundIds = caBoundAccountIds();
   setHtml($("ca-summary"),
-    `<div class="cstat"><div class="k">绑定账户</div><div class="v">${ca.accounts.length}</div></div>` +
-    `<div class="cstat"><div class="k">累计发放</div><div class="v">${esc(fmtCreditUnits(s.granted_units))}</div></div>` +
-    `<div class="cstat"><div class="k">累计消耗</div><div class="v">${esc(fmtCreditUnits(s.used_units))}</div></div>` +
-    `<div class="cstat"><div class="k">总剩余</div><div class="v">${esc(fmtCreditUnits(s.remaining_units))}</div></div>`);
+    `<div class="cstat"><div class="k">绑定模型</div><div class="v">${ca.accounts.length}</div></div>` +
+    `<div class="cstat"><div class="k">涉及账号</div><div class="v">${boundIds.length}</div></div>` +
+    `<div class="cstat"><div class="k">本机记录消耗</div><div class="v">${esc(fmtCreditUnits(s.used_units))}</div></div>` +
+    `<div class="cstat"><div class="k">账目校验</div><div class="v">${s.consistent === false ? "有异常" : "正常"}</div></div>`);
   const issues = Array.isArray(s.issues) ? s.issues : [];
   const warn = $("ca-consistency");
   warn.hidden = s.consistent !== false && !issues.length;
@@ -7485,29 +8416,29 @@ function renderCaList() {
     return;
   }
   setHtml(box, ca.accounts.map((a) => {
-    const granted = Number(a.granted_units) || 0;
     const used = Number(a.used_units) || 0;
-    const rem = Number(a.remaining_units) || 0;
-    const pct = granted > 0 ? Math.round((used / granted) * 100) : 0;
-    const low = granted > 0 && rem / granted < 0.2;
+    const aid = a.account_id || "";
+    const acct = (state.accounts || []).find((x) => x.id === aid);
+    const acctName = aid ? (acct ? (acct.nickname || acct.name || aid) : aid + "（已失效）") : "跟随登录账号";
     const sel = a.id === ca.selectedId;
     return `<div class="ca-row ${sel ? "selected" : ""}" data-ca-id="${esc(a.id)}">
       <div class="ca-row-head">
         <strong>${esc(a.label || a.model_id || a.model)}${fmtCredits(a.credits_rate) ? `<span class="ca-rate">${esc(fmtCredits(a.credits_rate))}</span>` : ""}</strong>
         <span class="ca-bind">${esc(a.model)} · ${esc(a.id)}</span>
       </div>
-      <div class="ca-nums">
-        <div><span>累计发放</span><strong>${esc(fmtCreditUnits(granted))}</strong></div>
-        <div><span>已消耗</span><strong>${esc(fmtCreditUnits(used))}</strong></div>
-        <div><span>剩余</span><strong>${esc(fmtCreditUnits(rem))}</strong></div>
+      <div class="ca-account-bind">
+        <label>使用账号
+          <select class="input ca-account-sel" data-ca-act="bind">${caAccountOptions(aid)}</select>
+        </label>
+        <span class="ca-live" title="该账号的真实剩余积分">真实剩余 <strong>${esc(fmtLiveCredits(aid))}</strong></span>
       </div>
-      <div class="ca-bar ${low ? "low" : ""}"><div style="width:${Math.min(100, Math.max(0, pct))}%"></div></div>
+      <div class="ca-nums">
+        <div><span>本机记录消耗</span><strong>${esc(fmtCreditUnits(used))}</strong></div>
+        <div><span>当前绑定</span><strong>${esc(acctName)}</strong></div>
+      </div>
       <div class="ca-actions">
         <label class="ca-inline"><input type="checkbox" data-ca-act="auto" ${a.auto_debit !== false ? "checked" : ""}/>自动扣减</label>
-        <input class="input ca-amount" type="text" inputmode="decimal" placeholder="积分" aria-label="积分数量"/>
-        <button class="btn ghost" type="button" data-ca-act="grant">充值</button>
-        <button class="btn ghost" type="button" data-ca-act="consume">扣减</button>
-        <button class="btn ghost" type="button" data-ca-act="ledger">查看流水</button>
+        <button class="btn ghost" type="button" data-ca-act="ledger">查看消耗流水</button>
         <button class="btn ghost" type="button" data-ca-act="delete">解绑</button>
       </div>
     </div>`;
@@ -7549,7 +8480,10 @@ async function loadCaLedger(id) {
 
 async function loadCreditAccounts() {
   caMsg("");
+  const createSel = $("ca-create-account");
+  if (createSel) setHtml(createSel, caAccountOptions(""));
   await refreshCreditAccounts(true);
+  await loadLiveCredits();
   renderCreditAccounts();
   await loadCaLedger(state.creditAccounts.selectedId);
 }
@@ -7569,6 +8503,11 @@ async function caRun(act, id, row) {
       const checked = row.querySelector('[data-ca-act="auto"]').checked;
       await api(base, "PUT", { auto_debit: checked });
       caMsg(checked ? "已开启该模型的自动扣减" : "已关闭该模型的自动扣减");
+    } else if (act === "bind") {
+      const accountId = row.querySelector('[data-ca-act="bind"]').value || "";
+      await api(base, "PUT", { account_id: accountId });
+      await loadLiveCredits();
+      caMsg(accountId ? "已为该模型绑定账号" : "已改为跟随当前登录账号");
     } else if (act === "grant" || act === "consume") {
       const amount = row.querySelector(".ca-amount").value.trim();
       if (!amount) { toast("请输入积分数量"); return; }
@@ -7594,9 +8533,12 @@ async function caRun(act, id, row) {
   const list = $("ca-list");
   if (!list) return;
   list.addEventListener("change", (e) => {
-    const t = e.target.closest('[data-ca-act="auto"]');
+    const t = e.target.closest('[data-ca-act]');
     const row = t && t.closest(".ca-row");
-    if (row) void caRun("auto", row.dataset.caId, row);
+    if (!row) return;
+    if (t.dataset.caAct === "auto" || t.dataset.caAct === "bind") {
+      void caRun(t.dataset.caAct, row.dataset.caId, row);
+    }
   });
   list.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-ca-act]");
@@ -7632,17 +8574,17 @@ async function caRun(act, id, row) {
     const model = $("ca-create-model").value;
     if (!model) { toast("没有可绑定的模型"); return; }
     const item = caModelItems().find((m) => m.model === model) || { model };
-    const initial = $("ca-create-amount").value.trim();
+    const accountId = $("ca-create-account") ? $("ca-create-account").value || "" : "";
     const btn = $("ca-create-btn");
     btn.disabled = true;
     try {
       await api("/api/personal/credits/accounts", "POST", {
         model: item.model, label: item.label, group: item.group,
-        credits_rate: item.credits_rate, initial: initial || undefined,
+        credits_rate: item.credits_rate, account_id: accountId,
       });
-      $("ca-create-amount").value = "";
       caMsg(`已为 ${model} 绑定账户`);
       await refreshCreditAccounts();
+      await loadLiveCredits();
       renderCreditAccounts();
     } catch (e) { caMsg(`绑定失败：${(e && e.message) || e}`, true); }
     finally { btn.disabled = false; }
@@ -7650,98 +8592,8 @@ async function caRun(act, id, row) {
 })();
 
 /* ==========================================================================
-   1.14.0 专家体系进阶：MBTI / 子代理 / 团队 / 专家文件
+   1.14.0 专家体系进阶：子代理 / 团队 / 专家文件
    ========================================================================== */
-
-/* ---------- MBTI ---------- */
-const mbtiUI = { questions: [], answers: {}, result: null, types: [] };
-function expertOptionsForMbti() {
-  const arr = Array.isArray(state.experts) ? state.experts : ((state.experts && state.experts.experts) || []);
-  return arr.map((e) => `<option value="${esc(e.id)}">${esc(e.name || e.id)}</option>`).join("");
-}
-async function loadMbtiWindow() {
-  const msg = $("mbti-msg"); if (msg) msg.hidden = true;
-  try {
-    const [q, t] = await Promise.all([
-      api("/api/personal/mbti/test/questions"),
-      api("/api/personal/mbti/types"),
-    ]);
-    mbtiUI.questions = q.questions || [];
-    mbtiUI.types = t.types || [];
-    const sel = $("mbti-apply-expert"); if (sel) setHtml(sel, expertOptionsForMbti());
-    renderMbtiQuestions();
-    renderMbtiTypes();
-  } catch (e) { if (msg) { msg.textContent = `加载失败：${e.message}`; msg.hidden = false; } }
-}
-function renderMbtiQuestions() {
-  const box = $("mbti-questions"); if (!box) return;
-  const html = mbtiUI.questions.map((q) => `
-    <div class="mbti-q" data-qid="${esc(String(q.id))}">
-      <div class="mbti-q-title">${esc(String(q.id))}. ${esc(q.question_zh)}</div>
-      <div class="mbti-q-opts">
-        <label><input type="radio" name="mbti-q-${esc(String(q.id))}" value="A" ${mbtiUI.answers[String(q.id)] === "A" ? "checked" : ""} /> ${esc(q.option_a_zh)}</label>
-        <label><input type="radio" name="mbti-q-${esc(String(q.id))}" value="B" ${mbtiUI.answers[String(q.id)] === "B" ? "checked" : ""} /> ${esc(q.option_b_zh)}</label>
-      </div>
-    </div>`).join("");
-  setHtml(box, html);
-  box.querySelectorAll("input[type=radio]").forEach((input) => {
-    input.addEventListener("change", () => {
-      const qid = input.closest(".mbti-q").dataset.qid;
-      mbtiUI.answers[qid] = input.value;
-      updateMbtiProgress();
-    });
-  });
-  updateMbtiProgress();
-}
-function updateMbtiProgress() {
-  const el = $("mbti-progress"); if (!el) return;
-  el.textContent = `已作答 ${Object.keys(mbtiUI.answers).length} / ${mbtiUI.questions.length}（至少 20 题）`;
-}
-function renderMbtiTypes() {
-  const box = $("mbti-types"); if (!box) return;
-  setHtml(box, mbtiUI.types.map((p) => `
-    <div class="mbti-card" data-code="${esc(p.code)}" title="点击应用于所选专家">
-      <strong>${esc(p.code)} · ${esc(p.name_zh)}</strong>
-      <p>${esc(p.nickname_zh)} — ${esc(p.summary_zh)}</p>
-    </div>`).join(""));
-  box.querySelectorAll(".mbti-card").forEach((c) => c.addEventListener("click", () => applyMbtiType(c.dataset.code)));
-}
-function renderMbtiResult(r) {
-  const box = $("mbti-result"); if (!box) return;
-  const p = r.profile || {};
-  const dims = r.dimensions || {};
-  const dimRow = (k, label) => {
-    const v = dims[k] || [];
-    return `<div class="mbti-dim"><span>${label}</span><strong>${esc(v[0] || "")} ${esc(v[1] || "")}%</strong></div>`;
-  };
-  setHtml(box, `
-    <div><span class="code">${esc(r.code)}</span><span class="name">${esc(p.name_zh || "")} · ${esc(p.nickname_zh || "")}</span></div>
-    <div class="summary">${esc(p.summary_zh || "")}</div>
-    <div class="mbti-dims">${dimRow("ei", "E/I")}${dimRow("sn", "S/N")}${dimRow("tf", "T/F")}${dimRow("jp", "J/P")}</div>`);
-  box.hidden = false;
-}
-async function submitMbti() {
-  const msg = $("mbti-msg"); msg.hidden = true;
-  try {
-    const r = await api("/api/personal/mbti/test/submit", "POST", { answers: mbtiUI.answers });
-    mbtiUI.result = r;
-    renderMbtiResult(r);
-    // Remember result for apply; keep selector as the target expert.
-    mbtiUI.resultCode = r.code;
-    toast(`测试结果：${r.code} ${(r.profile && r.profile.name_zh) || ""}`);
-  } catch (e) { msg.textContent = e.message; msg.hidden = false; }
-}
-async function applyMbtiType(code) {
-  const sel = $("mbti-apply-expert");
-  const expertId = sel ? sel.value : "";
-  const msg = $("mbti-msg");
-  if (!expertId) { if (msg) { msg.textContent = "请先在下拉框选择一个本地专家"; msg.hidden = false; } return; }
-  try {
-    const r = await api("/api/personal/mbti/apply", "POST", { expert_id: expertId, code, language: "zh" });
-    if (r.ok) { toast(`已将 ${code} 应用到专家`); if (typeof loadExperts === "function") await loadExperts(); }
-    else { if (msg) { msg.textContent = r.message || "应用失败"; msg.hidden = false; } }
-  } catch (e) { if (msg) { msg.textContent = e.message; msg.hidden = false; } }
-}
 
 /* ---------- Subagents ---------- */
 const subagentsUI = { divisions: [], items: [] };
@@ -7790,8 +8642,176 @@ async function installSubagent(slug, btn) {
   } catch (e) { if (msg) { msg.textContent = e.message; msg.hidden = false; } if (btn) { btn.disabled = false; btn.textContent = "安装"; } }
 }
 
+/* ==========================================================================
+   1.17.0 智能体设置（官方 17 项 → FerriOcto 设置界面）
+   四组窗口 #agentsettings-window；复用项走镜像控件 + 共享函数；新字段收进 agent 子对象。
+   ========================================================================== */
+/* R3/#1：teamsEnabled=false 时隐藏功能中心的 teams / teamjobs 两张卡片。 */
+function applyTeamGate() {
+  const on = agentSettings().teamsEnabled !== false;
+  ["teams", "teamjobs"].forEach((f) => {
+    const el = document.querySelector(`#feature-grid [data-feature="${f}"]`);
+    if (el) el.hidden = !on;
+  });
+}
+/* #17 运行时工具 gate：buildChatBody 经核实不附带 tools/MCP 工具定义（工具调用由后端
+   在响应阶段处理），故前端把本项做成真实生效语义——关闭时隐藏并拦截「MCP 工具」
+   入口（本地专家/连接器工具调用的唯一前端面板），而非假开关。 */
+function applyRuntimeToolsGate() {
+  const on = agentSettings().runtimeToolsEnabled !== false;
+  const el = document.querySelector('#feature-grid [data-feature="mcp"]');
+  if (el) el.hidden = !on;
+}
+/* 播种：toneStyle/customPrompt 为空且未播种时，从 personalization 读一次写入 agent 并置 seeded。 */
+async function seedAgentPersonalization() {
+  const a = agentSettings();
+  if (a.seeded) return;
+  try {
+    const p = await api("/api/personal/personalization");
+    const tone = String((p && p.tone_style) || "").trim();
+    const custom = String((p && p.custom_prompt) || "").trim();
+    if (tone && !a.toneStyle) a.toneStyle = tone;
+    if (custom && !a.customPrompt) a.customPrompt = custom;
+    a.seeded = true;
+    saveSettings();
+  } catch { /* 离线/无迁移数据时保持未播种，下次再试，不阻塞窗口 */ }
+}
+/* 镜像控件选项：value 存官方 slug，label 显示中文；播种非常规值原样补入作 label。 */
+function toneStyleOptions(current) {
+  const opts = AGENT_TONE_STYLES.map((it) => ({ value: it.value, label: it.label }));
+  const v = String(current || "").trim();
+  if (v && !opts.some((it) => it.value === v)) opts.push({ value: v, label: v });
+  return opts;
+}
+/* 渲染 #as-tool-control：镜像每专家内置工具开关（复用 #af-tools 的状态源）+ 入口按钮。
+   复用项 #15：勾选调用 setAgentBuiltinTool（与 #af-tools 同一函数），不新建存储。 */
+function renderToolControlMirror() {
+  const box = $("as-tool-mirror");
+  if (!box) return;
+  const builtins = ["web_search", "image_gen", "code_exec", "memory_search", "current_time", "file_read", "file_write"];
+  const expertSel = $("as-tool-expert");
+  const id = expertSel ? expertSel.value : "";
+  let disabled = new Set();
+  if (id) {
+    // 与 loadAgentFilesFor 相同的读取路径，仅用于镜像回显
+    const cached = agentDocCache[id];
+    if (cached && cached.toolDisabled) disabled = new Set(cached.toolDisabled);
+  }
+  const checks = builtins.map((t) => `<label class="check-inline"><input type="checkbox" data-as-tool="${esc(t)}" ${disabled.has(t) ? "" : "checked"} /> ${esc(t)}</label>`).join("");
+  setHtml(box, `<div class="hint">与「专家文件与工具 → 内置工具开关」中的 7 项为同一配置。</div>
+    <div class="tpl-members">${checks}</div>
+    <div class="hint">连接器启停见「连接器」；命令护栏 require_approval 见「外部集成 → 命令护栏」。</div>`);
+}
+async function loadToolControlDisabled(id) {
+  if (!id || (agentDocCache[id] && agentDocCache[id].toolDisabled)) { renderToolControlMirror(); return; }
+  try {
+    const r = await api(`/api/personal/agents/${encodeURIComponent(id)}/tools`);
+    const set = (r.settings && r.settings.disabled_builtin) || [];
+    if (!agentDocCache[id]) agentDocCache[id] = { memory: "", profile: "", heartbeat: "" };
+    agentDocCache[id].toolDisabled = set;
+  } catch { /* ignore */ }
+  renderToolControlMirror();
+}
+async function loadAgentSettingsWindow() {
+  const msg = $("agentsettings-msg");
+  if (msg) { msg.hidden = true; }
+  await seedAgentPersonalization();
+  const a = agentSettings();
+  const setChecked = (id, v) => { const el = $(id); if (el) el.checked = !!v; };
+  const setVal = (id, v) => { const el = $(id); if (el) el.value = v == null ? "" : String(v); };
+  // #1 团队管理（下拉）
+  setVal("as-teams-enabled", a.teamsEnabled === false ? "off" : "on");
+  applyTeamGate();
+  // #2 经济模式
+  setChecked("as-economy-mode", a.economyMode !== false);
+  // #3 全应用检索（原生置灰）+ 本地替代：以既有知识库开关为真正生效源。
+  const appSearch = $("as-all-app-search"); if (appSearch) { appSearch.value = "unavailable"; appSearch.disabled = true; }
+  if (typeof loadKnowledge === "function") { try { await loadKnowledge(); } catch { /* ignore */ } }
+  const kbOn = !!(state.knowledge && state.knowledge.enabled !== false);
+  if (a.localSearchEnabled !== kbOn) { a.localSearchEnabled = kbOn; saveSettings(); }
+  setChecked("as-local-search", kbOn);
+  // #6 云端记忆镜像
+  if (typeof loadMemory === "function") { try { await loadMemory(); } catch { /* ignore */ } }
+  setChecked("as-generate-memory", state.memory.enabled !== false);
+  // #7 / #8
+  setChecked("as-local-skills-memory", a.localSkillsMemory !== false);
+  setChecked("as-local-memory", !!a.localMemoryEnabled);
+  // #9 人设镜像 systemPrompt
+  setVal("as-persona", state.settings.systemPrompt || "");
+  // #10 长期记忆摘要
+  const summary = $("as-memory-summary");
+  if (summary) summary.textContent = `已保存 ${(state.memory.items || []).length} 条长期记忆。`;
+  // #11 / #12 / #13 / #14
+  setVal("as-user-call-name", a.userCallName);
+  setVal("as-agent-name", a.agentName || "FerriOcto");
+  const toneSel = $("as-tone-style");
+  if (toneSel) {
+    const opts = toneStyleOptions(a.toneStyle);
+    setHtml(toneSel, opts.map((o) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join(""));
+    toneSel.value = a.toneStyle || "";
+  }
+  setVal("as-custom-prompt", a.customPrompt);
+  // #15 工具管控镜像
+  const sel = $("as-tool-expert");
+  if (sel) {
+    setHtml(sel, (state.experts || []).map((e) => `<option value="${esc(e.id)}">${esc(e.name || e.id)}</option>`).join("") || '<option value="">（无专家）</option>');
+    if (state.expertId) sel.value = state.expertId;
+    await loadToolControlDisabled(sel.value);
+  } else renderToolControlMirror();
+  // #16 浏览器控制（原生置灰）
+  const browserSwitch = $("as-browser-control"); if (browserSwitch) { browserSwitch.checked = false; browserSwitch.disabled = true; }
+  const browserInstall = $("as-browser-install"); if (browserInstall) browserInstall.disabled = true;
+  // #17 运行时工具
+  setChecked("as-runtime-tools-cb", a.runtimeToolsEnabled !== false);
+}
+function bindAgentSettings() {
+  const win = $("agentsettings-window");
+  if (!win || win._asBound) return;
+  win._asBound = true;
+  win.addEventListener("change", async (e) => {
+    const t = e.target;
+    const a = agentSettings();
+    if (t.id === "as-teams-enabled") { a.teamsEnabled = t.value === "on"; saveSettings(); applyTeamGate(); }
+    else if (t.id === "as-economy-mode") { a.economyMode = t.checked; saveSettings(); }
+    else if (t.id === "as-local-search") { await setLocalSearchEnabled(t.checked); }
+    else if (t.id === "as-generate-memory") { await toggleMemoryEnabled(t.checked); }
+    else if (t.id === "as-local-skills-memory") { a.localSkillsMemory = t.checked; saveSettings(); }
+    else if (t.id === "as-local-memory") { a.localMemoryEnabled = t.checked; saveSettings(); }
+    else if (t.id === "as-tone-style") { a.toneStyle = t.value; saveSettings(); }
+    else if (t.id === "as-tool-expert") { await loadToolControlDisabled(t.value); }
+    else if (t.id === "as-runtime-tools-cb") { a.runtimeToolsEnabled = t.checked; saveSettings(); applyRuntimeToolsGate(); }
+    else if (t.hasAttribute && t.hasAttribute("data-as-tool")) {
+      const sel = $("as-tool-expert");
+      const expertId = sel ? sel.value : "";
+      await setAgentBuiltinTool(expertId, t.dataset.asTool, t.checked);
+      // 失效本地镜像缓存后重读，保证回显与后端一致（同一权威源，不另写存储）
+      if (expertId && agentDocCache[expertId]) agentDocCache[expertId].toolDisabled = null;
+      if (expertId) await loadToolControlDisabled(expertId);
+    }
+  });
+  win.addEventListener("input", (e) => {
+    const t = e.target;
+    const a = agentSettings();
+    if (t.id === "as-persona") applySystemPrompt(t.value);
+    else if (t.id === "as-user-call-name") { a.userCallName = t.value; saveSettings(); }
+    else if (t.id === "as-agent-name") { a.agentName = t.value; saveSettings(); }
+    else if (t.id === "as-custom-prompt") { a.customPrompt = t.value; saveSettings(); }
+  });
+  win.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-as-goto]");
+    if (!b) return;
+    const where = b.dataset.asGoto;
+    closeAllFeatureWindows();
+    if (where === "memory") showView("memory");
+    else if (where === "workspace") openFeature("workspace");
+    else if (where === "integrations") openFeature("integrations");
+    else if (where === "connectors") showView("connectors");
+    else if (where === "agentfiles") openFeature("agentfiles");
+  });
+}
+
 /* ---------- Teams ---------- */
-const teamsUI = { teams: [], experts: [], selected: new Set(), editing: null };
+const teamsUI = { teams: [], experts: [], selected: new Set(), editing: null, tplExpanded: new Set() };
 async function loadTeamsWindow() {
   const msg = $("team-msg"); if (msg) msg.hidden = true;
   try {
@@ -7802,6 +8822,7 @@ async function loadTeamsWindow() {
     teamsUI.teams = t.teams || [];
     teamsUI.experts = e.experts || [];
     renderTeamList();
+    renderTeamTemplates();
   } catch (err) { if (msg) { msg.textContent = `加载失败：${err.message}`; msg.hidden = false; } }
 }
 function renderTeamList() {
@@ -7819,6 +8840,79 @@ function renderTeamList() {
     try { await api(`/api/personal/teams/${encodeURIComponent(id)}`, "DELETE"); toast("团队已删除"); loadTeamsWindow(); }
     catch (e) { const m = $("team-msg"); m.textContent = e.message; m.hidden = false; }
   }));
+}
+function renderTeamTemplates() {
+  const box = $("team-template-list");
+  if (!box) return;
+  const kws = extractContextKeywords(state.messages);
+  const scene = state.expertMarket && state.expertMarket.scene;
+  const list = scoreTeamTemplates({ scene, keywords: kws });
+  setHtml(box, list.map((t) => {
+    const members = (t.members || []).map((m) => `<span class="tpl-member"><span class="mk-emoji">${esc(m.icon || "🎭")}</span> ${esc(m.name || m.slug)}<small>${esc(m.role || "")}</small></span>`).join("");
+    const reasons = (t.reasons || []).map((r) => `<li>${esc(r)}</li>`).join("");
+    const open = !!(teamsUI.tplExpanded && teamsUI.tplExpanded.has(t.slug));
+    return `<div class="tpl-card" data-slug="${esc(t.slug)}">
+      <div class="tpl-head"><strong>${esc(t.name)}</strong><button class="btn primary small" type="button" data-tpl-install="${esc(t.slug)}">一键安装</button></div>
+      <p class="tpl-desc">${esc(t.description || "")}</p>
+      <div class="tpl-scenes">${(t.scenarios || []).map((s) => `<span class="msg-tag">${esc(EXPERT_SCENES[s] || s)}</span>`).join("")}</div>
+      <div class="tpl-members">${members}</div>
+      <button class="btn ghost small tpl-reason-toggle" type="button" data-tpl-reason="${esc(t.slug)}">${open ? "收起依据" : "推荐依据"}</button>
+      <ul class="tpl-reasons" ${open ? "" : "hidden"}>${reasons}</ul>
+    </div>`;
+  }).join("") || '<p class="hint">暂无推荐模板</p>');
+}
+/* 成员解析：source_slug 优先（市场/内置安装所得），其次原生本地 id，都没有则缺失。 */
+function resolveTeamMemberLocalId(member, experts) {
+  const arr = Array.isArray(experts) ? experts : [];
+  let e = arr.find((x) => x && x.source_slug && x.source_slug === member.slug);
+  if (!e) e = arr.find((x) => x && String(x.id) === String(member.slug));
+  return e ? e.id : "";
+}
+/* 一键组队：补装全部成功才一次 POST /teams，任一失败即中止，无半成品。协调者由后端生成，不入 member_ids。 */
+async function installTeamTemplate(slug) {
+  const t = (Array.isArray(TEAM_TEMPLATES) ? TEAM_TEMPLATES : []).find((x) => x.slug === slug);
+  if (!t) return;
+  const msg = $("team-msg");
+  if (msg) msg.hidden = true;
+  try {
+    if (!Array.isArray(state.experts) || !state.experts.length) await loadExperts();
+    const members = Array.isArray(t.members) ? t.members : [];
+    const resolve = (member) => resolveTeamMemberLocalId(member, state.experts);
+    const missing = members.filter((m) => !resolve(m));
+    if (missing.length) {
+      const ok = await askConfirm(
+        "安装团队模板成员",
+        `团队「${t.name}」需要补装 ${missing.length} 名成员：${missing.map((m) => m.name || m.slug).join("、")}。是否继续？`,
+        "继续并安装",
+      );
+      if (!ok) return;
+      for (const m of missing) {
+        try {
+          await api(`/api/personal/market/experts/${encodeURIComponent(m.slug)}/install`, "POST");
+        } catch (err) {
+          toast("安装失败，未创建团队：" + ((err && err.message) || err));
+          return;
+        }
+      }
+    }
+    await loadExperts(); // 刷新 state.experts，拿到新 id + source_slug
+    const memberIds = [];
+    for (const m of members) {
+      const id = resolve(m);
+      if (id && memberIds.indexOf(id) === -1) memberIds.push(id);
+    }
+    if (memberIds.length < 2) { toast("团队成员不足 2 名，未创建团队"); return; }
+    try {
+      await api("/api/personal/teams", "POST", { name: t.name, description: t.description || "", member_ids: memberIds });
+    } catch (err) {
+      toast("建团失败，可重试：" + ((err && err.message) || err));
+      return;
+    }
+    toast(`团队「${t.name}」已创建`);
+    await loadTeamsWindow();
+  } catch (err) {
+    toast("安装团队模板失败：" + ((err && err.message) || err));
+  }
 }
 function openTeamForm(id) {
   const form = $("team-form"); if (!form) return;
@@ -7900,17 +8994,21 @@ async function saveAgentDoc(kind) {
 }
 
 (function bindExpertAdvanced() {
-  if ($("mbti-submit")) $("mbti-submit").addEventListener("click", submitMbti);
-  if ($("mbti-apply")) $("mbti-apply").addEventListener("click", () => applyMbtiType(mbtiUI.resultCode || ""));
-  document.querySelectorAll("[data-mbti-tab]").forEach((b) => b.addEventListener("click", () => {
-    document.querySelectorAll("[data-mbti-tab]").forEach((x) => { x.classList.toggle("active", x === b); x.setAttribute("aria-selected", x === b ? "true" : "false"); });
-    const t = b.dataset.mbtiTab;
-    if ($("mbti-pane-test")) $("mbti-pane-test").hidden = t !== "test";
-    if ($("mbti-pane-types")) $("mbti-pane-types").hidden = t !== "types";
-  }));
   if ($("sa-division")) $("sa-division").addEventListener("change", renderSubagentList);
   if ($("sa-search")) $("sa-search").addEventListener("input", renderSubagentList);
   if ($("sa-refresh")) $("sa-refresh").addEventListener("click", loadSubagentsWindow);
+  const tplList = $("team-template-list");
+  if (tplList) tplList.addEventListener("click", (e) => {
+    const inst = e.target.closest("[data-tpl-install]");
+    if (inst) { installTeamTemplate(inst.dataset.tplInstall); return; }
+    const rsn = e.target.closest("[data-tpl-reason]");
+    if (rsn) {
+      const slug = rsn.dataset.tplReason;
+      if (!teamsUI.tplExpanded) teamsUI.tplExpanded = new Set();
+      if (teamsUI.tplExpanded.has(slug)) teamsUI.tplExpanded.delete(slug); else teamsUI.tplExpanded.add(slug);
+      renderTeamTemplates();
+    }
+  });
   if ($("team-new")) $("team-new").addEventListener("click", () => openTeamForm(null));
   if ($("team-refresh")) $("team-refresh").addEventListener("click", loadTeamsWindow);
   if ($("team-save")) $("team-save").addEventListener("click", saveTeam);
@@ -7923,10 +9021,15 @@ async function saveAgentDoc(kind) {
   const afTools = $("af-tools");
   if (afTools) afTools.addEventListener("change", async (e) => {
     const t = e.target.dataset.tool; if (!t || !afUI.current) return;
-    try { await api(`/api/personal/agents/${encodeURIComponent(afUI.current)}/tools`, "PATCH", { name: t, enabled: e.target.checked }); }
-    catch (err) { toast(`工具开关失败：${err.message}`); }
+    await setAgentBuiltinTool(afUI.current, t, e.target.checked);
   });
 })();
+/* 内置工具开关唯一写源：#af-tools 与智能体设置 #as-tool-control 共用同一函数。 */
+async function setAgentBuiltinTool(expertId, name, enabled) {
+  if (!expertId || !name) return;
+  try { await api(`/api/personal/agents/${encodeURIComponent(expertId)}/tools`, "PATCH", { name, enabled }); }
+  catch (err) { toast(`工具开关失败：${err.message}`); }
+}
 
 /* ==========================================================================
    1.14.0 工作区 / 外部集成
@@ -8155,16 +9258,16 @@ async function loadPluginsWindow() {
       await loadPlugToggles(sel.value || "");
     }
     cbox && cbox.querySelectorAll(".plug-cat-install").forEach((b) => b.addEventListener("click", async () => {
-      try { await api(`/api/personal/plugins/${encodeURIComponent(b.dataset.slug)}/install`, "POST"); toast("插件已安装"); loadPluginsWindow(); }
+      try { await api(`/api/personal/plugins/${encodeURIComponent(b.dataset.slug)}/install`, "POST"); toast("插件已安装"); void refreshVoicePlugin(); loadPluginsWindow(); }
       catch (e) { toast(`安装失败：${e.message}`); }
     }));
     ibox && ibox.querySelectorAll(".plug-en").forEach((c) => c.addEventListener("change", async () => {
-      try { await api(`/api/personal/plugins/${encodeURIComponent(c.dataset.slug)}/enabled`, "PUT", { enabled: c.checked }); }
+      try { await api(`/api/personal/plugins/${encodeURIComponent(c.dataset.slug)}/enabled`, "PUT", { enabled: c.checked }); void refreshVoicePlugin(); }
       catch (e) { toast(e.message); }
     }));
     ibox && ibox.querySelectorAll(".plug-del").forEach((b) => b.addEventListener("click", async () => {
       if (!(await askConfirm("卸载插件", "确定卸载这个插件吗？", "卸载"))) return;
-      try { await api(`/api/personal/plugins/${encodeURIComponent(b.dataset.slug)}`, "DELETE"); toast("插件已卸载"); loadPluginsWindow(); }
+      try { await api(`/api/personal/plugins/${encodeURIComponent(b.dataset.slug)}`, "DELETE"); toast("插件已卸载"); void refreshVoicePlugin(); loadPluginsWindow(); }
       catch (e) { toast(e.message); }
     }));
   } catch (err) { if (msg) { msg.textContent = `加载失败：${err.message}`; msg.hidden = false; } }

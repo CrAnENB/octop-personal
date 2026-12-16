@@ -16,8 +16,8 @@ use axum::Json;
 use futures_util::stream::{self, Stream};
 use octop_core::personal as wb;
 use octop_core::personal_backup as backup;
+use octop_core::personal_voice as voice;
 use octop_core::personal_experts as experts;
-use octop_core::personal_mbti as mbti;
 use octop_core::personal_knowledge as knowledge;
 use octop_core::personal_knowledge_market as knowledge_market;
 use octop_core::personal_memory as memory;
@@ -50,7 +50,22 @@ fn bad(code: &str, message: impl Into<String>) -> ApiError {
 }
 
 fn spawn_err(e: impl std::fmt::Display) -> ApiError {
-    fail(502, "UPSTREAM_ERROR", e.to_string())
+    let text = e.to_string();
+    match wb::quota_fault(&text) {
+        // Quota/balance exhaustion is actionable: the client shows a
+        // "continue with credits" prompt. 402 mirrors the upstream semantics.
+        Some(message) => fail(402, "QUOTA_EXHAUSTED", message),
+        None => fail(502, "UPSTREAM_ERROR", text),
+    }
+}
+
+/// Shape an SSE `error` event: quota exhaustion carries a stable code so the
+/// client can offer "continue with credits" instead of a plain toast.
+fn stream_error_event(err: &str) -> Value {
+    match wb::quota_fault(err) {
+        Some(message) => json!({"type": "error", "code": "QUOTA_EXHAUSTED", "message": message}),
+        None => json!({"type": "error", "message": err}),
+    }
 }
 
 fn upload_err(err: uploads::UploadError) -> ApiError {
@@ -323,6 +338,32 @@ fn require_account() -> Result<Value> {
     }
 }
 
+/// Resolve which WorkBuddy account a request should run as.
+///
+/// A body-level `account_id` selects one of the locally signed-in accounts for
+/// this single request — that is how "this conversation uses that account's
+/// credits" works. The token is looked up here in the sidecar and never sent
+/// back to the client. An absent/empty/guest id falls back to the global login
+/// via [`require_account`], keeping every older caller unchanged.
+fn account_for(body: &Value) -> Result<Value> {
+    let requested = body
+        .get("account_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "guest");
+    match requested {
+        None => require_account(),
+        Some(id) => match wb::account_by_id(id) {
+            Ok(Some(acc)) => Ok(acc),
+            Ok(None) => Err(bad(
+                "ACCOUNT_NOT_FOUND",
+                format!("账号 {id} 不在本机账号库中"),
+            )),
+            Err(e) => Err(bad("ACCOUNT_STORE_ERROR", e)),
+        },
+    }
+}
+
 async fn blocking<F, T>(f: F) -> Result<T>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -342,7 +383,7 @@ pub async fn official_models() -> Result<Json<Value>> {
 }
 
 pub async fn official_chat(Json(body): Json<Value>) -> Result<Json<Value>> {
-    let acc = require_account()?;
+    let acc = account_for(&body)?;
     let model = body
         .get("model")
         .and_then(Value::as_str)
@@ -364,8 +405,18 @@ pub async fn official_chat(Json(body): Json<Value>) -> Result<Json<Value>> {
     Ok(Json(attach_chat_credit(result.map_err(spawn_err)?, &debit_model, &request_id)))
 }
 
-pub async fn credits() -> Result<Json<Value>> {
-    let acc = require_account()?;
+pub async fn credits(Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>> {
+    // `?account_id=` selects one local account for a single credits query so
+    // the UI can show the balance of the account bound to a chat/model. No
+    // param keeps the historical "current login" behaviour.
+    let acc = match q.get("account_id").map(|s| s.trim()).filter(|s| !s.is_empty() && *s != "guest") {
+        Some(id) => match wb::account_by_id(id) {
+            Ok(Some(acc)) => acc,
+            Ok(None) => return Err(bad("ACCOUNT_NOT_FOUND", format!("账号 {id} 不在本机账号库中"))),
+            Err(e) => return Err(bad("ACCOUNT_STORE_ERROR", e)),
+        },
+        None => require_account()?,
+    };
     let result = blocking(move || wb::credits(&acc)).await?;
     Ok(Json(result.map_err(spawn_err)?))
 }
@@ -734,7 +785,7 @@ pub async fn chat(
     let debit_model = model.clone();
     match provider_name {
         None => {
-            let acc = require_account()?;
+            let acc = account_for(&body)?;
             let mut forward = body;
             wb::apply_official_reasoning(
                 &mut forward,
@@ -845,7 +896,7 @@ pub async fn chat_stream(
     };
     match provider_name {
         None => {
-            let acc = require_account()?;
+            let acc = account_for(&body)?;
             let mut forward = body;
             wb::apply_official_reasoning(
                 &mut forward,
@@ -875,7 +926,7 @@ pub async fn chat_stream(
                         emit_tool_calls(&tx, &response);
                         send_event(&tx, done_event(text, reasoning, usage, credit));
                     }
-                    Err(err) => send_event(&tx, json!({"type": "error", "message": err})),
+                    Err(err) => send_event(&tx, stream_error_event(&err)),
                 }
             });
         }
@@ -946,7 +997,7 @@ pub async fn chat_stream(
                         .and_then(Value::as_str)
                         .unwrap_or("upstream call failed")
                         .to_string();
-                    send_event(&tx, json!({"type": "error", "message": err}));
+                    send_event(&tx, stream_error_event(&err));
                 }
             });
         }
@@ -1253,7 +1304,7 @@ pub async fn assist(
     };
     let text = match provider_name {
         None => {
-            let acc = require_account()?;
+            let acc = account_for(&body)?;
             let payload = payload.clone();
             let result = blocking(move || wb::official_chat(&acc, &model_id, &payload)).await?;
             let full = result.map_err(spawn_err)?;
@@ -1575,7 +1626,8 @@ pub async fn save_market_settings(Json(body): Json<Value>) -> Result<Json<Value>
 pub async fn list_expert_market(Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>> {
     let query = qparam(&q, "q");
     let scene = qparam(&q, "scene");
-    let out = blocking(move || market::expert_market_list(&query, &scene)).await?;
+    let section = qparam(&q, "section");
+    let out = blocking(move || market::expert_market_list(&query, &scene, &section)).await?;
     Ok(Json(out))
 }
 
@@ -2055,6 +2107,26 @@ pub async fn migration_run(Json(body): Json<Value>) -> Result<Json<Value>> {
     Ok(Json(out))
 }
 
+// WorkBuddy → personal edition: experts + connectors transfer.
+fn transfer_err(err: octop_core::personal_workbuddy_transfer::TransferError) -> ApiError {
+    ApiError::plain(
+        err.status,
+        json!({"error": {"code": err.code, "message": err.message}}),
+    )
+}
+
+pub async fn migration_experts_connectors_preview() -> Result<Json<Value>> {
+    let out = blocking(octop_core::personal_workbuddy_transfer::preview).await?;
+    Ok(Json(out))
+}
+
+pub async fn migration_experts_connectors_run(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let out = blocking(move || octop_core::personal_workbuddy_transfer::run(&body))
+        .await?
+        .map_err(transfer_err)?;
+    Ok(Json(out))
+}
+
 pub async fn personalization_get() -> Json<Value> {
     Json(octop_core::personal_migration::personalization())
 }
@@ -2187,87 +2259,6 @@ pub async fn credit_accounts_adjust(Path(id): Path<String>, Json(body): Json<Val
     credit_entry("adjust", id, body).await
 }
 
-// ───────── MBTI personality test (1.14.0) ─────────
-
-fn mbti_result(result: std::result::Result<Value, (u16, String)>) -> Result<Json<Value>> {
-    match result {
-        Ok(v) => Ok(Json(v)),
-        Err((status, message)) => Err(fail(status, "MBTI_ERROR", message)),
-    }
-}
-
-pub async fn mbti_types() -> Result<Json<Value>> {
-    Ok(Json(mbti::types()))
-}
-
-pub async fn mbti_get_type(Path(code): Path<String>) -> Result<Json<Value>> {
-    Ok(Json(mbti::get_type(&code)))
-}
-
-pub async fn mbti_questions() -> Result<Json<Value>> {
-    Ok(Json(mbti::test_questions()))
-}
-
-pub async fn mbti_preview(
-    Path(code): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Result<Json<Value>> {
-    let language = q.get("language").cloned().unwrap_or_else(|| "zh".to_string());
-    Ok(Json(mbti::preview(&code, &language)))
-}
-
-pub async fn mbti_submit(Json(body): Json<Value>) -> Result<Json<Value>> {
-    let answers = body.get("answers").cloned().unwrap_or(json!({}));
-    let mut out = match mbti::score(&answers) {
-        Ok(v) => v,
-        Err(e) => return mbti_result(Err(e)),
-    };
-    // auto_apply writes the result into a local expert's system prompt.
-    if body.get("auto_apply").and_then(Value::as_bool) == Some(true) {
-        let expert_id = body.get("expert_id").and_then(Value::as_str).unwrap_or("");
-        if expert_id.is_empty() {
-            return Err(fail(400, "MBTI_EXPERT_REQUIRED", "自动应用需要指定 expert_id"));
-        }
-        let code = out.get("code").and_then(Value::as_str).unwrap_or("");
-        let language = body.get("language").and_then(Value::as_str).unwrap_or("zh");
-        match mbti::apply(expert_id, code, language) {
-            Ok(applied) => { out["applied"] = json!(true); out["application"] = applied; }
-            Err((status, message)) => return Err(fail(status, "MBTI_APPLY_FAILED", message)),
-        }
-    }
-    Ok(Json(out))
-}
-
-pub async fn mbti_apply(Json(body): Json<Value>) -> Result<Json<Value>> {
-    let expert_id = body.get("expert_id").and_then(Value::as_str).unwrap_or("");
-    if expert_id.is_empty() {
-        return Err(fail(400, "MBTI_EXPERT_REQUIRED", "需要指定 expert_id"));
-    }
-    let code = body.get("code").and_then(Value::as_str).unwrap_or("");
-    let language = body.get("language").and_then(Value::as_str).unwrap_or("zh");
-    mbti_result(mbti::apply(expert_id, code, language))
-}
-
-pub async fn mbti_current(Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>> {
-    let expert_id = q.get("expert_id").cloned().unwrap_or_default();
-    if expert_id.is_empty() {
-        return Ok(Json(json!({ "ok": true, "code": null, "expert": null })));
-    }
-    let listing = experts::list();
-    let found = listing
-        .get("experts")
-        .and_then(Value::as_array)
-        .and_then(|all| all.iter().find(|e| e.get("id").and_then(Value::as_str) == Some(expert_id.as_str())));
-    Ok(Json(match found {
-        Some(e) => json!({
-            "ok": true,
-            "code": e.get("mbti").and_then(Value::as_str),
-            "expert": e,
-        }),
-        None => json!({ "ok": true, "code": null, "expert": null }),
-    }))
-}
-
 // ───────── Subagents / Teams / Agent files (1.14.0) ─────────
 
 use octop_core::personal_agent_files as agent_files;
@@ -2347,6 +2338,25 @@ pub async fn team_job_cancel(Path(id): Path<String>) -> Result<Json<Value>> {
 
 fn plugin_err(e: plugins::PluginError) -> ApiError {
     ApiError::plain(e.status, json!({"error": {"code": e.code, "message": e.message}}))
+}
+
+// ───────────────────────── local voice (offline STT) ─────────────────────────
+
+fn voice_err(e: voice::VoiceError) -> ApiError {
+    ApiError::plain(e.status, json!({"error": {"code": e.code, "message": e.message}}))
+}
+
+pub async fn voice_status() -> Json<Value> { Json(voice::status()) }
+pub async fn voice_config_get() -> Json<Value> { Json(voice::status()) }
+pub async fn voice_config_put(Json(body): Json<Value>) -> Result<Json<Value>> {
+    blocking(move || voice::save_config(&body)).await?.map(Json).map_err(voice_err)
+}
+pub async fn voice_transcribe(Json(body): Json<Value>) -> Result<Json<Value>> {
+    // Transcribing runs an external Whisper process (seconds); never block the
+    // async runtime on it.
+    let encoded = body.get("audio").or_else(|| body.get("audio_base64"))
+        .and_then(Value::as_str).unwrap_or("").to_string();
+    blocking(move || voice::transcribe(&encoded)).await?.map(Json).map_err(voice_err)
 }
 
 pub async fn plugin_catalog() -> Json<Value> { Json(plugins::catalog()) }

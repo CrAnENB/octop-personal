@@ -1,4 +1,4 @@
-// Octop desktop client (Electron shell over the Rust `octop-api` sidecar).
+// FerriOcto desktop client (Electron shell over the Rust `octop-api` sidecar).
 //
 // The shell owns the local backend lifecycle: it spawns `octop-api.exe` on an
 // OS-assigned loopback port, waits for `/api/health`, shows the bundled
@@ -20,7 +20,7 @@ const os = require("node:os");
 const path = require("node:path");
 const updater = require("./updater");
 
-const APP_NAME = "Octop";
+const APP_NAME = "FerriOcto";
 const IS_SMOKE = process.argv.includes("--smoke-test");
 const NO_TRAY = process.argv.includes("--no-tray");
 
@@ -46,14 +46,33 @@ const dashboardDir =
   process.env.OCTOP_CLIENT_DASHBOARD || path.join(resourcesDir, "dashboard");
 const iconPath = path.join(resourcesDir, "icon.ico");
 
-function resolveOctopHome() {
-  const fromEnv = (process.env.OCTOP_HOME || "").trim();
-  if (fromEnv) return fromEnv;
-  const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
-  return path.join(home, ".octop");
+// Non-empty explicit home overrides only. Empty strings count as "not set" so
+// the backend still runs its legacy migration when nothing was configured.
+const EXPLICIT_FERRIOCTO_HOME = (process.env.FERRIOCTO_HOME || "").trim();
+const EXPLICIT_OCTOP_HOME = (process.env.OCTOP_HOME || "").trim();
+
+/**
+ * Resolve the shell's personal-data home.
+ * Priority: FERRIOCTO_HOME > OCTOP_HOME (legacy alias) > ~/.ferriocto.
+ * `env`/`homedir`/`homePath` are injectable for unit tests that cannot require
+ * this Electron module; with no args they use the real process/os/path.
+ */
+function resolveFerriOctoHome(env, homedir, homePath) {
+  const e = env || process.env;
+  const hd = homedir || os.homedir;
+  const hp = homePath || path;
+  const ferri = (e.FERRIOCTO_HOME || "").trim();
+  if (ferri) return ferri;
+  const legacy = (e.OCTOP_HOME || "").trim();
+  if (legacy) return legacy;
+  const home = e.USERPROFILE || e.HOME || hd();
+  return hp.join(home, ".ferriocto");
 }
 
-const octopHome = resolveOctopHome();
+// Backward-compatible alias for any existing caller of resolveOctopHome().
+const resolveOctopHome = resolveFerriOctoHome;
+
+const octopHome = resolveFerriOctoHome();
 const logDir = path.join(octopHome, "logs");
 const logFile = path.join(logDir, "desktop-client.log");
 
@@ -111,20 +130,40 @@ function noteOutput(chunk) {
   backendTail = (backendTail + chunk.toString("utf8")).slice(-64 * 1024);
 }
 
-function startBackend(port) {
-  const env = {
-    ...process.env,
-    OCTOP_HOME: octopHome,
-    OCTOP_BIND_HOST: "127.0.0.1",
-    OCTOP_PORT: String(port),
-  };
+/**
+ * Build the sidecar environment. Only an explicitly configured home is
+ * forwarded. If neither FERRIOCTO_HOME nor OCTOP_HOME was set we must NOT
+ * inject a computed default: the Rust backend would then see a pinned home
+ * and skip migrate_legacy_home() (the copy of legacy ~/.octop into
+ * ~/.ferriocto). Custom installs and smoke-test isolation rely on the
+ * explicit values being passed through unchanged.
+ */
+function buildBackendEnv(env, port) {
+  const base = env || process.env;
+  const out = { ...base };
+  const ferri = (base.FERRIOCTO_HOME || "").trim();
+  const legacy = (base.OCTOP_HOME || "").trim();
+  if (!ferri && !legacy) {
+    // No explicit custom home: leave the backend to default to ~/.ferriocto
+    // and run its copy-only legacy migration. Never hand it a shell-computed
+    // default home here.
+    delete out.FERRIOCTO_HOME;
+    delete out.OCTOP_HOME;
+  }
   // A terminal that is itself Electron/Node-aware (for example the WorkBuddy
   // CLI) can inject these into every child process. They change how Node and
   // Electron boot, and are meaningless for the Rust sidecar; leaking them also
   // makes the spawn brittle on Windows. Keep the sidecar environment explicit.
   for (const key of ["ELECTRON_RUN_AS_NODE", "ELECTRON_NO_ATTACH_CONSOLE", "NODE_OPTIONS"]) {
-    delete env[key];
+    delete out[key];
   }
+  out.OCTOP_BIND_HOST = "127.0.0.1";
+  out.OCTOP_PORT = String(port);
+  return out;
+}
+
+function startBackend(port) {
+  const env = buildBackendEnv(process.env, port);
   const args = [
     "--host",
     "127.0.0.1",
@@ -133,7 +172,12 @@ function startBackend(port) {
     "--dashboard-dir",
     dashboardDir,
   ];
-  log(`spawning ${apiExe} ${args.join(" ")} (OCTOP_HOME=${octopHome})`);
+  const homeEnvDesc = EXPLICIT_FERRIOCTO_HOME
+    ? `FERRIOCTO_HOME=${EXPLICIT_FERRIOCTO_HOME} (explicit, passed through)`
+    : EXPLICIT_OCTOP_HOME
+      ? `OCTOP_HOME=${EXPLICIT_OCTOP_HOME} (explicit, passed through)`
+      : "home=<unset: backend defaults to ~/.ferriocto and migrates legacy ~/.octop>";
+  log(`spawning ${apiExe} ${args.join(" ")} (${homeEnvDesc})`);
   const child = spawn(apiExe, args, {
     cwd: resourcesDir,
     env,
@@ -347,6 +391,16 @@ function createMainWindow() {
   });
   mainWindow.setMenuBarVisibility(false);
 
+  // Allow microphone capture for the local UI (voice-input plugin). Deny all
+  // other permission requests; the app only ever needs media for dictation.
+  mainWindow.webContents.session.setPermissionRequestHandler((wc, permission, callback, details) => {
+    if (permission === "media" && details && isLocalUrl(details.requestingUrl || wc.getURL())) {
+      callback(true);
+    } else {
+      callback(false);
+    }
+  });
+
   // Keep in-app navigation local; hand external links to the system browser.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (isLocalUrl(url)) {
@@ -417,7 +471,7 @@ function createTray() {
     tray.setContextMenu(
       Menu.buildFromTemplate([
         {
-          label: "打开 Octop",
+          label: "打开 FerriOcto",
           click: () => {
             if (!mainWindow || mainWindow.isDestroyed()) return;
             mainWindow.show();
@@ -534,7 +588,7 @@ function startupFailureMessage(reason) {
     ? "服务程序被系统拒绝启动：请确认安装/升级已完成，检查安全软件是否拦截，并避免把程序安装在临时目录；稍后重试或重新安装到默认目录。"
     : "请检查安装目录是否完整、本机回环端口是否可用，并查看诊断日志定位具体原因。";
   return [
-    "Octop 未能启动本机服务（octop-api）。",
+    "FerriOcto 未能启动本机服务（octop-api）。",
     "",
     `原因：${reason.split("\n")[0]}`,
     "",
@@ -603,4 +657,11 @@ if (!app.requestSingleInstanceLock()) {
   });
 }
 
-module.exports = { isLocalUrl, octopHome, resolveResourcesDir };
+module.exports = {
+  isLocalUrl,
+  octopHome,
+  resolveResourcesDir,
+  resolveOctopHome, // legacy alias kept for compatibility
+  resolveFerriOctoHome,
+  buildBackendEnv,
+};

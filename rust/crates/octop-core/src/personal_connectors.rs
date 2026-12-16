@@ -1277,7 +1277,7 @@ pub fn test_custom(id: &str) -> ConnResult<Value> {
         "params": {
             "protocolVersion": "2025-03-26",
             "capabilities": {},
-            "clientInfo": {"name": "Octop Personal", "version": "1.15.0"},
+            "clientInfo": {"name": "Octop Personal", "version": "1.17.0"},
         }
     });
     let mut req = ureq::post(&url)

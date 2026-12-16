@@ -220,6 +220,16 @@ fn clean_request_id(value: Option<&Value>) -> String {
     s
 }
 
+/// WorkBuddy account id this model account is bound to. Empty means "follow
+/// the global login". The id is validated against the local account store at
+/// chat time by the API layer (`account_for`), so here we only bound its shape.
+fn clean_account_id(value: Option<&Value>) -> String {
+    let mut s = text_field(value);
+    if s == "guest" { return String::new(); }
+    s.truncate(MAX_REQUEST_ID_CHARS.min(s.len()));
+    s
+}
+
 /// Split the selector value into `(provider, model_id)`.
 /// `official/foo` and `workbuddy/foo` are the official namespace; a bare id
 /// is treated as official as well (the chat router does the same).
@@ -333,8 +343,12 @@ fn public_account(account: &Value, with_ledger: bool) -> Value {
     let (granted, used, remaining) = totals(&ledger);
     let (ok, issues) = check_account(account);
     let mut map = Map::new();
-    for key in ["id", "model", "model_id", "provider", "group", "label", "credits_rate"] {
+    for key in ["id", "model", "model_id", "provider", "group", "label", "credits_rate", "account_id"] {
         if let Some(v) = account.get(key) { map.insert(key.into(), v.clone()); }
+    }
+    // Empty string means "not bound": fall back to the global login at chat time.
+    if !map.contains_key("account_id") {
+        map.insert("account_id".into(), json!(""));
     }
     map.insert("rate_value".into(), json!(clean_rate(account.get("credits_rate"))));
     map.insert("auto_debit".into(), json!(account.get("auto_debit").and_then(Value::as_bool).unwrap_or(true)));
@@ -452,6 +466,7 @@ pub fn create(body: &Value) -> CreditResult<Value> {
         s
     };
     let credits_rate = rate_label(body.get("credits_rate"));
+    let account_id = clean_account_id(body.get("account_id"));
     let initial = match body.get("initial") {
         Some(v) if !matches!(v, Value::Null) => parse_amount(v)?,
         _ => 0,
@@ -477,6 +492,7 @@ pub fn create(body: &Value) -> CreditResult<Value> {
         let account = json!({
             "id": new_id("ca"), "model": model, "model_id": model_id, "provider": provider,
             "group": group, "label": label, "credits_rate": credits_rate,
+            "account_id": account_id,
             "auto_debit": auto_debit, "created_at": now, "updated_at": now, "ledger": ledger,
         });
         let out = public_account(&account, false);
@@ -494,7 +510,7 @@ pub fn sync(body: &Value) -> CreditResult<Value> {
     if raw.len() > MAX_ACCOUNTS {
         return Err(CreditError::new("CREDIT_SYNC_LIMIT", 400, "模型清单超过账户数量上限"));
     }
-    let mut items: Vec<(String, String, String, String)> = Vec::new();
+    let mut items: Vec<(String, String, String, String, String)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for item in &raw {
         let Ok(model) = clean_model(item.get("model")) else { continue };
@@ -514,17 +530,17 @@ pub fn sync(body: &Value) -> CreditResult<Value> {
             s.truncate(MAX_LABEL_CHARS.min(s.len()));
             s
         };
-        items.push((model, label, group, rate_label(item.get("credits_rate"))));
+        items.push((model, label, group, rate_label(item.get("credits_rate")), clean_account_id(item.get("account_id"))));
     }
     let now = now_ms();
     with_store(|accounts| {
         let mut created = Vec::new();
-        for (model, label, group, rate) in items {
+        for (model, label, group, rate, account_id) in items {
             if find_by_model(accounts, &model).is_some() || accounts.len() >= MAX_ACCOUNTS { continue; }
             let (provider, model_id) = split_model(&model);
             let a = json!({
                 "id": new_id("ca"), "model": model, "model_id": model_id, "provider": provider,
-                "group": group, "label": label, "credits_rate": rate,
+                "group": group, "label": label, "credits_rate": rate, "account_id": account_id,
                 "auto_debit": true, "created_at": now, "updated_at": now, "ledger": [],
             });
             created.push(text_field(a.get("model")));
@@ -559,6 +575,9 @@ pub fn update(id: &str, body: &Value) -> CreditResult<Value> {
         }
         if let Some(v) = body.get("credits_rate") {
             a.insert("credits_rate".into(), json!(rate_label(Some(v))));
+        }
+        if let Some(v) = body.get("account_id") {
+            a.insert("account_id".into(), json!(clean_account_id(Some(v))));
         }
         a.insert("updated_at".into(), json!(now_ms()));
         let out = public_account(&accounts[idx], false);
@@ -970,6 +989,22 @@ mod tests {
             assert_eq!(list().unwrap()["accounts"][0]["used_units"], 300_000);
             assert_eq!(list().unwrap()["summary"]["used_units"], 300_000);
             assert_eq!(list().unwrap()["summary"]["remaining_units"], 1_700_000);
+        });
+    }
+
+    #[test]
+    fn account_binding_is_stored_and_rebindable() {
+        with_tmp_home(|| {
+            let v = create(&json!({"model": "official/bound", "account_id": "acc-aaa", "initial": "1"})).unwrap();
+            let id = text_field(v.pointer("/account/id"));
+            assert_eq!(v.pointer("/account/account_id").and_then(Value::as_str), Some("acc-aaa"));
+            assert_eq!(list().unwrap()["accounts"][0]["account_id"], "acc-aaa");
+            // rebind to another WorkBuddy account
+            let u = update(&id, &json!({"account_id": "acc-bbb"})).unwrap();
+            assert_eq!(u.pointer("/account/account_id").and_then(Value::as_str), Some("acc-bbb"));
+            // guest is normalised to unbound
+            update(&id, &json!({"account_id": "guest"})).unwrap();
+            assert_eq!(list().unwrap()["accounts"][0]["account_id"], "");
         });
     }
 

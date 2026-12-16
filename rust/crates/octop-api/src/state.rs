@@ -8,8 +8,8 @@ use std::path::PathBuf;
 pub struct AppState {
     pub db: Database,
     pub config: OctopConfig,
-    /// Personal home root (`OCTOP_HOME` / `~/.octop`), holding `config.json`,
-    /// `octop.db` and `personal.json`.
+    /// Personal home root (`FERRIOCTO_HOME` / legacy `OCTOP_HOME` /
+    /// `~/.ferriocto`), holding `config.json`, `octop.db` and `personal.json`.
     pub root: PathBuf,
     /// Bundled personal dashboard directory.
     pub dashboard_dir: Option<PathBuf>,
@@ -20,23 +20,16 @@ pub struct AppState {
 }
 
 fn default_root() -> PathBuf {
-    if let Ok(raw) = std::env::var("OCTOP_HOME") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+    // `FERRIOCTO_HOME` wins; `OCTOP_HOME` stays as a legacy alias.
+    for key in ["FERRIOCTO_HOME", "OCTOP_HOME"] {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
         }
     }
-    let home = std::env::var("HOME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("USERPROFILE")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".octop")
+    octop_core::personal::user_home().join(".ferriocto")
 }
 
 impl AppState {

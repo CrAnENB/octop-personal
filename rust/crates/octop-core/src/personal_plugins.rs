@@ -90,6 +90,7 @@ pub fn builtin_catalog() -> Vec<Value> {
         json!({"slug":"sql-guard","name":"SQL 护栏","description":"在生成 SQL 前检查破坏性语句，给出安全提示与改写建议。","version":"0.9.2","icon":"🛡️","category":"开发","source":"builtin"}),
         json!({"slug":"tone-adapter","name":"语气适配器","description":"按目标读者调整文本语气：正式、简洁、亲和或多语言。","version":"1.1.0","icon":"🎚️","category":"写作","source":"builtin"}),
         json!({"slug":"citation-check","name":"引用核验","description":"提取回答中的引用来源，标记无法验证的断言。","version":"1.0.0","icon":"📚","category":"研究","source":"builtin"}),
+        json!({"slug":"voice-input","name":"语音输入","description":"本地离线语音转文字（faster-whisper），点麦克风说话即可填入输入框，不依赖在线识别。安装后在输入框启用；首次需在本机安装 faster-whisper。","version":"1.0.0","icon":"🎤","category":"效率","source":"builtin"}),
     ]
 }
 

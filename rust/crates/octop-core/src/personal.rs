@@ -28,7 +28,10 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(45);
 
 // ───────────────────────────── paths / state ─────────────────────────────
 
-fn user_home() -> PathBuf {
+/// Current user's home directory: `USERPROFILE` first (Windows), then `HOME`.
+/// Shared with `octop-api` and the home-migration module so every root
+/// resolver agrees on what "home" means.
+pub fn user_home() -> PathBuf {
     std::env::var("USERPROFILE")
         .ok()
         .map(|s| s.trim().to_string())
@@ -43,12 +46,19 @@ fn user_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Root used by the personal edition for its own state (mirrors `OCTOP_HOME`).
+/// Root used by the personal edition for its own state.
+/// `FERRIOCTO_HOME` takes precedence; `OCTOP_HOME` stays as a legacy alias;
+/// otherwise `~/.ferriocto`.
 pub fn personal_root() -> PathBuf {
-    match std::env::var("OCTOP_HOME") {
-        Ok(raw) if !raw.trim().is_empty() => PathBuf::from(raw.trim()),
-        _ => user_home().join(".octop"),
+    for key in ["FERRIOCTO_HOME", "OCTOP_HOME"] {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
     }
+    user_home().join(".ferriocto")
 }
 
 /// Serialises tests that temporarily point `OCTOP_HOME` at a temp directory
@@ -268,6 +278,21 @@ pub fn select_guest() -> Result<Value, String> {
         "guest": true,
         "official_models": false,
     }))
+}
+
+/// Look up one locally signed-in WorkBuddy account by id WITHOUT changing the
+/// global active account. Returns the full object (tokens included) for
+/// backend use only — never serialized to the client. This powers per-chat
+/// account selection: a conversation can send as account X while the global
+/// login stays account Y.
+pub fn account_by_id(id: &str) -> Result<Option<Value>, String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    Ok(load_accounts()?
+        .into_iter()
+        .find(|a| a.get("id").and_then(Value::as_str) == Some(id)))
 }
 
 /// The active account (full object, with tokens). Never returned to the client.
@@ -1401,6 +1426,59 @@ fn frame_deltas(frame: &Value) -> (String, String) {
     (content, reasoning)
 }
 
+/// Accumulate OpenAI-style streamed `tool_calls` fragments into whole calls.
+///
+/// Upstream sends a tool call in pieces: `id`/`function.name` arrive once and
+/// `function.arguments` is split across frames. Every fragment carries an
+/// `index` telling which call it belongs to. Without this merge the aggregated
+/// response has no `tool_calls` at all, so downstream `tool_call_events` finds
+/// nothing and the model appears to stop without calling any tool.
+fn merge_tool_call_deltas(acc: &mut Vec<Value>, frame: &Value) {
+    let Some(parts) = frame
+        .pointer("/choices/0/delta/tool_calls")
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    for part in parts {
+        let idx = part
+            .get("index")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0) as usize;
+        while acc.len() <= idx {
+            acc.push(json!({
+                "id": "",
+                "type": "function",
+                "function": {"name": "", "arguments": ""},
+            }));
+        }
+        let slot = &mut acc[idx];
+        for key in ["id", "type"] {
+            if let Some(v) = part.get(key).and_then(Value::as_str) {
+                if !v.is_empty() {
+                    slot[key] = json!(v);
+                }
+            }
+        }
+        if let Some(function) = part.get("function") {
+            if let Some(name) = function.get("name").and_then(Value::as_str) {
+                if !name.is_empty() {
+                    slot["function"]["name"] = json!(name);
+                }
+            }
+            if let Some(args) = function.get("arguments").and_then(Value::as_str) {
+                let joined = format!(
+                    "{}{}",
+                    slot["function"]["arguments"].as_str().unwrap_or(""),
+                    args
+                );
+                slot["function"]["arguments"] = json!(joined);
+            }
+        }
+    }
+}
+
 /// Error frames that can arrive mid-stream instead of `choices`.
 fn frame_error(frame: &Value) -> Option<String> {
     if frame.get("choices").is_some() || frame.get("content").is_some() || frame.get("answer").is_some() {
@@ -1416,6 +1494,37 @@ fn frame_error(frame: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .unwrap_or("upstream error");
     Some(format!("upstream {code}: {msg}"))
+}
+
+/// Recognize upstream "quota / balance exhausted" errors that the personal UI
+/// must surface as a "continue with credits" prompt instead of a plain toast.
+///
+/// The upstream never exposes a machine-readable "pay with credits" flag — it
+/// only returns these codes/messages. We keep the original text as the prompt
+/// body so the wording matches what the official client shows, and only attach
+/// a stable `QUOTA_EXHAUSTED` code the client can branch on. Everything else
+/// returns `None` and is reported as a generic upstream error (no behaviour
+/// change for ordinary failures).
+pub fn quota_fault(err: &str) -> Option<String> {
+    let lower = err.to_ascii_lowercase();
+    let hit = lower.contains("60004")
+        || lower.contains("upstream http 402")
+        || lower.contains("insufficient_balance")
+        || lower.contains("insufficient_credit")
+        || lower.contains("quota_exceeded")
+        || lower.contains("quota exhausted")
+        || err.contains("余额不足")
+        || err.contains("额度已用")
+        || err.contains("免费额度")
+        || err.contains("积分不足")
+        || err.contains("账户欠费")
+        || err.contains("欠费");
+    if !hit {
+        return None;
+    }
+    // Errors arrive as "upstream <code>: <message>"; keep only the human text.
+    let message = err.split_once(": ").map(|(_, m)| m).unwrap_or(err);
+    Some(message.trim().to_string())
 }
 
 /// One incremental piece delivered while a model answer is streaming.
@@ -1482,6 +1591,8 @@ pub fn official_chat_stream(
 
     let mut content = String::new();
     let mut reasoning = String::new();
+    let mut tool_calls: Vec<Value> = Vec::new();
+    let mut finish_reason = "stop".to_string();
     let mut usage = Value::Null;
     let mut events: i64 = 0;
     for line in BufReader::new(resp.into_reader()).lines() {
@@ -1508,6 +1619,15 @@ pub fn official_chat_stream(
         if let Some(u) = frame.get("usage").filter(|v| !v.is_null()) {
             usage = u.clone();
         }
+        merge_tool_call_deltas(&mut tool_calls, &frame);
+        if let Some(reason) = frame
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+        {
+            if !reason.is_empty() {
+                finish_reason = reason.to_string();
+            }
+        }
         if let Some(err) = frame_error(&frame) {
             if events == 1 {
                 return Err(err);
@@ -1528,6 +1648,10 @@ pub fn official_chat_stream(
             }
         }
     }
+    let mut message = json!({"role": "assistant", "content": content});
+    if !tool_calls.is_empty() {
+        message["tool_calls"] = json!(tool_calls);
+    }
     Ok(json!({
         "ok": true,
         "source": "official",
@@ -1535,8 +1659,8 @@ pub fn official_chat_stream(
         "response": {
             "choices": [{
                 "index": 0,
-                "message": {"role": "assistant", "content": content},
-                "finish_reason": "stop"
+                "message": message,
+                "finish_reason": finish_reason
             }],
             "reasoning_content": reasoning,
             "usage": usage,
@@ -1788,6 +1912,86 @@ pub fn extra_headers_blob(map: &Map<String, Value>) -> Option<String> {
         return None;
     }
     Some(Value::Object(map.clone()).to_string())
+}
+
+#[cfg(test)]
+mod stream_tool_call_tests {
+    use super::*;
+    use crate::personal_agent_mcp::tool_call_events;
+
+    fn calls_from(frames: &[Value]) -> Vec<Value> {
+        let mut calls: Vec<Value> = Vec::new();
+        for frame in frames {
+            merge_tool_call_deltas(&mut calls, frame);
+        }
+        calls
+    }
+
+    #[test]
+    fn streamed_tool_call_fragments_merge_into_complete_calls() {
+        // Upstream streams one tool call as fragments keyed by `index`: id and
+        // name arrive once, arguments are split across several frames.
+        let frames = vec![
+            json!({"choices": [{"delta": {"tool_calls": [{
+                "index": 0, "id": "call_1", "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"city\":"}
+            }]}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{
+                "index": 0, "function": {"arguments": "\"北京\"}"}
+            }]}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{
+                "index": 1, "id": "call_2", "type": "function",
+                "function": {"name": "search", "arguments": "{}"}
+            }]}}]}),
+        ];
+        let calls = calls_from(&frames);
+
+        assert_eq!(calls.len(), 2, "two indices must stay two distinct calls");
+        assert_eq!(calls[0]["id"], "call_1");
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        assert_eq!(calls[0]["function"]["arguments"], "{\"city\":\"北京\"}");
+        assert_eq!(calls[1]["id"], "call_2");
+        assert_eq!(calls[1]["function"]["arguments"], "{}");
+
+        // The whole point: the aggregated response must yield tool_call SSE
+        // events. Before the fix the streamed response had no tool_calls at
+        // all, so this returned an empty vec and the tool never ran.
+        let response = json!({
+            "choices": [{"message": {
+                "role": "assistant", "content": "", "tool_calls": calls
+            }}]
+        });
+        let events = tool_call_events(&response);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["type"], "tool_call");
+        assert_eq!(events[0]["name"], "get_weather");
+        assert_eq!(events[0]["arguments"], "{\"city\":\"北京\"}");
+        assert_eq!(events[1]["name"], "search");
+    }
+
+    #[test]
+    fn streamed_text_frames_do_not_create_phantom_tool_calls() {
+        let calls = calls_from(&[json!({
+            "choices": [{"delta": {
+                "content": "hello", "reasoning_content": "thinking"
+            }}]
+        })]);
+        assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn quota_fault_matches_exhaustion_but_not_generic_errors() {
+        // 60004 = "this model's quota is used up"; official wording kept verbatim.
+        let rate = quota_fault("upstream 60004: 您的使用量已超出频率限制，可切换其他模型继续使用。");
+        assert_eq!(
+            rate.as_deref(),
+            Some("您的使用量已超出频率限制，可切换其他模型继续使用。")
+        );
+        assert!(quota_fault("upstream HTTP 402: payment required").is_some());
+        assert!(quota_fault("upstream insufficient_balance: 账户余额不足").is_some());
+        assert!(quota_fault("upstream 20000: 服务内部错误").is_none());
+        assert!(quota_fault("upstream transport error: connection reset").is_none());
+    }
 }
 
 #[cfg(test)]

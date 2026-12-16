@@ -690,3 +690,23 @@ Dashboard `/` 与 SPA 路由返回 index.html，`/assets/app-entry.*.js` 按 `Ac
 - **安装包**：`dist/OctopDesktop-Personal-Setup-1.15.0-win64.exe`（**137,704,014** 字节，sha256 `f855437e232ff9730c758dbfd18e55c291527539592bec69fc3ea9c1b9f48fdd`）。
 - **验证**：静默安装（隔离目录 `OctopVerify115`，PowerShell 直调）exit=0，`client-version.txt=1.15.0`、shell 三件套齐全；独立 `--user-data-dir` + 隔离 `OCTOP_HOME` 下 `--smoke-test --no-tray` 输出 `SMOKE_OK url=http://127.0.0.1:51265 title="Octop" body=113200 health=200 index=200`。首次 smoke 因残留 Octop 实例争用 Electron 用户数据目录报 cache `ERROR_ACCESS_DENIED(5)`，清理进程并用独立 user-data-dir 后通过，非安装包缺陷。
 - **口径**：1.14.0 历史数字继续冻结（77,878 行、111 passed、489 条子代理、9 域、安装包 137,475,575 字节 / sha256 `8650b5…`）；1.15.0 对应后续一~五新增功能（core 159 + CLI 14 passed），新安装包数字以本批为准。至此版本、代码、文档、安装包全部对齐 1.15.0。
+
+## 1.16.0 对话级账号 / 额度弹窗 / 工具调用修复
+
+- **对话级账号**：会话新增 `accountId`，`buildChatBody` 带 `account_id`；后端加 `account_by_id`（只查不切全局）+ `account_for(&body)`（body 优先、回退全局），覆盖 official_chat / chat / chat_stream / assist / credits?account_id=，token 只在后端按 id 查。UI 在输入区模型按钮旁加"本对话账号"下拉，积分账户小窗每行/创建行可绑定真实账号并显示其真实积分（`total_remaining`），去掉虚拟充值/扣减。此前"按模型绑本机虚拟积分"的口径作废，改为积分以真实账号为准、本机流水只记消耗统计（`docs/model-credit-accounts.md` 已重写口径）。
+- **额度耗尽弹窗**：core 纯函数 `quota_fault()` 识别 60004 / HTTP 402 / insufficient_balance|credit / quota_exceeded 及中文余额/额度/欠费文案，保留官方原文；`spawn_err` → HTTP 402 + `code=QUOTA_EXHAUSTED`，流式 SSE `error` 事件加同 code（第三方 provider 错误仍 `UPSTREAM_ERROR`）。前端识别后弹官方风格确认框（按钮"用积分继续"），确认则用同一请求体 + 同一 pending 消息重发一次（只重试一次），成功由现成 `attach_chat_credit` 记账，失败不记账；不臆造任何上游"用积分"参数，上游仍拒绝则如实显示。
+- **流式工具调用修复**：`official_chat_stream` 原先拼假回复时丢弃 `delta.tool_calls`、`finish_reason` 写死 stop，导致模型要调工具却"话说一半停了也不调工具"。新增 `merge_tool_call_deltas` 按 `index` 拼回 id/name/arguments，透传真实 `finish_reason`，仅在有工具调用时写入 `message.tool_calls`（无工具对话结构不变）；`tool_call_events` 即可正常发出事件。
+- **测试**：新增单测覆盖分片合并、纯文本不产生幽灵调用、`account_id` 绑定换绑、`quota_fault` 命中与不误判；全量 `cargo test -p octop-core -p octop-api -p octop-cli` 全绿（core **163** / api 集成 8 / cli 14，其余 9/10/15）。`tool_patch_toggles_denylist` 曾在一次并行全量中偶发失败（共享文件状态竞争），单独跑与重跑全量均通过，与本次改动无关。前端 `node --check` 通过，新增 DOM 引用完整（历史遗留的 3 个缺失 id 未动）。
+- **版本**：九处功能性版本引用 1.15.0 → 1.16.0（APP_VERSION、`app.js?v`/`app.css?v` 缓存串、about 文案、`build-client.sh` 默认版本、`package.json`、`octop-client.iss` AppVersion、握手 `clientInfo.version`、市场 User-Agent），历史批次注释中的 1.15.0 保持不变。
+- **边界**：1.14.0 / 1.15.0 历史数字继续冻结，本批只追加。额度弹窗的真机触发需账号额度真实用尽，本机不具备该状态，验证以结构化错误单测 + 接口契约为准。
+
+## 1.17.0 品牌重塑 / 专家模块 / 迁移 / 智能体设置 / 人格测试删除
+
+- **品牌**：产品定名 FerriOcto，吉祥物为 Rust 螃蟹 + Octo 章鱼伙伴（官方素材生成图 `ferriocto-mascot.png`）。可见文案、localStorage 键、`~/.octop` → `~/.ferriocto`、导出文件名全量改名；保留外部域名、`OCTOP_HOME` 兼容、crate 名等工程契约。localStorage 键 copy-only 迁移 + 主目录 copy-only 迁移，失败不阻断。shell 层 `resolveFerriOctoHome()` 修复无条件传 `OCTOP_HOME` 导致后端迁移永远跳过的 bug。
+- **专家模块**（1.16.0 起设计落地）：团推荐（团队模板一键安装复用 `POST /teams`、单专家纯前端离线评分不上报上下文）+ 市场六分区（`GET /market/experts` 可选 `section`，前后端 `EXPERT_SECTIONS` 六档一致）。权威设计见 `docs/expert-modules-design.md` 与两份 PRD。
+- **WorkBuddy 迁移**：专家 + MCP 连接器 preview/run 两段式迁移，源只读、逐项失败不阻断、重复执行自动 skipped、凭据（加密/Authorization/token/key/secret）不迁并提示重填；超长提示词（>8000 字）截断且可见标记。新增 `#transfer-modal` 入口与 `personal_workbuddy_transfer.rs`。
+- **智能体设置**：官方 17 项全量迁移，独立窗口 `#agentsettings-window` 从设置功能中心进入；新字段收进 `ferriocto.settings.v1 → agent` 子对象（嵌套合并），云端/原生项置灰 + 本地替代 + 逐字文案。toneStyle 按 asar 实测对齐官方 8 项英文 slug + 中文显示名。权威映射见 `docs/agent-settings-migration-design.md`。QA T1-T7 + 注入项全绿。
+- **侧栏清理**：删除"更多"面板里重复的 `data-view="local"`（本地设置）入口，其四张卡片功能由设置功能中心的 localinfo/wbtransfer/backup/usage 承接；保留记忆/快捷命令/第三方模型/账号管理四项。独立 QA 确认无失效引用。
+- **人格测试删除**（用户要求）：移除功能中心 MBTI 入口、`#mbti-window` 弹窗、前端 `mbtiUI` 全套逻辑与样式、后端 7 条 `/api/personal/mbti/*` 路由 + handlers + `personal_mbti.rs` + 题目/档案 JSON。保留专家模板库"MBTI 16 型"标签页（硬编码 16 型模板，不依赖已删 JSON）与 `.mbti-tag` 团队状态标签。独立 QA 复核删干净、无误伤。
+- **版本与打包**：九处版本引用 1.16.0 → 1.17.0。后端 `cargo build --release` 三 crate 通过；`build-client.sh` 组装客户端（328M）含 1.17.0 / 吉祥物 / 语音脚本 / 新后端 exe；人格测试从打包 UI 清除、智能体设置窗口在位；ISCC 编译 `dist/OctopDesktop-Personal-Setup-1.17.0-win64.exe`（139,320,079 字节）。隔离烟测：独立端口 18765 + 独立数据目录起后端，`/api/personal/status` 正常、MBTI 路由 404；测试数据（含真实账号昵称）已清除。
+- **口径**：1.14.0 / 1.15.0 / 1.16.0 历史数字继续冻结，本节只追加。core 测试 217 passed（较此前 222 减少 5，正是删除的 personal_mbti 自带单测）。

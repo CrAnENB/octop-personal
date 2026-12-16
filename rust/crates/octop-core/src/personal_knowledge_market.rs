@@ -64,7 +64,7 @@ fn fetch_remote(origin: &str) -> Result<Vec<Value>, String> {
     let url = format!("{base}/api/market/knowledge");
     let resp = ureq::get(&url)
         .set("Accept", "application/json")
-        .set("User-Agent", "octop-personal/1.15.0")
+        .set("User-Agent", "octop-personal/1.17.0")
         .timeout(REMOTE_TIMEOUT)
         .call()
         .map_err(|e| match e {

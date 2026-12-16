@@ -15,18 +15,14 @@ fn env_nonempty(name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn home_dir() -> PathBuf {
-    env_nonempty("HOME")
-        .or_else(|| env_nonempty("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
 fn default_root() -> PathBuf {
-    match env_nonempty("OCTOP_HOME") {
-        Some(raw) => PathBuf::from(raw),
-        None => home_dir().join(".octop"),
+    // `FERRIOCTO_HOME` wins; `OCTOP_HOME` stays as a legacy alias.
+    for key in ["FERRIOCTO_HOME", "OCTOP_HOME"] {
+        if let Some(raw) = env_nonempty(key) {
+            return PathBuf::from(raw);
+        }
     }
+    octop_core::personal::user_home().join(".ferriocto")
 }
 
 struct Args {
@@ -123,6 +119,11 @@ async fn main() {
 
 async fn run() -> Result<(), String> {
     let args = parse_args()?;
+    // Best-effort: an old `~/.octop` is copied into `~/.ferriocto` before any
+    // root/config/database resolution. Failure must never block startup.
+    if let Err(e) = octop_core::personal_home_migration::migrate_legacy_home() {
+        eprintln!("octop-api: legacy home migration skipped: {e}");
+    }
     let root = default_root();
     let config_path = args
         .config
