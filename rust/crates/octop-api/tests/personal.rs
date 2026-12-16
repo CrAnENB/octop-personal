@@ -835,8 +835,27 @@ async fn official_channel_block_switch_refuses_cloud_models() {
     assert_eq!(resp["error"]["code"], "OFFICIAL_CHANNEL_BLOCKED");
 }
 
+/// Minimal base64 decoder for assertions (the API crate has no base64 dep).
+fn b64_decode(s: &str) -> Vec<u8> {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    for b in s.bytes() {
+        if b == b'=' { break; }
+        let Some(v) = T.iter().position(|&c| c == b) else { panic!("bad base64 char") };
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    out
+}
+
 #[tokio::test]
-async fn image_guard_blocks_jpeg_and_suppresses_tools_for_the_round() {
+async fn image_guard_drops_broken_image_and_suppresses_tools_for_the_round() {
     let _home = home_lock();
     let root = temp_root("image-guard");
     std::env::set_var("OCTOP_HOME", &root);
@@ -856,6 +875,7 @@ async fn image_guard_blocks_jpeg_and_suppresses_tools_for_the_round() {
     .await;
     assert_eq!(st, StatusCode::CREATED, "{body}");
 
+    // Truncated JPEG: decoders reject it, so the round counts as intercepted.
     let (st, resp) = send(
         &app,
         req(
@@ -891,4 +911,94 @@ async fn image_guard_blocks_jpeg_and_suppresses_tools_for_the_round() {
         .unwrap()["content"]
         .clone();
     assert!(content.is_string(), "blocked image must not become an image block: {content}");
+}
+
+#[tokio::test]
+async fn image_guard_sanitizes_real_jpeg_and_keeps_tools() {
+    let _home = home_lock();
+    let root = temp_root("image-guard-clean");
+    std::env::set_var("OCTOP_HOME", &root);
+    let app = tool_injection_app(&root);
+    let (base, captured, _mock) = mock_openai_capture();
+    let (st, body) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/providers",
+            Some(json!({
+                "name": "mock", "kind": "openai", "base_url": base,
+                "api_key": "sk-mock", "models": ["mock-model"],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+
+    // A real JPEG with a trailing payload: it must be decoded, rebuilt from
+    // pixels, injected as an image block, and the round keeps its tools.
+    let mut raw = Vec::new();
+    let rgb: Vec<u8> = (0..8 * 8 * 3).map(|i| (i * 5 % 251) as u8).collect();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut raw, 95)
+        .encode(&rgb, 8, 8, image::ExtendedColorType::Rgb8)
+        .expect("jpeg encode");
+    raw.extend_from_slice(b"TRAILING-PAYLOAD-AFTER-EOI");
+    let data_url = format!(
+        "data:image/jpeg;base64,{}",
+        {
+            const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut s = String::new();
+            for chunk in raw.chunks(3) {
+                let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+                let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+                s.push(T[(n >> 18) as usize & 63] as char);
+                s.push(T[(n >> 12) as usize & 63] as char);
+                s.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+                s.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+            }
+            s
+        }
+    );
+
+    let (st, resp) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/chat",
+            Some(json!({
+                "model": "mock/mock-model",
+                "supports_images": true,
+                "images": [{"data_url": data_url}],
+                "messages": [{"role": "user", "content": "look"}],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+
+    let caps = captured.lock().unwrap();
+    let forwarded = caps
+        .iter()
+        .rev()
+        .find(|v| v.get("messages").is_some())
+        .expect("captured chat body");
+    assert!(forwarded.get("tools").is_some(), "sanitized image must keep tools");
+    let content = &forwarded["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .last()
+        .unwrap()["content"];
+    let url = content
+        .as_array()
+        .expect("content array")
+        .iter()
+        .find_map(|b| b["image_url"]["url"].as_str())
+        .expect("image_url block");
+    assert!(url.starts_with("data:image/jpeg;base64,"));
+    let clean = b64_decode(url.split_once(',').unwrap().1);
+    assert!(
+        !clean.windows(5).any(|w| w == b"TRAIL"),
+        "trailing payload must be stripped from the forwarded image"
+    );
 }

@@ -13,7 +13,7 @@
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: data:; connect-src 'self'; object-src 'none'; frame-src 'self'; base-uri 'self'; form-action 'self'" />
     <title>FerriOcto</title>
     <link rel="icon" type="image/svg+xml" href="/assets/img/favico.svg" />
-    <link rel="stylesheet" href="/assets/app.css?v=1.17.0" />
+    <link rel="stylesheet" href="/assets/app.css?v=1.19.0" />
   </head>
   <body>
     <!-- 图标库（线性风格，沿用 FerriOcto 的图标气质） -->
@@ -25,6 +25,7 @@
       <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 2v6M15 2v6M6 8h12v3a6 6 0 0 1-12 0zM12 17v5"/></symbol>
       <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.07 0l2.83-2.83a5 5 0 0 0-7.07-7.07L11 5"/><path d="M14 11a5 5 0 0 0-7.07 0L4.1 13.83a5 5 0 0 0 7.07 7.07L13 19"/></symbol>
       <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 6h8M16 6h4M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="14" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 2l8 3v6c0 5-3.4 9.2-8 11-4.6-1.8-8-6-8-11V5l8-3z"/><path d="M9 12l2 2 4-4"/></symbol>
       <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
       <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></symbol>
       <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></symbol>
@@ -158,6 +159,7 @@
             <button class="icon-btn top-only-chat" id="export-chat-btn" title="导出当前会话为 Markdown"><svg class="ic"><use href="#i-download"/></svg></button>
             <button class="icon-btn top-only-chat" id="share-chat-btn" title="分享当前会话"><svg class="ic"><use href="#i-share"/></svg></button>
             <button class="icon-btn" id="theme-btn" title="切换主题"><svg class="ic"><use href="#i-sun"/></svg></button>
+            <button class="security-badge level-default" id="security-badge" type="button" title="当前安全等级：默认权限。点击打开安全设置"><svg class="ic"><use href="#i-shield"/></svg><span id="security-badge-text">默认权限</span></button>
             <button class="icon-btn" id="settings-btn" title="设置 (Ctrl+,)"><svg class="ic"><use href="#i-settings"/></svg></button>
           </div>
         </header>
@@ -199,12 +201,10 @@
                   <span id="ctx-pct">0%</span>
                 </button>
                 <span class="char-count" id="char-count"></span>
-                <select class="assist-kind" id="assist-kind" title="AI 文本处理类型">
-                  <option value="chat.prompt">润色提示词</option>
-                  <option value="continue">续写</option>
-                  <option value="rewrite">改写</option>
-                  <option value="summary">摘要</option>
-                </select>
+                <button class="pill-btn assist-pill" id="assist-btn" type="button" title="AI 文本处理类型">
+                  <span id="assist-btn-label">润色提示词</span>
+                  <svg class="ic chev"><use href="#i-chev-down"/></svg>
+                </button>
                 <button class="icon-btn" id="polish-btn" type="button" title="AI 文本处理（增强）：润色 / 续写 / 改写 / 摘要"><svg class="ic"><use href="#i-wand"/></svg></button>
                 <button class="btn ghost small" id="stop-btn" type="button" hidden><svg class="ic"><use href="#i-stop"/></svg>停止</button>
                 <button class="send-btn" id="send-btn" type="button" title="发送"><svg class="ic"><use href="#i-send"/></svg></button>
@@ -257,6 +257,7 @@
               </div>
               <div class="row">
                 <button class="btn primary" id="provider-add-btn">添加</button>
+                <button class="btn ghost" id="p-fetch-models" type="button">获取模型</button>
                 <button class="btn ghost" id="provider-cancel-btn" hidden>取消编辑</button>
                 <span class="hint inline" id="provider-edit-hint" hidden>正在编辑：API Key 留空表示保持原值</span>
               </div>
@@ -763,9 +764,20 @@
       </div>
     </div>
 
+    <!-- AI 文本处理类型弹层 -->
+    <div class="popover" id="assist-popover" hidden>
+      <div class="popover-list" id="assist-list"></div>
+      <div class="popover-foot">
+        <button class="link-btn" id="assist-popover-close">关闭</button>
+      </div>
+    </div>
+
     <!-- 思考模式 / 思考强度弹层 -->
-    <div class="popover popover-plain" id="reasoning-popover" hidden>
-      <div id="reasoning-panel" class="reasoning-panel"></div>
+    <div class="popover" id="reasoning-popover" hidden>
+      <div class="popover-list" id="reasoning-panel"></div>
+      <div class="popover-foot">
+        <button class="link-btn" id="reasoning-popover-close">关闭</button>
+      </div>
     </div>
 
     <!-- 上下文使用弹层 -->
@@ -826,6 +838,7 @@
               <button class="feature-item" type="button" data-feature="agentfiles"><svg class="ic"><use href="#i-file"/></svg><span>专家文件与工具</span><small>记忆 / 画像 / 心跳 / 工具开关</small></button>
               <button class="feature-item" type="button" data-feature="workspace"><svg class="ic"><use href="#i-file"/></svg><span>专家工作区</span><small>文件树 / Git / 检查点回退</small></button>
               <button class="feature-item" type="button" data-feature="integrations"><svg class="ic"><use href="#i-plug"/></svg><span>外部集成</span><small>语音 / 生图 / 通道 / 护栏 / 可观测</small></button>
+              <button class="feature-item" type="button" data-feature="security"><svg class="ic"><use href="#i-shield"/></svg><span>安全设置</span><small id="security-feature-sub">安全等级：默认权限</small></button>
               <button class="feature-item" type="button" data-feature="plugins"><svg class="ic"><use href="#i-package"/></svg><span>插件市场</span><small>安装 / 启停 / 每专家插件开关</small></button>
               <button class="feature-item" type="button" data-feature="skillpkgs"><svg class="ic"><use href="#i-wand"/></svg><span>技能包</span><small>分组 / kind 分类 / 按专家挂载</small></button>
               <button class="feature-item" type="button" data-feature="expertbind"><svg class="ic"><use href="#i-link"/></svg><span>专家绑定</span><small>模型 / 通道 / 任务 / 技能包覆写</small></button>
@@ -895,7 +908,7 @@
           <div id="set-data-group-slot" hidden></div>
           <div class="setting-group">
             <div class="setting-title">关于</div>
-            <p class="hint" id="about-text">FerriOcto 个人版 1.17.0 · 本机回环服务</p>
+            <p class="hint" id="about-text">FerriOcto 个人版 1.19.0 · 本机回环服务</p>
             <div class="row" id="about-update-row">
               <button class="btn ghost small" id="about-check-update" type="button">检查更新</button>
               <span class="hint inline" id="about-update-status">启动时与每 6 小时自动检查</span>
@@ -1322,6 +1335,49 @@
       </div>
     </div>
 
+    <!-- 独立安全设置：三档安全等级 + 命令护栏 + 工具开关入口 -->
+    <div class="modal-mask" id="security-window" hidden>
+      <div class="modal squircle wide" role="dialog" aria-modal="true" aria-label="安全设置">
+        <div class="modal-head"><h2>安全设置</h2><button class="icon-btn" data-sq-close title="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+        <div class="modal-body window-body adv-body">
+          <p class="hint">安全等级决定模型执行额外操作（工具调用、命令执行、文件读写）时的授权策略。切换后立即生效并保存在本机。密钥与等级配置仅存本机。</p>
+          <div class="security-current">
+            <span class="hint">当前安全等级</span>
+            <span class="security-badge level-default" id="sec-current-badge">默认权限</span>
+          </div>
+          <div class="setting-title">选择安全等级</div>
+          <div class="security-level-cards" id="sec-level-cards" role="radiogroup" aria-label="安全等级">
+            <button type="button" class="security-level-card" data-sec-level="chat_only" aria-pressed="false">
+              <span class="slc-head"><svg class="ic"><use href="#i-chat"/></svg><span class="slc-title">仅对话</span></span>
+              <span class="slc-desc">只进行对话，不执行任何工具、命令或文件操作。最安全，适合只聊天。</span>
+            </button>
+            <button type="button" class="security-level-card" data-sec-level="default" aria-pressed="false">
+              <span class="slc-head"><svg class="ic"><use href="#i-shield"/></svg><span class="slc-title">默认权限</span></span>
+              <span class="slc-desc">默认权限，部分敏感请求会先向你请求批准后再执行。推荐使用。</span>
+            </button>
+            <button type="button" class="security-level-card" data-sec-level="full_access" aria-pressed="false">
+              <span class="slc-head"><svg class="ic"><use href="#i-key"/></svg><span class="slc-title">完全权限</span></span>
+              <span class="slc-desc">完全权限，免逐项批准，自动执行所有操作。仅在可信环境使用。</span>
+            </button>
+          </div>
+          <div class="af-section">
+            <div class="setting-title">命令护栏</div>
+            <p class="hint">配置需要审批的操作与命令黑名单。此处与「外部集成 → 命令护栏」为同一份配置。</p>
+            <div class="ca-toolbar"><button class="btn ghost small" id="sec-guard-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>加载配置</button><button class="btn primary small" id="sec-guard-save" type="button">保存配置</button></div>
+            <div id="sec-guard-config" class="int-config"></div>
+            <div class="ca-toolbar"><input class="input" id="sec-cmd" placeholder="输入命令检查是否被拒绝" /><button class="btn ghost small" id="sec-check-cmd" type="button">检查命令</button></div>
+            <pre id="sec-cmd-out" class="hint"></pre>
+          </div>
+          <div class="af-section">
+            <div class="setting-title">工具权限</div>
+            <p class="hint">各类内置工具的启停与可用性在「智能体设置 → 智能体工具管控」与「专家文件与工具 → 内置工具开关」中配置，两处为同一份配置。</p>
+          </div>
+          <p class="hint inline" id="sec-msg"></p>
+        </div>
+        <div class="modal-foot"><button class="btn ghost" type="button" data-sec-goto="integrations">前往外部集成完整配置</button><button class="btn primary" data-sq-close type="button">完成</button></div>
+      </div>
+    </div>
+
     <!-- 1.14.0 专家体系进阶：子代理 / 团队 / 专家文件 -->
 
     <div class="modal-mask" id="subagents-window" hidden>
@@ -1593,7 +1649,25 @@
       </div>
     </div>
 
+    <!-- 向用户提问（ask_user_question）澄清弹窗：选项 + 自定义答复 -->
+    <div class="modal-mask" id="ask-modal" hidden>
+      <div class="modal small" role="dialog" aria-modal="true" aria-label="请澄清">
+        <div class="modal-head">
+          <h2>请澄清</h2>
+          <button class="icon-btn" id="ask-close" title="关闭"><svg class="ic"><use href="#i-x"/></svg></button>
+        </div>
+        <div class="modal-body">
+          <div class="ask-questions" id="ask-questions"></div>
+        </div>
+        <div class="modal-foot">
+          <span class="ask-foot-hint" id="ask-hint">选择选项或直接输入回答</span>
+          <button class="btn ghost" id="ask-cancel">取消</button>
+          <button class="btn primary" id="ask-submit">提交回答</button>
+        </div>
+      </div>
+    </div>
+
     <div id="toast" class="toast"></div>
-    <script src="/assets/app.js?v=1.17.0"></script>
+    <script src="/assets/app.js?v=1.19.0"></script>
   </body>
 </html>

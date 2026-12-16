@@ -69,6 +69,7 @@ const state = {
   reasoning: {},
   reasoningPanelModel: "",
   modelInfoValue: "",
+  assistKind: "chat.prompt",
   polishing: false,
   skills: [],
   skillEdit: null,
@@ -469,6 +470,7 @@ function showView(view) {
   if (view !== "chat") {
     if ($("model-popover")) closeModelPopover();
     if ($("reasoning-popover")) closeReasoningPopover();
+    if ($("assist-popover")) closeAssistPopover();
     if ($("ctx-popover")) closeCtxPopover();
     if ($("model-info-popover")) closeModelInfoPopover();
   }
@@ -1109,6 +1111,13 @@ function positionPopoverAbove(pop, anchor, width) {
   pop.style.maxHeight = Math.max(220, Math.min(460, rect.top - 24)) + "px";
 }
 
+/* 思考弹层与模型选择弹层同款结构：分组标题 + .model-option 行 + 右侧选中勾。 */
+function reasoningOptionHtml(attrs, label, raw, sub, selected) {
+  return `<button type="button" class="model-option ${selected ? "selected" : ""}" ${attrs}>
+      <span class="m-text"><span class="m-name">${label}${raw ? ` <span class="effort-raw">${esc(raw)}</span>` : ""}</span>${sub ? `<span class="m-sub">${esc(sub)}</span>` : ""}</span>
+      ${selected ? '<span class="m-check"><svg class="ic"><use href="#i-check"/></svg></span>' : ""}
+    </button>`;
+}
 function renderReasoningPanel() {
   const box = $("reasoning-panel");
   if (!box) return;
@@ -1120,33 +1129,25 @@ function renderReasoningPanel() {
     return;
   }
   const cap = rs.cap;
-  let html = `<div class="reasoning-head">
-      ${modelIconImg(entry.icon, "model-ic lg")}
-      <div class="reasoning-head-text">
-        <strong>${esc(entry.label)}</strong>
-        <span class="hint">${esc(entry.providerName || entry.group || "")}</span>
-      </div>
-    </div>`;
+  let html = `<div class="model-group-title">${esc(entry.label)}${entry.providerName || entry.group ? ` · ${esc(entry.providerName || entry.group)}` : ""}</div>`;
   if (cap.statusOnly) {
-    html += `<div class="reasoning-always">
-        <svg class="ic"><use href="#i-brain"/></svg><span>始终推理</span>
-        <span class="check"><svg class="ic"><use href="#i-check"/></svg></span>
-      </div>
-      <p class="reasoning-hint">该模型固定开启深度思考，无法关闭。</p>`;
+    html += reasoningOptionHtml("data-reasoning-always", "始终推理", "", "该模型固定开启深度思考，无法关闭", true);
     setHtml(box, html);
     return;
   }
   const modes = cap.toggle ? ["auto", "enabled", "disabled"] : ["auto", "enabled"];
-  html += `<div class="reasoning-section-label">思考模式</div>`;
-  html += modes.map((m) => `<button type="button" class="reasoning-choice ${rs.mode === m ? "active" : ""}" data-reasoning-mode="${m}">
-      <span>${MODE_LABELS[m]}${m === "auto" ? '<span class="effort-raw">（由模型决定）</span>' : ""}</span>
-      ${rs.mode === m ? '<span class="check"><svg class="ic"><use href="#i-check"/></svg></span>' : ""}
-    </button>`).join("");
+  html += modes.map((m) => reasoningOptionHtml(
+    `data-reasoning-mode="${m}"`,
+    MODE_LABELS[m],
+    m === "auto" ? "（由模型决定）" : "",
+    m === "auto" ? "由模型根据问题自行决定是否思考" : (m === "enabled" ? "本轮开启思考" : "本轮关闭思考"),
+    rs.mode === m,
+  )).join("");
   if (cap.efforts.length) {
-    html += `<div class="reasoning-divider"></div><div class="reasoning-section-label">思考强度档位（低 / 中 / 高）</div>`;
+    html += `<div class="model-group-title">思考强度档位</div>`;
     html += tierChoiceHtml(entry, rs);
+    html += `<div class="model-empty">思考强度越高回答越深入，耗时与 token 消耗也越高；选择强度会自动开启思考。档位仅取自模型出厂配置，选择后立即保存并生效。</div>`;
   }
-  html += `<p class="reasoning-hint">思考强度越高回答越深入，耗时与 token 消耗也越高；选择强度会自动开启思考。档位仅取自模型出厂配置，选择后立即保存并生效。</p>`;
   setHtml(box, html);
 }
 function openReasoningPopover(anchorEl, modelValue) {
@@ -1154,15 +1155,60 @@ function openReasoningPopover(anchorEl, modelValue) {
   const anchor = anchorEl || $("reasoning-btn");
   state.reasoningPanelModel = modelValue || state.model;
   if ($("model-popover")) closeModelPopover();
+  if ($("assist-popover")) closeAssistPopover();
   if ($("ctx-popover")) closeCtxPopover();
   if ($("model-info-popover")) closeModelInfoPopover();
   renderReasoningPanel();
   pop.hidden = false;
-  positionPopoverAbove(pop, anchor, 300);
+  positionPopoverAbove(pop, anchor, 320);
 }
 function closeReasoningPopover() {
   $("reasoning-popover").hidden = true;
   state.reasoningPanelModel = "";
+}
+
+/* ==========================================================================
+   AI 文本处理类型（润色 / 续写 / 改写 / 摘要）弹层 —— 与模型弹层同款结构
+   ========================================================================== */
+const ASSIST_KINDS = [
+  { value: "chat.prompt", label: "润色提示词", desc: "把草稿改写成更清晰、更完整的提示词" },
+  { value: "continue", label: "续写", desc: "接着已写的内容往后补全" },
+  { value: "rewrite", label: "改写", desc: "换个说法重写，意思不变" },
+  { value: "summary", label: "摘要", desc: "压缩成要点摘要" },
+];
+function renderAssistList() {
+  const box = $("assist-list");
+  if (!box) return;
+  const html = `<div class="model-group-title">AI 文本处理</div>` + ASSIST_KINDS.map((k) => `<button type="button" class="model-option ${state.assistKind === k.value ? "selected" : ""}" data-assist-kind="${esc(k.value)}">
+      <span class="m-text"><span class="m-name">${esc(k.label)}</span><span class="m-sub">${esc(k.desc)}</span></span>
+      ${state.assistKind === k.value ? '<span class="m-check"><svg class="ic"><use href="#i-check"/></svg></span>' : ""}
+    </button>`).join("");
+  setHtml(box, html);
+}
+function updateAssistUI() {
+  const label = $("assist-btn-label");
+  const k = ASSIST_KINDS.find((x) => x.value === state.assistKind) || ASSIST_KINDS[0];
+  if (label) label.textContent = k.label;
+  const btn = $("assist-btn");
+  if (btn) btn.title = "AI 文本处理类型：" + k.label;
+}
+function openAssistPopover() {
+  const pop = $("assist-popover");
+  if ($("model-popover")) closeModelPopover();
+  if ($("reasoning-popover")) closeReasoningPopover();
+  if ($("ctx-popover")) closeCtxPopover();
+  if ($("model-info-popover")) closeModelInfoPopover();
+  renderAssistList();
+  pop.hidden = false;
+  positionPopoverAbove(pop, $("assist-btn"), 340);
+}
+function closeAssistPopover() { $("assist-popover").hidden = true; }
+function selectAssistKind(value) {
+  const k = ASSIST_KINDS.find((x) => x.value === value);
+  if (!k) return;
+  state.assistKind = k.value;
+  updateAssistUI();
+  closeAssistPopover();
 }
 
 /* ==========================================================================
@@ -1245,6 +1291,7 @@ function positionModelInfoPopover(x, y) {
 
 function openModelInfoPopover(value, x, y) {
   if ($("reasoning-popover")) closeReasoningPopover();
+  if ($("assist-popover")) closeAssistPopover();
   if ($("ctx-popover")) closeCtxPopover();
   state.modelInfoValue = value;
   renderModelInfoPanel();
@@ -1396,6 +1443,7 @@ function openCtxPopover() {
   const pop = $("ctx-popover");
   if ($("model-popover")) closeModelPopover();
   if ($("reasoning-popover")) closeReasoningPopover();
+  if ($("assist-popover")) closeAssistPopover();
   if ($("model-info-popover")) closeModelInfoPopover();
   renderCtxPanel();
   pop.hidden = false;
@@ -2292,8 +2340,7 @@ async function polishPrompt() {
   if (!draft) { toast("请先输入提示词"); return; }
   const model = state.model || currentSession().model;
   if (!model) { toast("请先选择模型"); openModelPopover(); return; }
-  const kindSel = $("assist-kind");
-  const kind = kindSel ? kindSel.value || "chat.prompt" : "chat.prompt";
+  const kind = state.assistKind || "chat.prompt";
   const kindLabel = { "chat.prompt": "提示词已增强", "continue": "续写完成", "rewrite": "改写完成", "summary": "摘要完成" }[kind] || "处理完成";
   state.polishing = true;
   updateComposerState();
@@ -2616,10 +2663,13 @@ function tierChoices(entry) {
   });
 }
 function tierChoiceHtml(entry, rs) {
-  return tierChoices(entry).map((t) => `<button type="button" class="reasoning-choice ${rs.effort === t.effort ? "active" : ""}" data-reasoning-effort="${esc(t.effort)}" data-tier="${esc(t.tier)}">
-      <span>${esc(t.label)}${t.tierLabel ? ` <span class="tier-pill">${esc(t.tierLabel)}</span>` : ""} <span class="effort-raw">${esc(t.effort)}</span></span>
-      ${rs.effort === t.effort ? '<span class="check"><svg class="ic"><use href="#i-check"/></svg></span>' : ""}
-    </button>`).join("");
+  return tierChoices(entry).map((t) => reasoningOptionHtml(
+    `data-reasoning-effort="${esc(t.effort)}" data-tier="${esc(t.tier)}"`,
+    esc(t.label) + (t.tierLabel ? ` <span class="tier-pill">${esc(t.tierLabel)}</span>` : ""),
+    t.effort,
+    "",
+    rs.effort === t.effort,
+  )).join("");
 }
 
 /** Secondary line for a model option: duplicate-id disambiguation plus the
@@ -2708,6 +2758,7 @@ function openModelPopover() {
   const pop = $("model-popover");
   const btn = $("model-btn");
   if ($("reasoning-popover")) closeReasoningPopover();
+  if ($("assist-popover")) closeAssistPopover();
   if ($("ctx-popover")) closeCtxPopover();
   if ($("model-info-popover")) closeModelInfoPopover();
   const rect = btn.getBoundingClientRect();
@@ -3123,6 +3174,7 @@ function positionCreditsPopover() {
 function openCreditsPopover() {
   if ($("model-popover") && !$("model-popover").hidden) closeModelPopover();
   if ($("reasoning-popover") && !$("reasoning-popover").hidden) closeReasoningPopover();
+  if ($("assist-popover") && !$("assist-popover").hidden) closeAssistPopover();
   if ($("ctx-popover") && !$("ctx-popover").hidden) closeCtxPopover();
   const pop = $("credits-popover");
   $("credits-account").textContent = creditsAccountText();
@@ -5043,6 +5095,7 @@ function renderExpertPopover() {
 function openExpertPopover() {
   if ($("model-popover")) closeModelPopover();
   if ($("reasoning-popover")) closeReasoningPopover();
+  if ($("assist-popover")) closeAssistPopover();
   if ($("ctx-popover")) closeCtxPopover();
   const pop = $("expert-popover");
   positionPopoverAbove(pop, $("expert-btn"), 360);
@@ -7081,6 +7134,18 @@ function bindEvents() {
     const effBtn = e.target.closest("[data-reasoning-effort]");
     if (effBtn) { e.stopPropagation(); applyReasoningEffort(value, effBtn.dataset.reasoningEffort); }
   });
+  $("reasoning-popover-close").addEventListener("click", closeReasoningPopover);
+
+  // AI 文本处理类型（润色 / 续写 / 改写 / 摘要）
+  $("assist-btn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    if ($("assist-popover").hidden) openAssistPopover(); else closeAssistPopover();
+  });
+  $("assist-list").addEventListener("click", (e) => {
+    const opt = e.target.closest("[data-assist-kind]");
+    if (opt) selectAssistKind(opt.dataset.assistKind);
+  });
+  $("assist-popover-close").addEventListener("click", closeAssistPopover);
 
   // 上下文占用
   $("ctx-btn").addEventListener("click", (e) => {
@@ -7119,6 +7184,9 @@ function bindEvents() {
       : !!(e.target.closest && e.target.closest("#" + id)));
     if (!$("reasoning-popover").hidden && !inPop("reasoning-popover") && !e.target.closest("#reasoning-btn") && !e.target.closest("[data-reasoning-for]")) {
       closeReasoningPopover();
+    }
+    if (!$("assist-popover").hidden && !inPop("assist-popover") && !e.target.closest("#assist-btn")) {
+      closeAssistPopover();
     }
     if (!$("ctx-popover").hidden && !inPop("ctx-popover") && !e.target.closest("#ctx-btn")) {
       closeCtxPopover();
@@ -7624,6 +7692,7 @@ function bindEvents() {
       if (!$("credits-popover").hidden) { closeCreditsPopover(); return; }
       if ($("model-info-popover") && !$("model-info-popover").hidden) { closeModelInfoPopover(); return; }
       if (!$("reasoning-popover").hidden) { closeReasoningPopover(); return; }
+      if (!$("assist-popover").hidden) { closeAssistPopover(); return; }
       if (!$("ctx-popover").hidden) { closeCtxPopover(); return; }
       if (!$("model-popover").hidden) { closeModelPopover(); return; }
       if (sending) { stopStreaming(); return; }
@@ -7679,6 +7748,7 @@ function migrateLocalStorageKeys() {
   applyTheme();
   setCollapsed(state.settings.sidebarCollapsed);
   updateHint();
+  updateAssistUI();
   bindEvents();
   loadSlashCommands();
   loadExperts();

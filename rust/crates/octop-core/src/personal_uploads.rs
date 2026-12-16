@@ -252,7 +252,12 @@ pub fn include_images(body: &mut Value, supports_images: bool, enforce_guard: bo
                     skipped += 1;
                     guard_notes.push(format!("{mime}：{reason}，已拦截"));
                 }
-                GuardVerdict::Invalid { .. } => { skipped += 1; }
+                GuardVerdict::Invalid { reason } => {
+                    // Undecodable image: drop it and surface the drop so the
+                    // round is still treated as "image intercepted" (no tools).
+                    skipped += 1;
+                    guard_notes.push(format!("图片无法解码（{reason}），已丢弃"));
+                }
             }
             continue;
         }
@@ -373,7 +378,7 @@ mod tests {
     }
 
     #[test]
-    fn inject_images_guard_sanitizes_png_and_blocks_uncleanable() {
+    fn inject_images_guard_sanitizes_jpeg_and_drops_broken() {
         // tiny_png() is a truncated PNG (header only) — guard treats it as invalid.
         let mut broken = json!({
             "model": "m",
@@ -383,15 +388,37 @@ mod tests {
         let r = inject_images(&mut broken, true).expect("guard");
         assert_eq!(r.get("injected").and_then(Value::as_u64), Some(0));
         assert_eq!(r.get("skipped").and_then(Value::as_u64), Some(1));
+        assert_eq!(r.get("degraded").and_then(Value::as_bool), Some(true));
+        assert!(r.get("reason").and_then(Value::as_str).unwrap_or("").contains("无法解码"));
+        assert!(broken["messages"][0]["content"].is_string());
 
+        // A real JPEG with trailing bytes is decoded, rebuilt from pixels and
+        // injected as an image_url block; the trailing payload is gone.
+        let mut raw = Vec::new();
+        let rgb: Vec<u8> = (0..8 * 8 * 3).map(|i| (i * 5 % 251) as u8).collect();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut raw, 95)
+            .encode(&rgb, 8, 8, image::ExtendedColorType::Rgb8)
+            .expect("jpeg");
+        raw.extend_from_slice(b"TRAILING-PAYLOAD");
+        let data_url = format!(
+            "data:image/jpeg;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&raw)
+        );
         let mut jpeg = json!({
             "model": "m",
-            "images": [{"data_url": "data:image/jpeg;base64,/9j/4AAQ"}],
+            "images": [{"data_url": data_url}],
             "messages": [{"role": "user", "content": "look"}]
         });
         let r = inject_images(&mut jpeg, true).expect("guard");
-        assert_eq!(r.get("degraded").and_then(Value::as_bool), Some(true));
-        assert!(r.get("reason").and_then(Value::as_str).unwrap_or("").contains("jpeg"));
-        assert!(jpeg["messages"][0]["content"].is_string());
+        assert_eq!(r.get("injected").and_then(Value::as_u64), Some(1));
+        assert_eq!(r.get("guarded").and_then(Value::as_u64), Some(1));
+        let url = jpeg["messages"][0]["content"][1]["image_url"]["url"]
+            .as_str()
+            .expect("image_url");
+        assert!(url.starts_with("data:image/jpeg;base64,"));
+        let clean = base64::engine::general_purpose::STANDARD
+            .decode(url.split_once(',').expect("comma").1)
+            .expect("clean base64");
+        assert!(!clean.windows(5).any(|w| w == b"TRAIL"), "trailing payload must be stripped");
     }
 }
