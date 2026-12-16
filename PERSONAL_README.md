@@ -18,7 +18,7 @@
 | `rust/desktop-client` | Electron 外壳 + `personal-ui`（纯静态前端） |
 | `rust/installer` | Inno Setup 打包脚本 |
 | `docs` | 移植计划、迁移状态、安全审查与性能对比报告 |
-| `dist/OctopDesktop-Personal-Setup-1.18.0-win64.exe` | 1.18.0 Windows x64 安装包 |
+| `dist/OctopDesktop-Personal-Setup-1.19.0-win64.exe` | 1.19.0 Windows x64 安装包 |
 
 ## 构建
 
