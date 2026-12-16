@@ -71,6 +71,8 @@ const state = {
   modelInfoValue: "",
   assistKind: "chat.prompt",
   polishing: false,
+  compacting: false,
+  compressNotice: "",
   skills: [],
   skillEdit: null,
   skillImporting: false,
@@ -126,7 +128,7 @@ const SETTINGS_KEY = "ferriocto.settings.v1";
    agent 子对象，不新增 localStorage 键。seeded 为个性化播种一次性标记。 */
 const DEFAULT_AGENT = {
   teamsEnabled: true,          // #1 个人版适配：默认启用本地团队（R3）
-  economyMode: true,           // #2 正值；官方 cb-max-mode-enabled 存反值
+  economyMode: true,           // #2 正值：默认开启，上下文占用达到阈值时自动压缩，降低后续请求开销
   localSearchEnabled: true,    // #3 替代：本地知识库检索
   localSkillsMemory: true,     // #7
   localMemoryEnabled: false,   // #8 严格对齐官方默认关
@@ -147,6 +149,8 @@ const DEFAULT_SETTINGS = {
   themePack: "default",
   navMoreOpen: false,
   agent: { ...DEFAULT_AGENT },
+  /** 上下文自动压缩阈值（占模型窗口的百分比）；用户可在输入框弹层里调整。 */
+  compressThreshold: 70,
 };
 
 function loadSettings() {
@@ -472,6 +476,7 @@ function showView(view) {
     if ($("reasoning-popover")) closeReasoningPopover();
     if ($("assist-popover")) closeAssistPopover();
     if ($("ctx-popover")) closeCtxPopover();
+    if ($("chat-account-popover")) closeChatAccountPopover();
     if ($("model-info-popover")) closeModelInfoPopover();
   }
   if (view === "providers") { loadModels(); }
@@ -515,6 +520,8 @@ function newSession() {
     // Which WorkBuddy account this conversation spends credits from. Empty
     // means "follow the global login". Never a token — just an account id.
     accountId: "",
+    // 上下文压缩：更早的对话被压成摘要后存这里；compactDone 为已压缩（不再发送）的消息条数。
+    compact: null,
   };
 }
 
@@ -535,6 +542,7 @@ function normalizeMessage(m) {
       .slice(0, 16);
   }
   if (m.feedback === "up" || m.feedback === "down") out.feedback = m.feedback;
+  if (m.compacted) out.compacted = true;
   if (Array.isArray(m.files) && m.files.length) {
     out.files = m.files
       .filter((f) => f && (typeof f.text === "string" || (f.kind === "image" && typeof f.data_url === "string")))
@@ -558,6 +566,14 @@ function normalizeSession(s) {
     pinned: s.pinned === true,
     expertId: typeof s.expertId === "string" ? s.expertId : "",
     accountId: typeof s.accountId === "string" && s.accountId !== "guest" ? s.accountId : "",
+    compact: s.compact && typeof s.compact === "object" && typeof s.compact.summary === "string" && s.compact.summary
+      ? {
+          summary: s.compact.summary,
+          compressedCount: Math.max(0, Number(s.compact.compressedCount) || 0),
+          savedTokens: Math.max(0, Number(s.compact.savedTokens) || 0),
+          at: Number(s.compact.at) || Date.now(),
+        }
+      : null,
   };
 }
 
@@ -1157,6 +1173,7 @@ function openReasoningPopover(anchorEl, modelValue) {
   if ($("model-popover")) closeModelPopover();
   if ($("assist-popover")) closeAssistPopover();
   if ($("ctx-popover")) closeCtxPopover();
+  if ($("chat-account-popover")) closeChatAccountPopover();
   if ($("model-info-popover")) closeModelInfoPopover();
   renderReasoningPanel();
   pop.hidden = false;
@@ -1197,6 +1214,7 @@ function openAssistPopover() {
   if ($("model-popover")) closeModelPopover();
   if ($("reasoning-popover")) closeReasoningPopover();
   if ($("ctx-popover")) closeCtxPopover();
+  if ($("chat-account-popover")) closeChatAccountPopover();
   if ($("model-info-popover")) closeModelInfoPopover();
   renderAssistList();
   pop.hidden = false;
@@ -1308,7 +1326,7 @@ function closeModelInfoPopover() {
    上下文占用（环 + 明细 + 上下文窗口设置）
    ========================================================================== */
 const DEFAULT_CONTEXT_WINDOW = 128000;
-const CTX_COLORS = { system: "#9ca3af", files: "#fbbf24", conversation: "#22d3ee" };
+const CTX_COLORS = { system: "#9ca3af", files: "#fbbf24", conversation: "#22d3ee", summary: "#a78bfa", compacted: "#cbd5e1" };
 
 function fmtTokenK(n) {
   n = Math.max(0, Number(n) || 0);
@@ -1351,12 +1369,19 @@ function contextInfo() {
   const systemTok = estimateTokens(systemText);
   let fileTok = 0;
   let msgTok = 0;
+  let compactedTok = 0;
+  let compactedCount = 0;
   for (const m of msgs) {
+    if (m.compacted) { compactedTok += estimateTokens(m.content || ""); compactedCount += 1; continue; }
     msgTok += estimateTokens(m.content || "");
     (m.files || []).forEach((f) => {
       fileTok += estimateTokens((f.text || "") + "\n--- 附件: " + (f.name || "") + " ---\n");
     });
   }
+  const session = currentSession();
+  const compact = session && session.compact ? session.compact : null;
+  const summaryTok = compact ? estimateTokens(compact.summary || "") : 0;
+  msgTok += summaryTok;
   const estimated = systemTok + fileTok + msgTok;
   let used = estimated;
   let lastUsage = null;
@@ -1368,6 +1393,7 @@ function contextInfo() {
     let extra = 0;
     for (let j = i + 1; j < msgs.length; j += 1) {
       const mm = msgs[j];
+      if (mm.compacted) continue;
       extra += estimateTokens(mm.content || "");
       (mm.files || []).forEach((f) => {
         extra += estimateTokens((f.text || "") + "\n--- 附件: " + (f.name || "") + " ---\n");
@@ -1379,7 +1405,11 @@ function contextInfo() {
   }
   const ratio = max > 0 ? Math.min(Math.max(used, 0) / max, 1) : 0;
   const pct = used > 0 && max > 0 ? Math.max(1, Math.round(ratio * 100)) : 0;
-  return { entry, max, source, used, pct, ratio, systemTok, fileTok, msgTok, estimated, lastUsage };
+  return { entry, max, source, used, pct, ratio, systemTok, fileTok, msgTok, estimated, lastUsage, compactedTok, compactedCount, summaryTok, compact };
+}
+function compressThreshold() {
+  const v = Number(state.settings && state.settings.compressThreshold);
+  return Number.isFinite(v) && v >= 30 && v <= 95 ? Math.round(v) : 70;
 }
 function updateContextRing() {
   const btn = $("ctx-btn");
@@ -1405,7 +1435,9 @@ function renderCtxPanel() {
   const segments = [];
   if (info.systemTok > 0) segments.push({ key: "system", label: "系统提示词", tokens: info.systemTok, color: CTX_COLORS.system });
   if (info.fileTok > 0) segments.push({ key: "files", label: "附件", tokens: info.fileTok, color: CTX_COLORS.files });
-  segments.push({ key: "conversation", label: "对话消息", tokens: info.msgTok, color: CTX_COLORS.conversation });
+  segments.push({ key: "conversation", label: "对话消息", tokens: info.msgTok - info.summaryTok, color: CTX_COLORS.conversation });
+  if (info.summaryTok > 0) segments.push({ key: "summary", label: "历史摘要", tokens: info.summaryTok, color: CTX_COLORS.summary });
+  segments.forEach((s) => { s.tokens = Math.max(0, s.tokens); });
   const total = segments.reduce((sum, s) => sum + s.tokens, 0);
   const bar = info.used > 0 && total > 0
     ? segments.map((s) => `<span class="ctx-seg" style="flex-grow:${Math.max((info.used * s.tokens) / total, s.tokens ? 0.3 : 0)};background:${s.color}"></span>`).join("")
@@ -1417,6 +1449,24 @@ function renderCtxPanel() {
   const sourceText = info.source === "model"
     ? "上限来自所选模型出厂声明的上下文窗口。"
     : "所选模型未声明窗口，按默认 128K 计算。";
+  const eco = agentSettings().economyMode !== false;
+  const thr = compressThreshold();
+  const compact = info.compact;
+  const msgCount = Array.isArray(state.messages) ? state.messages.length : 0;
+  const range = compactableRange();
+  const hasOlder = range.end > range.start;
+  const canCompact = !sending && !state.compacting && hasOlder;
+  const compactDisabledReason = sending ? "正在生成回复，稍后再压缩"
+    : state.compacting ? "正在压缩…"
+    : !hasOlder ? (msgCount < 2 ? "先多聊几句再来压缩" : "较早的消息已经压完，再聊几轮就又能压了")
+    : "";
+  const compactInfo = compact
+    ? `<div class="ctx-compact-info">已压缩 ${compact.compressedCount} 条较早消息 · 省下约 ${fmtTokenK(compact.savedTokens)} tokens${compact.at ? " · " + esc(fmtTime(compact.at)) : ""}</div>`
+    : "";
+  const compactHtml = compact
+    ? `<details class="ctx-summary"><summary>查看历史摘要</summary><div class="ctx-summary-body">${esc(compact.summary)}</div></details>`
+    : "";
+  const notice = state.compressNotice ? `<div class="ctx-notice">${esc(state.compressNotice)}</div>` : "";
   setHtml(box, `
     <div class="ctx-title">上下文使用</div>
     <div class="ctx-sub">
@@ -1426,9 +1476,31 @@ function renderCtxPanel() {
     <div class="ctx-hint">本地估算：优先采用最近一次模型请求的输入用量，其余按字符折算。${esc(sourceText)}</div>
     <div class="ctx-bar" role="img" aria-label="上下文占用">${bar}</div>
     <ul class="ctx-legend">
-      ${segments.map((s) => `<li><span class="sw" style="background:${s.color}"></span><span class="lbl">${esc(s.label)}</span><span class="val">~${fmtTokenK(s.tokens)}</span></li>`).join("")}
+      ${segments.filter((s) => s.tokens > 0).map((s) => `<li><span class="sw" style="background:${s.color}"></span><span class="lbl">${esc(s.label)}</span><span class="val">~${fmtTokenK(s.tokens)}</span></li>`).join("")}
+      ${info.compactedTok > 0 ? `<li><span class="sw" style="background:${CTX_COLORS.compacted}"></span><span class="lbl">已压缩（${info.compactedCount} 条，不再发送）</span><span class="val">~${fmtTokenK(info.compactedTok)}</span></li>` : ""}
       ${lastUsageText ? `<li><span class="sw" style="background:transparent"></span><span class="lbl">最近一次请求</span><span class="val">${esc(lastUsageText)}</span></li>` : ""}
     </ul>
+    <div class="ctx-setting">
+      <div class="ctx-setting-row">
+        <span>主动压缩上下文</span>
+        <button class="btn primary small ctx-compact-btn" id="ctx-compact-btn" type="button" ${canCompact ? "" : "disabled"} title="${esc(compactDisabledReason || "把较早的消息交给模型压成要点摘要，后续请求只带摘要")}">压缩上下文</button>
+      </div>
+      <p class="ctx-setting-hint">把较早的消息交给模型压成要点摘要，之后每次请求只带摘要和最近的消息，不再发送已压缩的原文——省钱也省上下文。原文仍保留在界面上，点开可看。</p>
+      ${compactInfo}
+      ${compactHtml}
+      ${!canCompact && compactDisabledReason ? `<p class="ctx-setting-hint ctx-warn">${esc(compactDisabledReason)}</p>` : ""}
+      ${notice}
+    </div>
+    <div class="ctx-setting">
+      <div class="ctx-setting-row">
+        <label class="check-inline"><input type="checkbox" id="ctx-economy" ${eco ? "checked" : ""} /> 经济模式（到达阈值自动压缩）</label>
+      </div>
+      <div class="ctx-setting-row">
+        <span>自动压缩阈值</span>
+        <span class="ctx-thr"><input class="input" id="ctx-threshold" type="number" min="30" max="95" step="5" value="${thr}" /> <span>%</span></span>
+      </div>
+      <p class="ctx-setting-hint">经济模式开启时，上下文占用达到阈值会在你发送消息前自动压缩一次，避免后续请求带着越来越长的历史反复计费。关闭后不会自动压缩，仍可手动点上面的按钮。当前阈值 ${thr}% · 上下文窗口 ${fmtTokenK(info.max)} tokens。</p>
+    </div>
     <div class="ctx-setting">
       <div class="ctx-setting-row">
         <span>上下文窗口上限（出厂配置）</span>
@@ -1439,7 +1511,111 @@ function renderCtxPanel() {
         : "所选模型未声明上下文窗口，按默认 128k 估算。"} 仅使用模型出厂自带的配置，不支持自定义。</p>
     </div>`);
 }
+/* ==========================================================================
+   上下文压缩：把较早的消息交给模型压成要点摘要，后续请求只带摘要 + 最近消息。
+   被压缩的消息仍留在界面上（淡色 + 标记），但不再发送给模型。
+   ========================================================================== */
+function compactableRange() {
+  const msgs = Array.isArray(state.messages) ? state.messages : [];
+  // 已经压缩过的不再参与（它们的摘要已并入 session.compact.summary）。
+  let start = 0;
+  while (start < msgs.length && msgs[start].compacted) start += 1;
+  // 最后两条（最后一条用户消息及它之前的一条）保留原文，保证当前话题的细节不丢。
+  const end = Math.max(start, msgs.length - 2);
+  return { start, end };
+}
+function compactTextFor(msgs, prevSummary) {
+  const lines = [];
+  if (prevSummary) lines.push("【更早的摘要】\n" + prevSummary);
+  lines.push("【对话记录】");
+  for (const m of msgs) {
+    let content = String(m.content || "").trim();
+    if (!content) continue;
+    if (m.files && m.files.length) {
+      const names = m.files.map((f) => f.name || "附件").join("、");
+      content = content + `（附件：${names}）`;
+    }
+    lines.push(`${m.role === "user" ? "用户" : "助手"}：${content}`);
+  }
+  return lines.join("\n\n");
+}
+function applyCompaction(summary, start, end, savedTokens) {
+  const session = currentSession();
+  const msgs = session.messages;
+  let marked = 0;
+  for (let i = start; i < end && i < msgs.length; i += 1) {
+    if (!msgs[i].compacted) { msgs[i].compacted = true; marked += 1; }
+  }
+  session.compact = {
+    summary,
+    compressedCount: (session.compact ? session.compact.compressedCount : 0) + marked,
+    savedTokens: (session.compact ? session.compact.savedTokens : 0) + Math.max(0, savedTokens),
+    at: Date.now(),
+  };
+  saveChatStore();
+  renderMessages({ keepScroll: true });
+  updateContextRing();
+}
+/**
+ * 压缩上下文。opts.silent 为 true 时不弹 toast（自动压缩用），改在弹层里留提示。
+ * 返回 true 表示压缩成功。
+ */
+async function compressContext(opts = {}) {
+  if (sending || state.compacting) return false;
+  const session = currentSession();
+  const msgs = Array.isArray(session.messages) ? session.messages : [];
+  const { start, end } = compactableRange();
+  if (end <= start) {
+    if (!opts.silent) toast("当前没有可压缩的较早消息");
+    return false;
+  }
+  const model = state.model || session.model;
+  if (!model) { toast("请先选择模型"); return false; }
+  const older = msgs.slice(start, end);
+  const prevSummary = session.compact ? session.compact.summary : "";
+  const text = compactTextFor(older, prevSummary);
+  if (!text.trim()) return false;
+  const beforeTok = older.reduce((n, m) => n + estimateTokens(m.content || ""), 0);
+  state.compacting = true;
+  state.compressNotice = "";
+  if (!$("ctx-popover").hidden) renderCtxPanel();
+  updateComposerState();
+  let timeoutSec = 60;
+  try {
+    timeoutSec = Math.max(15, Number(promptEnhanceCfg && promptEnhanceCfg.timeout) || 60);
+    const r = await apiWithTimeout("/api/personal/assist", "POST", { kind: "context.compress", text, model }, timeoutSec * 1000);
+    const summary = String(r.text || "").trim();
+    if (!summary) { state.compressNotice = "模型没有返回摘要，未压缩。"; return false; }
+    const afterTok = estimateTokens(summary);
+    // 增量节省：被压的原文 - 摘要新增部分（旧摘要已在压缩前计入开销）。
+    const saved = beforeTok - Math.max(0, afterTok - estimateTokens(prevSummary));
+    if (saved <= 0 && !opts.force) {
+      state.compressNotice = "这段对话已经足够短，压缩不会更省，未改动。";
+      return false;
+    }
+    if (opts.minSaved && saved < opts.minSaved && !opts.force) {
+      state.compressNotice = `压缩只省下约 ${fmtTokenK(saved)} tokens，不够抵消这次压缩的消耗，未改动。`;
+      return false;
+    }
+    applyCompaction(summary, start, end, saved);
+    state.compressNotice = `已压缩 ${older.length} 条较早消息，省下约 ${fmtTokenK(Math.max(0, saved))} tokens。`;
+    if (!opts.silent) toast("上下文已压缩");
+    return true;
+  } catch (e) {
+    const msg = e && e.name === "AbortError" ? `压缩请求超时（${timeoutSec} 秒）` : ((e && e.message) || "请稍后重试");
+    state.compressNotice = "压缩失败：" + msg;
+    if (!opts.silent) toast("压缩失败：" + msg);
+    return false;
+  } finally {
+    state.compacting = false;
+    updateComposerState();
+    if (!$("ctx-popover").hidden) renderCtxPanel();
+    updateContextRing();
+  }
+}
+
 function openCtxPopover() {
+  if ($("chat-account-popover")) closeChatAccountPopover();
   const pop = $("ctx-popover");
   if ($("model-popover")) closeModelPopover();
   if ($("reasoning-popover")) closeReasoningPopover();
@@ -1449,7 +1625,39 @@ function openCtxPopover() {
   pop.hidden = false;
   positionPopoverAbove(pop, $("ctx-btn"), 320);
 }
-function closeCtxPopover() { $("ctx-popover").hidden = true; }
+function closeCtxPopover() { state.compressNotice = ""; $("ctx-popover").hidden = true; }
+
+/** 上下文弹层里的交互：手动压缩、经济模式开关、自动压缩阈值。 */
+(function bindCtxPanel() {
+  const pop = $("ctx-popover");
+  if (!pop) return;
+  pop.addEventListener("click", (e) => {
+    if (e.target.closest("#ctx-compact-btn")) {
+      e.stopPropagation();
+      compressContext({});
+      return;
+    }
+    const eco = e.target.closest("#ctx-economy");
+    if (eco) {
+      agentSettings().economyMode = eco.checked;
+      saveSettings();
+      // 设置窗口里那个同名复选框同步一下
+      const mirror = document.getElementById("as-economy-mode");
+      if (mirror) mirror.checked = eco.checked;
+      renderCtxPanel();
+    }
+  });
+  pop.addEventListener("change", (e) => {
+    const thr = e.target.closest("#ctx-threshold");
+    if (!thr) return;
+    let v = parseInt(thr.value, 10);
+    if (!Number.isFinite(v)) v = 70;
+    v = Math.min(95, Math.max(30, v));
+    state.settings.compressThreshold = v;
+    saveSettings();
+    renderCtxPanel();
+  });
+})();
 
 /* ==========================================================================
    消息渲染
@@ -1503,8 +1711,9 @@ function messageNode(m, idx) {
     const chips = (m.files || []).length
       ? `<div class="file-chips">${m.files.map((f) => `<span class="file-chip">${f.kind === "image" && f.data_url ? `<img class="chip-thumb" src="${esc(f.data_url)}" alt="" />` : `<svg class="ic"><use href="#i-paperclip"/></svg>`}<span class="name">${esc(f.name)}</span><span class="size">${esc(prettySize(f.size))}</span></span>`).join("")}</div>`
       : "";
-    return `<div class="msg user" data-idx="${idx}">
+    return `<div class="msg user ${m.compacted ? "compacted" : ""}" data-idx="${idx}">
       <div class="msg-main">
+        ${m.compacted ? `<div class="compact-chip">已压缩 · 不再发送给模型</div>` : ""}
         ${chips}
         ${m.content ? `<div class="bubble">${esc(m.content)}</div>` : ""}
         <div class="msg-actions">
@@ -1544,10 +1753,11 @@ function messageNode(m, idx) {
   if (m.pending) contentHtml = esc(m.content || "");
   else contentHtml = renderMarkdown(m.content || "") || `<span class="md-note">${m.error ? "" : "（空回复）"}</span>`;
   const stoppedNote = m.stopped && m.content ? '<p class="md-note">（已停止生成）</p>' : "";
-  return `<div class="msg assistant" data-idx="${idx}">
+  return `<div class="msg assistant ${m.compacted ? "compacted" : ""}" data-idx="${idx}">
     <img class="mascot mascot--sm msg-avatar" src="/assets/img/ferriocto-mascot.png" alt="FerriOcto 助手" />
     <div class="msg-main">
       <div class="who-mini"><strong>FerriOcto</strong>
+        ${m.compacted ? `<span class="compact-chip">已压缩 · 不再发送给模型</span>` : ""}
         ${modelTagHtml(m.model)}
         ${m.reasoningEffortLabel ? `<span class="msg-tag">${esc(m.reasoningEffortLabel)}</span>` : ""}
         ${m.ts ? `<span>${esc(fmtTime(m.ts))}</span>` : ""}
@@ -1772,8 +1982,14 @@ function buildApiMessages(messages) {
     if (!agentDocCache[expert.id]) void prefetchAgentDocs(expert.id);
   }
   if (agentBits.length) sysParts.push(agentBits.join("\n\n"));
+  // 上下文压缩：把已压缩消息的要点摘要注入系统提示词，已压缩的原文不再发送。
+  const session = currentSession();
+  if (session && session.compact && session.compact.summary) {
+    sysParts.push("以下是本对话较早内容的要点摘要（原文因上下文压缩已省略），请在此基础上继续对话：\n" + session.compact.summary);
+  }
   if (sysParts.length) out.push({ role: "system", content: sysParts.join("\n\n") });
   for (const m of messages) {
+    if (m.compacted) continue;
     if (m.role === "user") {
       let text = m.content || "";
       const textFiles = (m.files || []).filter((f) => f.kind !== "image" && typeof f.text === "string");
@@ -1842,24 +2058,7 @@ function buildChatBody(model, messages) {
       if (rp.effort) body.reasoning_effort = rp.effort;
     }
   }
-  // #2 经济模式：把推理 effort 钳制为该模型出厂 cap.efforts 中的最低一档。
-  // 硬约束：effort 只能取自模型出厂配置，绝不凭空造 "minimal"；无 efforts 则不动。
-  // 取舍：设计中的「优先 lite 变体」涉及切换实际模型、影响计费与用户可见模型身份，
-  // 风险高且个人版没有可靠的变体映射，本期只做 effort 钳制，lite 变体不实现。
-  if (agentSettings().economyMode !== false && body.reasoning_mode !== "disabled") {
-    const rs = reasoningForModel(model);
-    const efforts = (rs && rs.cap && Array.isArray(rs.cap.efforts)) ? rs.cap.efforts : [];
-    if (efforts.length) {
-      const rank = { low: 0, medium: 1, high: 2 };
-      const tierRank = (e) => {
-        const t = effortTier(e);
-        return Object.prototype.hasOwnProperty.call(rank, t) ? rank[t] : 99;
-      };
-      let min = efforts[0];
-      for (const e of efforts) if (tierRank(e) < tierRank(min)) min = e;
-      body.reasoning_effort = min; // 来自出厂配置，不伪造
-    }
-  }
+  // 经济模式不再改动推理强度：用户选几档就用几档，生成质量不受影响。
   return body;
 }
 
@@ -1907,6 +2106,21 @@ async function requestAssistant() {
   if (!model) { toast("请先选择模型"); openModelPopover(); return; }
   if (!state.messages.some((m) => m.role === "user")) return;
   if (!state.model) { state.model = model; updateModelUI(); }
+
+  // 经济模式：上下文占用达到阈值时，先自动压缩较早的消息再发请求；
+  // 压缩失败不阻断对话。压缩必须在插入占位气泡之前做，避免重绘打断流式引用。
+  if (agentSettings().economyMode !== false) {
+    const info = contextInfo();
+    if (info.ratio * 100 >= compressThreshold()) {
+      const { start, end } = compactableRange();
+      if (end > start) {
+        // 自动压缩至少得省下 5% 窗口的钱，否则不值得多花一次请求（短对话常见）。
+        const minSaved = Math.round(info.max * 0.05);
+        toast("上下文占用 " + info.pct + "%，正在自动压缩…");
+        await compressContext({ silent: true, auto: true, minSaved });
+      }
+    }
+  }
 
   const pending = { role: "assistant", content: "", reasoning: "", model, ts: Date.now(), pending: true };
   const rp = reasoningPayloadForModel(model);
@@ -2289,7 +2503,10 @@ async function saveEditMessage(idx) {
   const session = currentSession();
   const files = m.files || [];
   const wasFirst = idx === 0;
+  // 编辑并重发会丢弃 idx 之后的消息；若其中包含已压缩的消息，摘要就失去对应原文，一并清掉。
+  const droppedCompacted = session.messages.slice(idx).some((x) => x && x.compacted);
   session.messages.splice(idx, session.messages.length - idx);
+  if (droppedCompacted) session.compact = null;
   state.editingIdx = -1;
   state.messages = session.messages;
   if (wasFirst) session.title = (text || (files[0] && files[0].name) || "新对话").replace(/\s+/g, " ").trim().slice(0, 28) || "新对话";
@@ -2760,6 +2977,7 @@ function openModelPopover() {
   if ($("reasoning-popover")) closeReasoningPopover();
   if ($("assist-popover")) closeAssistPopover();
   if ($("ctx-popover")) closeCtxPopover();
+  if ($("chat-account-popover")) closeChatAccountPopover();
   if ($("model-info-popover")) closeModelInfoPopover();
   const rect = btn.getBoundingClientRect();
   const width = Math.min(340, window.innerWidth - 24);
@@ -2917,10 +3135,8 @@ async function doLogin(body, okMsg) {
   }
 }
 
-/** Render the per-conversation account picker. Value "" = follow global login. */
-function renderChatAccount() {
-  const sel = $("chat-account");
-  if (!sel) return;
+/** 本对话积分账号：选当前会话用哪个 WorkBuddy 账号的积分；"" = 跟随当前登录账号。 */
+function chatAccountChoice() {
   const cur = state.sessions.find((s) => s.id === state.sessionId);
   const bound = cur ? (cur.accountId || "") : "";
   const accounts = Array.isArray(state.accounts) ? state.accounts : [];
@@ -2928,17 +3144,68 @@ function renderChatAccount() {
   const valid = accounts.some((a) => a.id === bound);
   const chosen = valid ? bound : "";
   if (cur && chosen !== bound) cur.accountId = "";
-  const opts = [`<option value="">${state.guest ? "游客（默认）" : "使用当前登录账号"}</option>`];
-  for (const a of accounts) {
-    opts.push(`<option value="${esc(a.id)}">${esc(a.nickname || a.name || a.id)}</option>`);
+  return { cur, accounts, chosen };
+}
+function renderChatAccount() {
+  const btn = $("chat-account-btn");
+  if (!btn) return;
+  const { accounts, chosen } = chatAccountChoice();
+  const label = $("chat-account-label");
+  const picked = accounts.find((a) => a.id === chosen);
+  if (label) label.textContent = picked ? (picked.nickname || picked.name || picked.id) : (state.guest ? "游客账号" : "使用当前账号");
+  btn.disabled = !accounts.length;
+  btn.title = picked
+    ? `本对话使用「${picked.nickname || picked.id}」的积分`
+    : "本对话跟随当前登录账号（点此为本对话单独选账号）";
+  btn.classList.toggle("on", !!picked);
+  btn.classList.toggle("is-empty", !accounts.length);
+  if (!$("chat-account-popover").hidden) renderChatAccountList();
+}
+function renderChatAccountList() {
+  const box = $("chat-account-list");
+  if (!box) return;
+  const { accounts, chosen } = chatAccountChoice();
+  const row = (value, name, sub) => {
+    const selected = chosen === value;
+    return `<button class="model-option ${selected ? "selected" : ""}" type="button" data-chat-account="${esc(value)}">
+        <span class="m-text">
+          <span class="m-name">${esc(name)}</span>
+          <span class="m-sub">${esc(sub)}</span>
+        </span>
+        ${selected ? '<span class="m-check"><svg class="ic"><use href="#i-check"/></svg></span>' : ""}
+      </button>`;
+  };
+  let html = `<div class="model-group-title">积分账号 · 仅作用于本对话</div>`;
+  html += row("", state.guest ? "游客（默认）" : "使用当前登录账号",
+    state.guest ? "本对话沿用游客身份" : "与账号管理里当前登录的账号保持一致");
+  if (accounts.length) {
+    html += accounts.map((a) => row(a.id, a.nickname || a.name || a.id, a.domain || a.edition || a.id)).join("");
+  } else {
+    html += `<div class="model-empty">本机没有已登录的 WorkBuddy 账号</div>`;
   }
-  const html = opts.join("");
-  if (sel.dataset.sig !== html) { sel.innerHTML = html; sel.dataset.sig = html; }
-  sel.value = chosen;
-  sel.disabled = !accounts.length;
-  sel.title = chosen
-    ? `本对话使用「${esc((accounts.find((a) => a.id === chosen) || {}).nickname || chosen)}」的积分`
-    : "本对话跟随当前登录账号（可在账号管理里切换）";
+  setHtml(box, html);
+}
+function openChatAccountPopover() {
+  const pop = $("chat-account-popover");
+  if ($("model-popover")) closeModelPopover();
+  if ($("reasoning-popover")) closeReasoningPopover();
+  if ($("assist-popover")) closeAssistPopover();
+  if ($("ctx-popover")) closeCtxPopover();
+  if ($("model-info-popover")) closeModelInfoPopover();
+  renderChatAccountList();
+  pop.hidden = false;
+  positionPopoverAbove(pop, $("chat-account-btn"), 320);
+}
+function closeChatAccountPopover() { $("chat-account-popover").hidden = true; }
+function selectChatAccount(value) {
+  const cur = currentSession();
+  cur.accountId = value || "";
+  saveChatStore();
+  renderChatAccount();
+  updateChatSub();
+  const a = (state.accounts || []).find((x) => x.id === cur.accountId);
+  toast(a ? `本对话已切换账号：${a.nickname || a.name || a.id}` : "本对话改为跟随当前登录账号");
+  closeChatAccountPopover();
 }
 
 function updateChatSub() {
@@ -3176,6 +3443,7 @@ function openCreditsPopover() {
   if ($("reasoning-popover") && !$("reasoning-popover").hidden) closeReasoningPopover();
   if ($("assist-popover") && !$("assist-popover").hidden) closeAssistPopover();
   if ($("ctx-popover") && !$("ctx-popover").hidden) closeCtxPopover();
+  if ($("chat-account-popover")) closeChatAccountPopover();
   const pop = $("credits-popover");
   $("credits-account").textContent = creditsAccountText();
   pop.hidden = false;
@@ -3844,6 +4112,7 @@ function bindSettings() {
     if (!ok) return;
     if (sending) stopStreaming();
     cur.messages.splice(0, cur.messages.length);
+    cur.compact = null;
     state.messages = cur.messages;
     state.editingIdx = -1;
     saveChatStore();
@@ -5097,6 +5366,7 @@ function openExpertPopover() {
   if ($("reasoning-popover")) closeReasoningPopover();
   if ($("assist-popover")) closeAssistPopover();
   if ($("ctx-popover")) closeCtxPopover();
+  if ($("chat-account-popover")) closeChatAccountPopover();
   const pop = $("expert-popover");
   positionPopoverAbove(pop, $("expert-btn"), 360);
   pop.hidden = false;
@@ -7086,15 +7356,17 @@ function bindEvents() {
     if ($("model-popover").hidden) openModelPopover(); else closeModelPopover();
   });
   // 本对话账号：只改当前会话的绑定，不切换全局登录账号
-  if ($("chat-account")) {
-    $("chat-account").addEventListener("change", (e) => {
-      const cur = currentSession();
-      cur.accountId = e.target.value || "";
-      saveChatStore();
-      renderChatAccount();
-      updateChatSub();
-      toast(cur.accountId ? `本对话已切换账号：${e.target.selectedOptions[0]?.textContent || cur.accountId}` : "本对话改为跟随当前登录账号");
+  if ($("chat-account-btn")) {
+    $("chat-account-btn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      if ($("chat-account-popover").hidden) openChatAccountPopover(); else closeChatAccountPopover();
     });
+    $("chat-account-list").addEventListener("click", (e) => {
+      const opt = e.target.closest("[data-chat-account]");
+      if (!opt) return;
+      selectChatAccount(opt.dataset.chatAccount);
+    });
+    $("chat-account-popover-close").addEventListener("click", closeChatAccountPopover);
   }
   $("model-search").addEventListener("input", renderModelList);
   $("model-list").addEventListener("click", (e) => {
@@ -7190,6 +7462,9 @@ function bindEvents() {
     }
     if (!$("ctx-popover").hidden && !inPop("ctx-popover") && !e.target.closest("#ctx-btn")) {
       closeCtxPopover();
+    }
+    if (!$("chat-account-popover").hidden && !inPop("chat-account-popover") && !e.target.closest("#chat-account-btn")) {
+      closeChatAccountPopover();
     }
     if (!$("credits-popover").hidden && !e.target.closest("#credits-popover") && !e.target.closest("#account-trigger")) {
       closeCreditsPopover();
@@ -7705,6 +7980,7 @@ function bindEvents() {
       if (!$("reasoning-popover").hidden) { closeReasoningPopover(); return; }
       if (!$("assist-popover").hidden) { closeAssistPopover(); return; }
       if (!$("ctx-popover").hidden) { closeCtxPopover(); return; }
+      if (!$("chat-account-popover").hidden) { closeChatAccountPopover(); return; }
       if (!$("model-popover").hidden) { closeModelPopover(); return; }
       if (sending) { stopStreaming(); return; }
     }
@@ -9086,7 +9362,12 @@ function bindAgentSettings() {
     const t = e.target;
     const a = agentSettings();
     if (t.id === "as-teams-enabled") { a.teamsEnabled = t.value === "on"; saveSettings(); applyTeamGate(); }
-    else if (t.id === "as-economy-mode") { a.economyMode = t.checked; saveSettings(); }
+    else if (t.id === "as-economy-mode") {
+      a.economyMode = t.checked;
+      saveSettings();
+      // 上下文弹层里的同名开关同步刷新
+      if (!$("ctx-popover").hidden) renderCtxPanel();
+    }
     else if (t.id === "as-local-search") { await setLocalSearchEnabled(t.checked); }
     else if (t.id === "as-generate-memory") { await toggleMemoryEnabled(t.checked); }
     else if (t.id === "as-local-skills-memory") { a.localSkillsMemory = t.checked; saveSettings(); }

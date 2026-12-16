@@ -1420,7 +1420,14 @@ pub async fn assist(
         return Err(bad("TEXT_REQUIRED", "text is required"));
     }
     if draft.chars().count() > 20000 {
-        return Err(bad("TEXT_TOO_LONG", "text is too long to enhance"));
+        // 上下文压缩的输入天然是整段对话，放宽到 20 万字；其余类型保持 2 万字。
+        if kind == "context.compress" {
+            if draft.chars().count() > 200_000 {
+                return Err(bad("TEXT_TOO_LONG", "text is too long to compress"));
+            }
+        } else {
+            return Err(bad("TEXT_TOO_LONG", "text is too long to enhance"));
+        }
     }
     // 1.9.0: a dedicated prompt-enhancement model (and its parameters) can be
     // configured in Settings. When none is configured the request body's model
@@ -1446,7 +1453,9 @@ pub async fn assist(
         {"role": "system", "content": polish_system},
         {"role": "user", "content": user_prompt},
     ]);
-    let mut payload = json!({"messages": messages, "max_tokens": eff.get("max_tokens").and_then(Value::as_u64).unwrap_or(4096)});
+    let max_tokens = eff.get("max_tokens").and_then(Value::as_u64).unwrap_or(4096);
+    let max_tokens = if kind == "context.compress" { max_tokens.max(2048) } else { max_tokens };
+    let mut payload = json!({"messages": messages, "max_tokens": max_tokens});
     if let (Some(map), Some(temp)) = (payload.as_object_mut(), eff.get("temperature").and_then(Value::as_f64)) {
         map.insert("temperature".into(), json!(temp));
     }

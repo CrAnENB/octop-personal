@@ -1983,8 +1983,11 @@ html[data-theme="dark"] .toast { background: #f3f4f6; color: #111827; }
 .assist-kind { font-size: 11.5px; color: var(--text-secondary); background: var(--bg-secondary); border: 1px solid var(--border-primary); border-radius: 6px; padding: 3px 4px; max-width: 92px; cursor: pointer; outline: none; }
 .assist-kind:hover { background: var(--bg-hover); color: var(--text-primary); }
 .assist-pill { max-width: 140px; }
-.chat-account-sel { max-width: 140px; color: var(--text-primary); border-color: var(--brand); }
-.chat-account-sel optgroup { font-weight: 600; color: var(--text-secondary); }
+/* 本对话积分账号：与模型 / 思考 / 润色同款 pill + 弹层（原为原生 select） */
+.account-pill { max-width: 180px; }
+.account-pill.on { color: var(--brand); border-color: color-mix(in srgb, var(--brand) 28%, transparent); background: var(--brand-soft); }
+.account-pill.is-empty, .account-pill:disabled { opacity: 0.55; cursor: not-allowed; }
+.account-pill .ic:first-child { flex-shrink: 0; }
 .card-subhead { font-size: 13px; font-weight: 600; color: var(--text-secondary); margin: 16px 0 8px; padding-top: 12px; border-top: 1px solid var(--border-primary); }
 
 /* ─────────────────── 1.15.0 插件 / 技能包 / 绑定 / 团队任务 ─────────────────── */
@@ -2155,3 +2158,31 @@ html[data-theme="dark"] .toast { background: #f3f4f6; color: #111827; }
 
 /* 其余滚动容器同样成层/隔离绘制：侧栏会话、视图、弹层列表，滚轮全程 60fps */
 .session-list, .view-body, .modal-body, .popover-list { will-change: transform; }
+
+/* ==========================================================================
+   上下文压缩（2026-12-16）：弹层里的压缩按钮 / 经济模式开关 / 阈值，
+   以及被压缩消息的淡显与标记。
+   ========================================================================== */
+.ctx-compact-btn { height: 28px; padding: 0 12px; font-size: 12.5px; flex-shrink: 0; }
+.ctx-compact-btn:disabled { opacity: 0.45; }
+.ctx-compact-info { margin-top: 7px; font-size: 11.5px; color: var(--text-secondary); }
+.ctx-notice { margin-top: 7px; font-size: 11.5px; line-height: 1.5; color: var(--brand); background: var(--brand-soft); border-radius: 8px; padding: 6px 8px; }
+.ctx-warn { color: var(--warning, #b45309); }
+.ctx-thr { display: inline-flex; align-items: center; gap: 4px; }
+.ctx-thr .input { width: 58px; height: 26px; font-size: 12px; text-align: center; padding: 0 4px; }
+.ctx-summary { margin-top: 7px; border: 1px solid var(--border-secondary); border-radius: 9px; background: var(--bg-secondary); }
+.ctx-summary summary { cursor: pointer; padding: 6px 9px; font-size: 12px; color: var(--text-secondary); user-select: none; }
+.ctx-summary-body { padding: 2px 9px 8px; font-size: 12px; line-height: 1.55; color: var(--text-secondary); white-space: pre-wrap; word-break: break-word; max-height: 160px; overflow-y: auto; }
+.ctx-setting .check-inline { cursor: pointer; }
+
+/* 被压缩的旧消息：留在界面上可回看，但淡显并带标记 */
+.msg.compacted .bubble,
+.msg.compacted .msg-avatar { opacity: 0.55; }
+.msg.compacted .msg-actions { opacity: 0.7; }
+.compact-chip {
+  display: inline-flex; align-items: center; align-self: flex-end;
+  font-size: 11px; color: var(--text-tertiary);
+  padding: 1px 7px; margin-bottom: 4px; border-radius: 999px;
+  background: var(--bg-secondary); border: 1px solid var(--border-secondary);
+}
+.msg.assistant .compact-chip { margin-bottom: 0; }

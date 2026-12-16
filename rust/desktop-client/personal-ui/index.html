@@ -13,7 +13,7 @@
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: data:; connect-src 'self'; object-src 'none'; frame-src 'self'; base-uri 'self'; form-action 'self'" />
     <title>FerriOcto</title>
     <link rel="icon" type="image/svg+xml" href="/assets/img/favico.svg" />
-    <link rel="stylesheet" href="/assets/app.css?v=1.19.0-ui2" />
+    <link rel="stylesheet" href="/assets/app.css?v=1.19.0-ui5" />
   </head>
   <body>
     <!-- 图标库（线性风格，沿用 FerriOcto 的图标气质） -->
@@ -185,7 +185,11 @@
                   <span id="expert-btn-label">专家</span>
                   <svg class="ic chev"><use href="#i-chev-down"/></svg>
                 </button>
-                <select class="assist-kind chat-account-sel" id="chat-account" title="本对话使用哪个 WorkBuddy 账号的积分" aria-label="本对话账号"></select>
+                <button class="pill-btn account-pill" id="chat-account-btn" type="button" title="本对话使用哪个 WorkBuddy 账号的积分" aria-label="本对话账号">
+                  <svg class="ic"><use href="#i-key"/></svg>
+                  <span id="chat-account-label">使用当前账号</span>
+                  <svg class="ic chev"><use href="#i-chev-down"/></svg>
+                </button>
                 <button class="pill-btn reasoning-btn" id="reasoning-btn" type="button" title="思考模式与思考强度" hidden>
                   <svg class="ic"><use href="#i-brain"/></svg>
                   <span id="reasoning-btn-label">思考 · 自动</span>
@@ -777,6 +781,14 @@
       <div class="popover-list" id="reasoning-panel"></div>
       <div class="popover-foot">
         <button class="link-btn" id="reasoning-popover-close">关闭</button>
+      </div>
+    </div>
+
+    <!-- 本对话积分账号弹层（与模型选择同款） -->
+    <div class="popover" id="chat-account-popover" hidden>
+      <div class="popover-list" id="chat-account-list"></div>
+      <div class="popover-foot">
+        <button class="link-btn" id="chat-account-popover-close">关闭</button>
       </div>
     </div>
 
@@ -1546,8 +1558,8 @@
             <div class="setting-row" id="settings-agent-teams"><span>智能体团队管理</span><select class="input narrow-input" id="as-teams-enabled"><option value="on">启用</option><option value="off">禁用</option></select></div>
             <p class="hint">与「专家团队 / 团队任务」为同一项；禁用后隐藏其入口。</p>
             <!-- #2 经济模式 -->
-            <div class="setting-row" id="settings-economy-mode"><label class="check-inline"><input type="checkbox" id="as-economy-mode" /> 经济模式（降低推理开销）</label></div>
-            <p class="hint">开启时把思考强度钳制为模型出厂配置中的最低档；不新增模型变体。</p>
+            <div class="setting-row" id="settings-economy-mode"><label class="check-inline"><input type="checkbox" id="as-economy-mode" /> 经济模式（达到阈值自动压缩上下文）</label></div>
+            <p class="hint">开启后，上下文占用达到阈值（默认 70%，可在输入框「上下文使用」弹层里调整）时，发消息前会自动把较早的对话压成要点摘要，后续请求不再重发已压缩的原文，从而少烧 token。不会改动你选的思考强度档位。关闭后不再自动压缩，仍可在弹层里手动点「压缩上下文」。</p>
             <!-- 本地替代：本地知识库检索 -->
             <div class="setting-row"><label class="check-inline"><input type="checkbox" id="as-local-search" /> 本地知识库检索（替代）</label></div>
             <p class="hint">与「知识库」中的「对话时检索知识库」为同一项；关闭后对话不会注入知识库片段。</p>
@@ -1677,6 +1689,6 @@
     </div>
 
     <div id="toast" class="toast"></div>
-    <script src="/assets/app.js?v=1.19.0-ui2"></script>
+    <script src="/assets/app.js?v=1.19.0-ui5"></script>
   </body>
 </html>
