@@ -3,6 +3,14 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- Defence in depth: this dashboard is served from the loopback sidecar.
+         Restrict all subresources to same origin; no remote scripts/CDN exist.
+         style-src needs 'unsafe-inline' for the static style= attributes and
+         app.js-generated inline styles; script-src stays strict (there are no
+         inline <script> blocks). Note: generated onerror= image fallbacks are
+         blocked by the strict script-src, which only degrades broken-image
+         icons to the native placeholder — not application functionality. -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: data:; connect-src 'self'; object-src 'none'; frame-src 'self'; base-uri 'self'; form-action 'self'" />
     <title>FerriOcto</title>
     <link rel="icon" type="image/svg+xml" href="/assets/img/favico.svg" />
     <link rel="stylesheet" href="/assets/app.css?v=1.17.0" />
@@ -112,19 +120,6 @@
             <button class="side-item" data-view="experts" title="专家"><svg class="ic"><use href="#i-user"/></svg><span class="side-label">专家</span></button>
             <button class="side-item" data-view="tasks" title="定时任务"><svg class="ic"><use href="#i-clock"/></svg><span class="side-label">定时任务</span></button>
             <button class="side-item" data-view="connectors" title="连接器"><svg class="ic"><use href="#i-link"/></svg><span class="side-label">连接器</span></button>
-          </div>
-          <div class="side-more" id="side-more">
-            <button class="side-more-toggle" id="side-more-toggle" type="button" aria-expanded="false" aria-controls="side-more-panel" title="更多功能">
-              <svg class="ic"><use href="#i-more"/></svg>
-              <span class="side-label">更多功能</span>
-              <svg class="ic more-chev"><use href="#i-chev-down"/></svg>
-            </button>
-            <div class="side-more-panel" id="side-more-panel" hidden>
-              <button class="side-item" data-view="memory" title="记忆"><svg class="ic"><use href="#i-brain"/></svg><span class="side-label">记忆</span></button>
-              <button class="side-item" data-view="slash" title="快捷命令"><svg class="ic"><use href="#i-wand"/></svg><span class="side-label">快捷命令</span></button>
-              <button class="side-item" data-view="providers" title="第三方模型"><svg class="ic"><use href="#i-plug"/></svg><span class="side-label">第三方模型</span></button>
-              <button class="side-item" data-view="account" title="账号管理"><svg class="ic"><use href="#i-key"/></svg><span class="side-label">账号管理</span></button>
-            </div>
           </div>
         </nav>
 
@@ -1314,7 +1309,7 @@
           <p class="hint">语音、生图、Ollama、ACP、通道、可观测等外部能力在此集中配置。需要你自己的服务地址与凭证；未配置时界面可用但调用会给出明确提示。密钥仅存本机，界面以掩码显示。</p>
           <div class="ca-toolbar"><select class="input" id="int-domain" aria-label="配置域"><option value="voice">语音 TTS/STT</option><option value="media">图片/视频生成</option><option value="ollama">Ollama 模型</option><option value="onnx">ONNX 向量服务</option><option value="acp">ACP 运行器</option><option value="channels">IM 通道</option><option value="observability">可观测性</option><option value="tls">TLS</option><option value="guardrails">命令护栏</option></select><button class="btn ghost small" id="int-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>加载</button></div>
           <div id="int-config" class="int-config"></div>
-          <div class="ca-toolbar"><button class="btn primary small" id="int-save" type="button">保存配置</button><button class="btn ghost small" id="int-probe" type="button">测试连接</button></div>
+          <div class="ca-toolbar" id="int-generic-toolbar"><button class="btn primary small" id="int-save" type="button">保存配置</button><button class="btn ghost small" id="int-probe" type="button">测试连接</button></div>
           <div class="af-section"><div class="setting-title">命令护栏测试</div><div class="ca-toolbar"><input class="input" id="int-cmd" placeholder="输入命令检查是否被拒绝" /><button class="btn ghost small" id="int-check-cmd" type="button">检查</button></div><pre id="int-cmd-out" class="hint"></pre></div>
           <div class="af-section">
             <div class="ca-toolbar"><div class="setting-title">适配器与运维状态（只读）</div><button class="btn ghost small" id="int-adapters-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>刷新状态</button></div>
@@ -1488,19 +1483,9 @@
             <!-- #2 经济模式 -->
             <div class="setting-row" id="settings-economy-mode"><label class="check-inline"><input type="checkbox" id="as-economy-mode" /> 经济模式（降低推理开销）</label></div>
             <p class="hint">开启时把思考强度钳制为模型出厂配置中的最低档；不新增模型变体。</p>
-            <!-- #3 Agent 全应用检索（不可用）+ 本地替代 -->
-            <div class="setting-row" id="settings-all-app-search"><span>Agent 全应用检索</span><select class="input narrow-input" id="as-all-app-search" disabled><option value="unavailable">不可用</option></select></div>
-            <p class="hint">Agent 全应用检索需云端账号与全应用索引，个人版不可用。可使用下方「本地知识库检索」或 <code>Ctrl+K</code> 会话搜索替代。</p>
+            <!-- 本地替代：本地知识库检索 -->
             <div class="setting-row"><label class="check-inline"><input type="checkbox" id="as-local-search" /> 本地知识库检索（替代）</label></div>
             <p class="hint">与「知识库」中的「对话时检索知识库」为同一项；关闭后对话不会注入知识库片段。</p>
-            <!-- #4 电脑操控 Beta（不可用）+ 替代 -->
-            <div class="setting-row" id="settings-computer-use"><span>电脑操控 (Beta)</span><span><button class="btn ghost small" type="button" id="as-computer-install" disabled>安装</button> <label class="check-inline"><input type="checkbox" id="as-computer-switch" disabled /> 启用</label></span></div>
-            <p class="hint">电脑操控依赖原生运行时，个人版不提供。可改用「专家工作区」进行本机文件操作，并用「命令护栏」限制危险命令。</p>
-            <div class="row"><button class="btn ghost small" type="button" data-as-goto="workspace">打开专家工作区</button><button class="btn ghost small" type="button" data-as-goto="integrations">打开命令护栏</button></div>
-            <!-- #5 禁止 {name} 操作的应用（#4 子项，不可用）+ 替代 -->
-            <div class="setting-row" id="computer-use-blocked-apps-settings" style="padding-left:18px"><span>禁止 FerriOcto 操作的应用</span><select class="input narrow-input" disabled><option>（不可用）</option></select></div>
-            <p class="hint" style="padding-left:18px">电脑操控子项。「禁止操作的应用」依赖电脑操控，个人版不可用。可在「专家文件与工具」中关闭内置工具，或在「命令护栏」中配置命令黑名单。</p>
-            <div class="row" style="padding-left:18px"><button class="btn ghost small" type="button" data-as-goto="agentfiles">专家文件与工具 · 内置工具开关</button><button class="btn ghost small" type="button" data-as-goto="integrations">命令护栏</button></div>
           </div>
 
           <!-- 组 2：记忆与进化（MemorySettingsPanel） -->
@@ -1536,7 +1521,8 @@
             <!-- #12 {name} 的名字 -->
             <div class="setting-row" id="settings-local-memory-ai-name"><span>FerriOcto 的名字</span><input class="input narrow-input" id="as-agent-name" placeholder="FerriOcto" /></div>
             <!-- #13 回复风格 -->
-            <div class="setting-row" id="settings-tone-style"><span>回复风格 toneStyle</span><select class="input narrow-input" id="as-tone-style"></select></div>
+            <div class="setting-row" id="settings-tone-style"><span>回复风格 toneStyle</span></div>
+            <div class="tone-style-cards" id="as-tone-cards"></div>
             <!-- #14 给 {name} 的指令 -->
             <div id="settings-custom-prompt">
               <div class="setting-row"><span>给 FerriOcto 的指令</span></div>
@@ -1553,10 +1539,6 @@
               <div id="as-tool-mirror"></div>
             </div>
             <div class="row"><button class="btn ghost small" type="button" data-as-goto="agentfiles">专家文件与工具</button><button class="btn ghost small" type="button" data-as-goto="connectors">连接器启停</button><button class="btn ghost small" type="button" data-as-goto="integrations">命令护栏</button></div>
-            <!-- #16 让 {name} 控制浏览器（不可用）+ 替代 -->
-            <div class="setting-row" id="settings-browser-control"><span>让 FerriOcto 控制浏览器</span><span><button class="btn ghost small" type="button" id="as-browser-install" disabled>安装</button> <label class="check-inline"><input type="checkbox" id="as-browser-control" disabled /> 启用</label></span></div>
-            <p class="hint">浏览器控制依赖原生运行时，个人版不提供。可在「连接器」中配置浏览器类 MCP 服务（需自行提供运行时与凭据）。</p>
-            <div class="row"><button class="btn ghost small" type="button" data-as-goto="connectors">打开连接器</button></div>
             <!-- #17 允许模型调用智能体运行时工具 -->
             <div class="setting-row" id="as-runtime-tools"><label class="check-inline"><input type="checkbox" id="as-runtime-tools-cb" /> 允许模型调用智能体运行时工具</label></div>
             <p class="hint">个人版工具调用默认可用；关闭后隐藏并拦截「MCP 工具」入口，模型无法经前端面板发起运行时工具调用。</p>

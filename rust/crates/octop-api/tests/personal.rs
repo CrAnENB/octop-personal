@@ -375,11 +375,17 @@ async fn cors_rejects_foreign_origin_and_host() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(acao.as_deref(), Some("http://127.0.0.1:51234"));
 
-    // Electron shell (null origin) is allowed.
+    // H1: opaque / null origin must NOT be reflected or trusted.
     let (st, acao) = get_with(&app, &[(header::HOST.as_str(), "127.0.0.1:51234"),
                                       (header::ORIGIN.as_str(), "null")]).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(acao.as_deref(), Some("null"));
+    assert!(acao.is_none(), "null origin must not be reflected");
+
+    // A different loopback port is a different origin: never reflected.
+    let (st, acao) = get_with(&app, &[(header::HOST.as_str(), "127.0.0.1:51234"),
+                                      (header::ORIGIN.as_str(), "http://127.0.0.1:9999")]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(acao.is_none(), "mismatched origin must not be reflected");
 
     // Malicious web origin: request succeeds but NO CORS header is reflected,
     // so the browser blocks the JS from reading the response.
@@ -393,8 +399,52 @@ async fn cors_rejects_foreign_origin_and_host() {
                                    (header::ORIGIN.as_str(), "http://evil.example")]).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
-    // No Host header (internal oneshot call) is allowed and reflects nothing.
+    // No Host header (internal oneshot call) is allowed but reflects nothing:
+    // without a validated Host there is no origin to compare against.
     let (st, acao) = get_with(&app, &[(header::ORIGIN.as_str(), "http://127.0.0.1:51234")]).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(acao.as_deref(), Some("http://127.0.0.1:51234"));
+    assert!(acao.is_none(), "no validated Host must not reflect any origin");
+}
+
+/// H1 (CSRF): state-changing requests carrying a foreign Origin are refused
+/// before reaching the handler; the exact Host-derived origin is accepted.
+#[tokio::test]
+async fn cors_blocks_cross_origin_state_change() {
+    use axum::http::header;
+    use axum::middleware;
+    use octop_api::routes_personal::cors;
+
+    let app = Router::new()
+        .route("/api/personal/integrations", axum::routing::post(|| async { "ok" }))
+        .layer(middleware::from_fn(cors));
+
+    async fn post_with(app: &Router, headers: &[(&str, &str)]) -> StatusCode {
+        let mut b = Request::builder().method("POST").uri("/api/personal/integrations");
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        let resp = app.clone().oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
+        resp.status()
+    }
+
+    assert_eq!(
+        post_with(&app, &[(header::HOST.as_str(), "127.0.0.1:51234"),
+                          (header::ORIGIN.as_str(), "https://evil.example")]).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post_with(&app, &[(header::HOST.as_str(), "127.0.0.1:51234"),
+                          (header::ORIGIN.as_str(), "null")]).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post_with(&app, &[(header::HOST.as_str(), "127.0.0.1:51234"),
+                          (header::ORIGIN.as_str(), "http://127.0.0.1:51234")]).await,
+        StatusCode::OK
+    );
+    // No Origin (native client / same-origin fetch) is allowed.
+    assert_eq!(
+        post_with(&app, &[(header::HOST.as_str(), "127.0.0.1:51234")]).await,
+        StatusCode::OK
+    );
 }

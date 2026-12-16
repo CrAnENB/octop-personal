@@ -97,8 +97,33 @@ fn has_credential(provider: &Value) -> bool {
         || !str_at(provider, "token").is_empty()
 }
 
+/// Structural URL check for adapter `base_url` / `service_url` envelopes.
+///
+/// This is deliberately NOT `personal_integrations::is_safe_external_url`:
+/// that helper is an external-network SSRF policy for skill imports and
+/// connection probes, whereas adapter endpoints are user-configured local
+/// services. Loopback and private addresses (`http://127.0.0.1:11434`,
+/// `http://localhost:9000`, ONNX service URLs, ...) are legitimate here and
+/// must keep working. We only enforce URL shape: an http(s) scheme, a
+/// non-empty authority free of whitespace/control characters and userinfo,
+/// so scheme spoofing (`javascript:`, `data:`, `file:`) is rejected.
 fn valid_http_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
+    let url = url.trim();
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    true
 }
 
 fn not_configured(capability: &str, code: &str, message: &str, hint: &str) -> Value {
@@ -415,15 +440,13 @@ pub fn envelope(capability: &str, root: &Value, params: &Value) -> Value {
 }
 
 /// Required credential fields per IM kind (offline preflight only).
-fn required_fields(kind: &str) -> &'static [&'static str] {
-    match kind {
-        "feishu" | "qq" | "wechat" => &["app_id", "app_secret"],
-        "dingtalk" => &["app_key", "app_secret"],
-        "wecom" => &["corp_id", "corp_secret"],
-        "telegram" | "discord" | "slack" => &["bot_token"],
-        "whatsapp" => &["access_token"],
-        _ => &[],
-    }
+/// The schema lives in `channels_gateway` so config presets and preflight
+/// can never drift apart.
+fn required_fields(kind: &str) -> Vec<&'static str> {
+    crate::channels_gateway::credential_spec(kind)
+        .into_iter()
+        .map(|f| f.key)
+        .collect()
 }
 
 fn channel_test_envelope(root: &Value, params: &Value) -> Value {
@@ -440,13 +463,31 @@ fn channel_test_envelope(root: &Value, params: &Value) -> Value {
             "message": "未知 IM 通道类型",
         });
     }
-    // Prefer explicit params credentials, else look them up in the channels domain.
+    // Prefer explicit params credentials, else look them up in the channels
+    // domain. Current config stores an object keyed by kind; the legacy array
+    // shape (entries carrying `kind`) stays readable for existing installs.
     let channels = root.get("channels").cloned().unwrap_or_else(|| json!({}));
-    let stored = channels.get("channels").and_then(Value::as_array)
-        .and_then(|a| a.iter().find(|c| str_at(c, "kind") == kind));
+    let entries = channels.get("channels");
+    let config_key = crate::channels_gateway::canonical_kind(kind).unwrap_or(kind);
+    let stored_obj = entries
+        .and_then(|e| e.get(config_key))
+        .filter(|v| v.is_object())
+        .cloned();
+    let stored_array = entries
+        .and_then(Value::as_array)
+        .and_then(|a| {
+            a.iter().find(|c| {
+                str_at(c, "kind") == kind
+                    || crate::channels_gateway::canonical_kind(&str_at(c, "kind"))
+                        == crate::channels_gateway::canonical_kind(kind)
+            })
+        })
+        .cloned();
+    let stored = stored_obj.or(stored_array);
     let creds = params.get("credentials").and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
         .map(|m| Value::Object(m.clone()))
-        .or_else(|| stored.cloned())
+        .or(stored)
         .unwrap_or_else(|| json!({}));
     let required = required_fields(kind);
     let missing: Vec<&str> = required
@@ -466,7 +507,7 @@ fn channel_test_envelope(root: &Value, params: &Value) -> Value {
         "required_fields": required,
         "missing_fields": missing,
         "message": if valid {
-            "凭证字段齐全。真正的消息收发需平台凭证与常驻网关进程，个人版不内置。"
+            "凭证字段齐全。可在 IM 通道页启动常驻连接。"
         } else {
             "凭证字段缺失，无法进行连接测试。"
         },
@@ -476,7 +517,7 @@ fn channel_test_envelope(root: &Value, params: &Value) -> Value {
 /// Validate credential fields for an IM channel without any network call.
 pub fn channel_test(kind: &str, credentials: &Value) -> Value {
     let mut root = json!({});
-    root["channels"] = json!({"channels": []});
+    root["channels"] = json!({"channels": {}});
     channel_test_envelope(
         &root,
         &json!({"kind": kind, "credentials": credentials}),
@@ -554,6 +595,33 @@ mod tests {
     }
 
     #[test]
+    fn valid_http_url_keeps_local_endpoints_and_rejects_spoofing() {
+        // Local / loopback endpoints are legitimate adapter configuration.
+        for good in [
+            "http://127.0.0.1:11434",
+            "http://localhost:9000",
+            "https://api.example.com",
+            "https://api.openai.com/v1/",
+            "HTTP://127.0.0.1:11434/api/tags",
+        ] {
+            assert!(valid_http_url(good), "should allow {good}");
+        }
+        // Reject scheme spoofing, userinfo and whitespace in the authority.
+        for bad in [
+            "ftp://x",
+            "javascript:alert(1)",
+            "data:text/html;base64,AAAA",
+            "file:///etc/passwd",
+            "http://user@evil",
+            "http://a b",
+            "http://",
+            "https://exa\nmple.com",
+        ] {
+            assert!(!valid_http_url(bad), "should reject {bad}");
+        }
+    }
+
+    #[test]
     fn voice_tts_unconfigured_without_active_provider() {
         let e = envelope("voice.tts", &json!({}), &json!({}));
         assert_eq!(e.get("configured").and_then(Value::as_bool), Some(false));
@@ -624,11 +692,34 @@ mod tests {
         assert_eq!(miss.len(), 1);
         assert_eq!(miss[0], json!("app_secret"));
 
-        let ok = channel_test("telegram", &json!({"bot_token": "123:abc"}));
+        let ok = channel_test("qq", &json!({"app_id": "1020", "secret": "cs"}));
         assert_eq!(ok.get("valid").and_then(Value::as_bool), Some(true));
 
         let unknown = channel_test("myspace", &json!({}));
         assert_eq!(unknown.get("error").and_then(Value::as_str), Some("CHANNEL_KIND_INVALID"));
+    }
+
+    #[test]
+    fn channel_test_reads_stored_credentials_in_both_shapes() {
+        let object_root = json!({"channels": {"channels": {
+            "wechat": {"token": "wx-token", "account_id": "12345"}
+        }}});
+        let r = channel_test_envelope(
+            &object_root,
+            &json!({"kind": "wechat", "credentials": {}}),
+        );
+        assert_eq!(r["valid"], true);
+        assert_eq!(r["required_fields"], json!(["token", "account_id"]));
+
+        let array_root = json!({"channels": {"channels": [
+            {"kind": "dingtalk", "app_key": "key", "app_secret": "sec"}
+        ]}});
+        let r = channel_test_envelope(
+            &array_root,
+            &json!({"kind": "dingtalk", "credentials": {}}),
+        );
+        assert_eq!(r["valid"], true);
+        assert_eq!(r["required_fields"], json!(["app_key", "app_secret"]));
     }
 
     #[test]

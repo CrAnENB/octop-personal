@@ -982,18 +982,17 @@ pub fn uninstall_market(kind: &str) -> ConnResult<Value> {
 
 // ───────────────────────────── custom MCP ─────────────────────────────
 
+// Single SSRF guard for every URL surface (skill import, probe and custom
+// MCP test/RPC). The strict public-host rules and the plaintext-HTTP
+// allowlist now live in one place: `personal_integrations::is_safe_external_url`.
 fn valid_http_url(raw: &str) -> bool {
-    let s = raw.trim();
-    let Some((scheme, rest)) = s.split_once("://") else {
-        return false;
-    };
-    let scheme = scheme.to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return false;
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    !host.is_empty() && !host.chars().any(|c| c.is_whitespace() || c.is_control())
+    crate::personal_integrations::is_safe_external_url(raw)
+}
+
+/// HTTP agent that never follows redirects: a public MCP endpoint must not be
+/// able to redirect the probe into an internal address.
+fn no_redirect_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new().redirects(0).build()
 }
 
 fn clean_kv(
@@ -1270,6 +1269,12 @@ pub fn test_custom(id: &str) -> ConnResult<Value> {
     if url.is_empty() {
         return Err(ConnError::bad("CONNECTOR_URL_INVALID", "缺少 MCP 地址"));
     }
+    if !valid_http_url(&url) {
+        return Err(ConnError::bad(
+            "CONNECTOR_URL_INVALID",
+            "MCP 地址不安全：仅允许公网 HTTPS 地址或白名单中的 HTTP 地址",
+        ));
+    }
     let payload = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -1277,10 +1282,12 @@ pub fn test_custom(id: &str) -> ConnResult<Value> {
         "params": {
             "protocolVersion": "2025-03-26",
             "capabilities": {},
-            "clientInfo": {"name": "Octop Personal", "version": "1.18.0"},
+            "clientInfo": {"name": "Octop Personal", "version": "1.19.0"},
         }
     });
-    let mut req = ureq::post(&url)
+    let agent = no_redirect_agent();
+    let mut req = agent
+        .post(&url)
         .set("Content-Type", "application/json")
         .set("Accept", "application/json, text/event-stream")
         .set("User-Agent", "Octop-Personal/1.7")
@@ -1371,6 +1378,12 @@ pub fn mcp_rpc(id: &str, body: &Value) -> ConnResult<Value> {
     if url.is_empty() {
         return Err(ConnError::bad("CONNECTOR_URL_INVALID", "缺少 MCP 地址"));
     }
+    if !valid_http_url(&url) {
+        return Err(ConnError::bad(
+            "CONNECTOR_URL_INVALID",
+            "MCP 地址不安全：仅允许公网 HTTPS 地址或白名单中的 HTTP 地址",
+        ));
+    }
     let method = body.get("method").and_then(Value::as_str).unwrap_or("tools/list");
     if method != "tools/list" && method != "tools/call" {
         return Err(ConnError::bad(
@@ -1386,7 +1399,9 @@ pub fn mcp_rpc(id: &str, body: &Value) -> ConnResult<Value> {
         ));
     }
     let payload = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-    let mut req = ureq::post(&url)
+    let agent = no_redirect_agent();
+    let mut req = agent
+        .post(&url)
         .set("Content-Type", "application/json")
         .set("Accept", "application/json, text/event-stream")
         .set("User-Agent", "Octop-Personal/1.8")
@@ -1486,6 +1501,13 @@ fn unique_server_name(servers: &Map<String, Value>, base: &str) -> String {
 /// Export custom MCP servers (enabled only) as an `mcpServers` JSON object.
 pub fn export_mcp() -> Value {
     let state = load_state();
+    build_export_servers(&state)
+}
+
+/// Pure builder behind `export_mcp`. Secret-looking `env` / `headers` values
+/// are masked with the same `is_secret_key` / `MASK_SENTINEL` logic used by
+/// the rest of the module so an export never leaks plaintext credentials.
+fn build_export_servers(state: &Map<String, Value>) -> Value {
     let mut servers = Map::new();
     if let Some(arr) = state.get("custom").and_then(Value::as_array) {
         for c in arr {
@@ -1507,14 +1529,14 @@ pub fn export_mcp() -> Value {
                 }
                 if let Some(env) = c.get("env").and_then(Value::as_object) {
                     if !env.is_empty() {
-                        entry.insert("env".into(), Value::Object(env.clone()));
+                        entry.insert("env".into(), mask_map(Some(&Value::Object(env.clone()))));
                     }
                 }
             } else {
                 entry.insert("url".into(), c.get("url").cloned().unwrap_or(json!("")));
                 if let Some(headers) = c.get("headers").and_then(Value::as_object) {
                     if !headers.is_empty() {
-                        entry.insert("headers".into(), Value::Object(headers.clone()));
+                        entry.insert("headers".into(), mask_map(Some(&Value::Object(headers.clone()))));
                     }
                 }
             }
@@ -1692,5 +1714,76 @@ mod tests {
         assert!(normalize_market_entry(&json!({"kind": "custom", "name": "x"}), "").is_none());
         assert!(normalize_market_entry(&json!({"kind": "ok", "description": "no name"}), "").is_none());
         assert!(normalize_market_entry(&json!({"kind": "Bad Kind", "name": "x"}), "").is_none());
+    }
+
+    #[test]
+    fn valid_http_url_rejects_internal_and_accepts_public_https() {
+        for bad in [
+            "http://127.0.0.1:8080/mcp",
+            "http://localhost/mcp",
+            "http://169.254.169.254/latest/meta-data",
+            "http://10.0.0.5/mcp",
+            "http://172.16.0.1/mcp",
+            "http://192.168.1.10/mcp",
+            "http://[::1]:8080/mcp",
+            "http://0x7f000001/mcp",
+            "http://010.0.0.1/mcp",
+            "http://intranet.local/mcp",
+            "http://corp.internal/mcp",
+            "http://box.localdomain/mcp",
+            "http://gw.home.arpa/mcp",
+            "http://singlelabel/mcp",
+        ] {
+            assert!(!valid_http_url(bad), "should reject {bad}");
+        }
+        assert!(valid_http_url("https://mcp.example.com/v2"));
+        assert!(valid_http_url(" https://mcp.example.com/mcp "));
+        // Unified http policy: the three GitHub hosts stay allowed for the
+        // skill importer, otherwise plaintext HTTP needs an env allowlist
+        // entry (exact or sub-domain match); everything else is rejected.
+        assert!(valid_http_url("http://github.com/o/r"));
+        assert!(!valid_http_url("http://mcp.example.com/mcp"));
+    }
+
+    #[test]
+    fn export_mcp_masks_secret_headers_and_env() {
+        let state = json!({
+            "custom": [
+                {
+                    "name": "http-mcp",
+                    "enabled": true,
+                    "transport": "http",
+                    "url": "https://mcp.example.com/mcp",
+                    "headers": {"Authorization": "Bearer secret123", "X-Trace": "trace-1"},
+                },
+                {
+                    "name": "stdio-mcp",
+                    "enabled": true,
+                    "transport": "stdio",
+                    "command": "python",
+                    "env": {"API_KEY": "sk-abc", "PLAIN": "visible"},
+                }
+            ]
+        });
+        let out = build_export_servers(state.as_object().unwrap());
+        let dump = out.to_string();
+        assert!(!dump.contains("secret123"), "Authorization leaked: {dump}");
+        assert!(!dump.contains("sk-abc"), "API_KEY leaked: {dump}");
+        assert_eq!(
+            out["mcpServers"]["http-mcp"]["headers"]["Authorization"],
+            json!(MASK_SENTINEL)
+        );
+        assert_eq!(
+            out["mcpServers"]["http-mcp"]["headers"]["X-Trace"],
+            json!("trace-1")
+        );
+        assert_eq!(
+            out["mcpServers"]["stdio-mcp"]["env"]["API_KEY"],
+            json!(MASK_SENTINEL)
+        );
+        assert_eq!(
+            out["mcpServers"]["stdio-mcp"]["env"]["PLAIN"],
+            json!("visible")
+        );
     }
 }

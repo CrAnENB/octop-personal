@@ -989,7 +989,18 @@ pub fn import_zip(bytes: &[u8], filename: &str, overwrite: bool) -> SkillResult<
 // ───────────────────────────── URL import ─────────────────────────────
 
 fn http_get_bytes(url: &str) -> SkillResult<Vec<u8>> {
-    let resp = ureq::get(url)
+    // SSRF guard: block loopback/private/literal-IP hosts and non-GitHub http
+    // before any socket is opened. Check the final URL again on redirects by
+    // disabling ureq's automatic redirect following (redirects(0)).
+    if !crate::personal_integrations::is_safe_external_url(url) {
+        return Err(SkillError::new(
+            "SKILL_IMPORT_UNSAFE_URL",
+            400,
+            format!("URL is not allowed: {url}"),
+        ));
+    }
+    let agent = ureq::AgentBuilder::new().redirects(0).build();
+    let resp = agent.get(url)
         .set("User-Agent", "Octop-Personal/1.4")
         .timeout(Duration::from_secs(40))
         .call()
@@ -1679,5 +1690,22 @@ mod tests {
             None => std::env::remove_var("OCTOP_HOME"),
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn url_import_rejects_ssrf_targets() {
+        // H3: no network call should be made for loopback/private targets.
+        for bad in [
+            "http://127.0.0.1:8080/skill.zip",
+            "https://127.0.0.1/SKILL.md",
+            "http://localhost/skill.zip",
+            "http://169.254.169.254/latest/SKILL.md",
+            "https://10.0.0.1/skill.zip",
+            "https://192.168.1.1/skill.zip",
+            "https://[::1]/skill.zip",
+        ] {
+            let err = http_get_bytes(bad).unwrap_err();
+            assert_eq!(err.code, "SKILL_IMPORT_UNSAFE_URL", "must reject {bad}");
+        }
     }
 }

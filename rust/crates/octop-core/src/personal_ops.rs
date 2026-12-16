@@ -98,13 +98,66 @@ fn guardrails_config() -> Value {
 
 // ───────────────────────── tool approval decision (pure) ─────────────────────────
 
+/// Normalize a command into comparable tokens.
+///
+/// Whitespace (spaces / tabs / newlines) is collapsed, surrounding quotes are
+/// removed, case is folded, `--` markers are dropped, and adjacent short flags
+/// are merged into one canonical token with sorted letters. The last point
+/// makes `-rf`, `-fr` and `-r -f` all normalize to `-fr`, so splitting flags
+/// cannot bypass the denylist.
+fn command_tokens(s: &str) -> Vec<String> {
+    fn flush(out: &mut Vec<String>, flags: &mut Vec<char>) {
+        if flags.is_empty() {
+            return;
+        }
+        let mut letters = flags.clone();
+        letters.sort_unstable();
+        letters.dedup();
+        out.push(format!("-{}", letters.into_iter().collect::<String>()));
+        flags.clear();
+    }
+
+    let mut out = Vec::new();
+    let mut flags: Vec<char> = Vec::new();
+    for raw in s.split_whitespace() {
+        let token = raw
+            .trim_matches(|c| c == '\'' || c == '"')
+            .to_ascii_lowercase();
+        if token.is_empty() || token == "--" {
+            continue;
+        }
+        if let Some(rest) = token.strip_prefix('-') {
+            if !token.starts_with("--")
+                && !rest.is_empty()
+                && rest.chars().all(|c| c.is_ascii_alphabetic())
+            {
+                flags.extend(rest.chars());
+                continue;
+            }
+        }
+        flush(&mut out, &mut flags);
+        out.push(token);
+    }
+    flush(&mut out, &mut flags);
+    out
+}
+
+/// Whether `needle` occurs as a contiguous token subsequence in `haystack`.
+fn tokens_contain(haystack: &[String], needle: &[String]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    (0..=haystack.len() - needle.len())
+        .any(|i| haystack[i..i + needle.len()].iter().eq(needle.iter()))
+}
+
 /// Decide whether a planned tool action is allowed, denied, or needs approval.
 ///
 /// This is the real decision logic (not a stub): a command matching the
 /// denylist is denied outright; a tool whose name is in `require_approval`
 /// returns `require_approval`; everything else is allowed.
 pub fn decide_tool(tool: &str, command: &str, cfg: &Value) -> Value {
-    let lower = command.to_ascii_lowercase();
+    let cmd_tokens = command_tokens(command);
     let denylist: Vec<String> = cfg
         .get("command_denylist")
         .and_then(Value::as_array)
@@ -117,7 +170,7 @@ pub fn decide_tool(tool: &str, command: &str, cfg: &Value) -> Value {
         .unwrap_or_default();
     if let Some(matched) = denylist
         .iter()
-        .find(|d| !d.is_empty() && lower.contains(&d.to_ascii_lowercase()))
+        .find(|d| !d.trim().is_empty() && tokens_contain(&cmd_tokens, &command_tokens(d)))
     {
         return json!({
             "ok": true,
@@ -445,6 +498,27 @@ mod tests {
     fn decide_tool_allows_benign_tool() {
         let d = decide_tool("read_file", "cat notes.md", &gcfg());
         assert_eq!(d["decision"].as_str(), Some("allowed"));
+    }
+
+    #[test]
+    fn decide_tool_denylist_matches_normalized_token_variants() {
+        let cfg = gcfg();
+        for cmd in [
+            "rm -rf /",
+            "rm\t-rf\t/",
+            "rm -r -f /",
+            "rm -fr /",
+            "echo rm\t-rf\t/ ok",
+            "RM -RF /",
+        ] {
+            let d = decide_tool("shell", cmd, &cfg);
+            assert_eq!(d["decision"].as_str(), Some("denied"), "not denied: {cmd:?}");
+        }
+        let ok = decide_tool("read_file", "git status", &cfg);
+        assert_eq!(ok["decision"].as_str(), Some("allowed"));
+        // A non-contiguous / partial token must not be denied.
+        let ok = decide_tool("read_file", "echo remove -rf", &cfg);
+        assert_eq!(ok["decision"].as_str(), Some("allowed"));
     }
 
     #[test]

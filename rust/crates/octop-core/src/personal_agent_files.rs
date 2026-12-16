@@ -232,6 +232,28 @@ pub fn patch_tool(expert_id: &str, tool: &str, enabled: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static NEXT_TEST_ID: AtomicUsize = AtomicUsize::new(0);
+
+    // Unique per process + call so parallel cargo test runs never share a
+    // directory under personal_root()/agents/.
+    fn unique_expert_id(prefix: &str) -> String {
+        let n = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{}_{}_{}_{}", prefix, std::process::id(), n, nanos)
+    }
+
+    struct DirGuard(PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn daily_filename_validation() {
@@ -246,18 +268,21 @@ mod tests {
     fn expert_id_rejects_traversal() {
         assert!(workspace("../evil").is_err());
         assert!(workspace("a/b").is_err());
-        assert!(workspace("ok-id").is_ok());
+        let ok_id = unique_expert_id("__test_ok_id");
+        let dir = workspace(&ok_id).expect("valid id must be accepted");
+        let _guard = DirGuard(dir);
     }
 
     #[test]
     fn tool_patch_toggles_denylist() {
-        let ed = "__test_expert_files__";
-        let _ = put_tool_settings(ed, &json!({}));
-        let off = patch_tool(ed, "web_search", false);
+        let ed = unique_expert_id("__test_expert_files");
+        let dir = workspace(&ed).expect("test workspace");
+        let _guard = DirGuard(dir);
+        let _ = put_tool_settings(&ed, &json!({}));
+        let off = patch_tool(&ed, "web_search", false);
         assert_eq!(off["ok"], true);
         assert!(off["settings"]["disabled_builtin"].as_array().unwrap().iter().any(|x| x == "web_search"));
-        let on = patch_tool(ed, "web_search", true);
+        let on = patch_tool(&ed, "web_search", true);
         assert!(on["settings"]["disabled_builtin"].as_array().unwrap().is_empty());
-        let _ = fs::remove_dir_all(personal_root().join("agents").join(ed));
     }
 }

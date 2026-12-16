@@ -24,6 +24,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod auth;
+pub mod channels_gateway;
 pub mod config;
 pub mod crypto;
 pub mod db;

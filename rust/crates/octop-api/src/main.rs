@@ -1,7 +1,7 @@
 //! `octop-api` binary:
 //! `octop-api [--config FILE] [--db FILE] [--host H] [--port P] [--dashboard-dir DIR]`
 
-use octop_api::{router, AppState};
+use octop_api::{channels_runtime, router, AppState};
 use octop_core::config;
 use octop_core::db::Database;
 use std::net::SocketAddr;
@@ -155,9 +155,27 @@ async fn run() -> Result<(), String> {
         "octop-api listening on http://{local} (db: {})",
         db_path.display()
     );
+
+    // IM channel gateway: build the shared context from the actual bound port,
+    // register adapters, then auto-start channels enabled in integrations.json.
+    let manager = Arc::new(channels_runtime::ChannelManager::new(Arc::new(
+        channels_runtime::RuntimeContext::new(local.port()),
+    )));
+    channels_runtime::register_builtin(&manager).await;
+    let channels_cfg = octop_core::personal_integrations::get("channels");
+    if let Some(settings) = channels_cfg.get("settings") {
+        for kind in channels_runtime::enabled_channel_kinds(settings) {
+            if let Err(e) = manager.start(&kind).await {
+                eprintln!("octop-api: channel {kind} auto-start skipped: {e}");
+            }
+        }
+    }
+
     axum::serve(
         listener,
-        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        router(state)
+            .layer(axum::Extension(manager))
+            .into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await
     .map_err(|e| e.to_string())

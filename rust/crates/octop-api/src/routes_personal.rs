@@ -138,16 +138,19 @@ pub async fn local_user_middleware(
     next.run(req).await
 }
 
-/// CORS guard for the loopback API.
+/// CORS + CSRF guard for the loopback API.
 ///
-/// The Electron shell loads the UI from `http://127.0.0.1:<port>` (see
-/// `desktop-client/src/main.js` `mainWindow.loadURL`). `/api/personal/*` has no
-/// network-layer token auth, so reflecting an arbitrary `Origin` would let any
-/// web page read local accounts, prompts and workspace files through the
-/// browser. Two checks close that gap:
-///   1. Host must be a loopback host (defeats DNS rebinding). Requests without
-///      a Host header are internal `oneshot` calls in tests and are allowed.
-///   2. Only shell (`null` / `file://`) and loopback origins are reflected.
+/// The Electron shell loads the UI from `http://127.0.0.1:<port>`. This API has
+/// no network-layer token auth, so reflecting a caller-controlled `Origin` (or
+/// trusting `null` / `file://` from an opaque-origin iframe) would let any local
+/// page read and write every endpoint. Checks:
+///   1. Host must be a validated loopback host (defeats DNS rebinding). An
+///      absent Host is an internal in-process call and is allowed.
+///   2. The only acceptable non-empty Origin is exactly `http://{host}`, derived
+///      from that validated Host. `null`, `file://`, prefix matches and any
+///      other value are never reflected.
+///   3. State-changing methods with a non-empty Origin that is not the expected
+///      one are rejected with 403 (CSRF), before the request reaches a handler.
 pub async fn cors(req: axum::extract::Request, next: Next) -> Response {
     // 1) Host allowlist. A browser always sends Host, so a foreign Host here is
     //    a DNS-rebinding attempt; an absent Host is an in-process test request.
@@ -163,21 +166,29 @@ pub async fn cors(req: axum::extract::Request, next: Next) -> Response {
         }
     }
 
-    // 2) Origin allowlist. Reflect only trusted origins, never arbitrary ones.
+    // 2) The expected origin is derived strictly from the validated Host.
+    let expected_origin = host.as_deref().map(|h| format!("http://{h}"));
     let origin = req
         .headers()
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let allowed = origin.is_empty()
-        || origin == "null"
-        || origin.starts_with("file://")
-        || origin.starts_with("http://127.0.0.1:")
-        || origin.starts_with("http://localhost:");
-    // Parse once into a HeaderValue so a malformed origin cannot panic the
-    // middleware (the old `origin.parse().unwrap()` could).
-    let allow_origin = if allowed && !origin.is_empty() {
+    let origin_ok = origin.is_empty()
+        || expected_origin.as_deref().map(|e| e == origin).unwrap_or(false);
+
+    // 3) CSRF: a browser-initiated state change must carry the exact expected
+    //    loopback origin. Checked before next.run so no handler executes.
+    if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
+        && !origin.is_empty()
+        && !origin_ok
+    {
+        return (StatusCode::FORBIDDEN, "forbidden origin").into_response();
+    }
+
+    // Only reflect an exact match; never null/file:// or arbitrary origins.
+    // Parse into HeaderValue so a malformed value cannot panic the middleware.
+    let allow_origin = if !origin.is_empty() && origin_ok {
         origin.parse::<axum::http::HeaderValue>().ok()
     } else {
         None
@@ -2648,7 +2659,27 @@ pub async fn adapter_channel_test(Json(body): Json<Value>) -> Result<Json<Value>
 
 use octop_core::personal_integrations as integrations;
 
-pub async fn integ_list() -> Result<Json<Value>> { Ok(Json(integrations::list())) }
+pub async fn integ_list() -> Result<Json<Value>> {
+    // Defense in depth: sanitize every domain at the API boundary even though
+    // integrations::list() already masks credentials. Keeps {ok,settings,domains}.
+    let v = integrations::list();
+    if v.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Ok(Json(v));
+    }
+    let raw_settings = v.get("settings").cloned().unwrap_or_else(|| json!({}));
+    let settings = raw_settings.as_object().map(|map| {
+        let mut clean = Map::new();
+        for (domain, value) in map {
+            clean.insert(domain.clone(), integrations::sanitize(domain, value));
+        }
+        Value::Object(clean)
+    }).unwrap_or(raw_settings);
+    Ok(Json(json!({
+        "ok": true,
+        "settings": settings,
+        "domains": v.get("domains").cloned().unwrap_or_else(|| json!([])),
+    })))
+}
 pub async fn integ_get(Path(domain): Path<String>) -> Result<Json<Value>> {
     let v = integrations::get(&domain);
     sanitize_integ(v)

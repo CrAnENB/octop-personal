@@ -29,6 +29,9 @@ const MAX_RETRIES = 3;
 const REMIND_LATER_MS = 24 * 60 * 60 * 1000;
 const EMIT_INTERVAL_MS = 180;
 const USER_AGENT = "Octop-Desktop-Updater";
+// Hard ceiling for a single installer download, independent of the (untrusted)
+// manifest. Prevents an allowlisted-but-compromised host from filling the disk.
+const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
 
 // Default release source is the real public GitHub repository. The manifest is
 // served from the `personal` branch root of CrAnENB/octop-personal, and installers
@@ -374,6 +377,16 @@ async function fetchManifest() {
   }
 }
 
+/** Sanitize a manifest-supplied filename so it stays a plain file name inside
+ *  the updates directory: strip path separators/reserved chars, and rewrite
+ *  dot-only names and Windows reserved device names. */
+function sanitizeArtifactName(raw) {
+  let name = String(raw || "OctopDesktop-Personal-Setup.exe").replace(/[\\/:*?"<>|]/g, "_");
+  if (!name.trim()) name = "OctopDesktop-Personal-Setup.exe";
+  if (/^(\.+|CON|PRN|AUX|NUL|COM\d|LPT\d)$/i.test(name)) name = `_${name}`;
+  return name;
+}
+
 /** Accepts both the detailed artifacts form and a flat manifest. */
 function normalizeManifest(data) {
   const channel = String(data.channel || "stable");
@@ -392,6 +405,17 @@ function normalizeManifest(data) {
     : artifact?.url
       ? [artifact.url]
       : [];
+  // A downloadable update must be integrity-checkable. If the manifest omits
+  // sha256 (or supplies a malformed digest), verifyFile() would have nothing
+  // to check and a tampered installer could be accepted. Reject such a
+  // manifest up front — but only when it actually advertises a download URL.
+  // A check-only manifest with no URLs cannot be downloaded anyway, so it is
+  // allowed through for version discovery (download already fails with
+  // "没有可用的下载线路"). verifyFile() enforces sha256 independently.
+  const artifactSha = typeof artifact?.sha256 === "string" ? artifact.sha256.trim().toLowerCase() : "";
+  if (urls.length > 0 && !/^[0-9a-f]{64}$/.test(artifactSha)) {
+    throw new Error("版本清单缺少有效的 SHA-256 校验和");
+  }
   return {
     version: String(data.version).replace(/^v/i, ""),
     notes: typeof data.notes === "string" ? data.notes.slice(0, 4000) : "",
@@ -399,10 +423,10 @@ function normalizeManifest(data) {
     channel,
     artifact: artifact
       ? {
-          name: String(artifact.name || "OctopDesktop-Personal-Setup.exe").replace(/[\\/:*?"<>|]/g, "_"),
+          name: sanitizeArtifactName(artifact.name),
           urls: urls.filter((u) => typeof u === "string").slice(0, 6),
           size: Number(artifact.size) || 0,
-          sha256: typeof artifact.sha256 === "string" ? artifact.sha256.toLowerCase() : "",
+          sha256: artifactSha,
         }
       : null,
   };
@@ -493,10 +517,14 @@ async function verifyFile(file, artifact) {
   if (artifact.size && fs.statSync(file).size !== artifact.size) {
     throw new Error("安装包大小与版本清单不一致，已丢弃");
   }
-  if (artifact.sha256) {
-    const digest = await sha256File(file);
-    if (digest !== artifact.sha256) throw new Error("安装包校验未通过（SHA-256 不匹配），已丢弃");
+  // sha256 is mandatory: normalizeManifest() rejects manifests without one,
+  // and this guard keeps direct callers safe too. Never accept an unverified
+  // installer.
+  if (!/^[0-9a-f]{64}$/.test(String(artifact.sha256 || ""))) {
+    throw new Error("安装包校验未通过（缺少 SHA-256），已丢弃");
   }
+  const digest = await sha256File(file);
+  if (digest !== artifact.sha256) throw new Error("安装包校验未通过（SHA-256 不匹配），已丢弃");
 }
 
 function sleep(ms) {
@@ -522,10 +550,16 @@ function emitProgress(received, total, samples, force = false) {
 async function downloadOnce(url, artifact, session) {
   const target = targetPath(artifact);
   const part = partPath(artifact);
+  // Never trust an unbounded or oversized stream. The ceiling is the smaller
+  // of the manifest size and the hard cap, so a hostile allowlisted host
+  // cannot fill the disk even when the manifest declares size = 0.
+  const capBytes = artifact.size > 0
+    ? Math.min(artifact.size, MAX_DOWNLOAD_BYTES)
+    : MAX_DOWNLOAD_BYTES;
   let offset = 0;
   if (fs.existsSync(part)) {
     const size = fs.statSync(part).size;
-    if (artifact.size && size > artifact.size) fs.rmSync(part, { force: true });
+    if (size > capBytes || (artifact.size && size > artifact.size)) fs.rmSync(part, { force: true });
     else offset = size;
   }
   const headers = { Accept: "application/octet-stream", "Cache-Control": "no-cache" };
@@ -560,6 +594,15 @@ async function downloadOnce(url, artifact, session) {
     let firstChunk = true;
     res.on("data", (chunk) => {
       received += chunk.length;
+      if (received > capBytes) {
+        // Oversized stream: abort and discard the partial file. The message
+        // contains "大小" so the retry handler in runDownload() removes the
+        // .part instead of leaving an unbounded file on disk.
+        done(new Error("安装包大小超过限制，已丢弃"));
+        res.destroy();
+        stream.destroy();
+        return;
+      }
       if (!stream.write(chunk)) res.pause();
       // Report the first bytes immediately so short/slow downloads still show
       // a live progress state instead of only the final 100%.

@@ -15,7 +15,7 @@ API_EXE="${OCTOP_API_EXE:-$ROOT/rust/target/release/octop-api.exe}"
 # OCTOP_DASHBOARD_DIR to override (e.g. the upstream Python dashboard build).
 DASHBOARD_DIR="${OCTOP_DASHBOARD_DIR:-$HERE/personal-ui}"
 ICON="$ROOT/desktop/src/resources/icon.ico"
-VERSION="${OCTOP_VERSION:-1.18.0}"
+VERSION="${OCTOP_VERSION:-1.19.0}"
 
 for required in "$ELECTRON_DIST/electron.exe" "$API_EXE" "$DASHBOARD_DIR/index.html" "$ICON"; do
   if [ ! -e "$required" ]; then

@@ -6,6 +6,8 @@
 
 #![allow(clippy::result_large_err)]
 
+pub mod channels;
+pub mod channels_runtime;
 pub mod error;
 pub mod routes_control;
 pub mod routes_personal;
@@ -403,6 +405,23 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/personal/adapters/{capability}", get(routes_personal::adapter_describe))
         .route("/api/personal/adapters/{capability}/prepare", post(routes_personal::adapter_prepare))
         .route("/api/personal/adapters/channels/test", post(routes_personal::adapter_channel_test))
+        // IM channel gateway runtime (Adapter registered via Extension in main.rs).
+        .route(
+            "/api/personal/channels/status",
+            get(channels_runtime::channel_status),
+        )
+        .route(
+            "/api/personal/channels/{kind}/start",
+            post(channels_runtime::channel_start),
+        )
+        .route(
+            "/api/personal/channels/{kind}/stop",
+            post(channels_runtime::channel_stop),
+        )
+        .route(
+            "/api/personal/channels/{kind}/send-test",
+            post(channels_runtime::channel_send_test),
+        )
         // Pluggable retrieval enhancement (1.15.0 / follow-up four).
         .route("/api/personal/retrieval/status", get(routes_personal::retrieval_status))
         .route("/api/personal/retrieval/embedding-envelope", post(routes_personal::retrieval_embedding_envelope))

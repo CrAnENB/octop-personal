@@ -1,4 +1,4 @@
-/* FerriOcto 个人版 1.18.0 — 经典风格 UI 与功能移植
+/* FerriOcto 个人版 1.19.0 — 经典风格 UI 与功能移植
    对话（流式 / 思考过程 / 用量 / 附件 / 重新生成 / 编辑重发）、会话管理、
    账号管理、头像区积分弹层、第三方模型、设置面板、主题切换、快捷键、
    模型图标 / 倍率 / 右键简介 / 思考强度档位 / 出厂上下文占用 / AI 润色提示词、
@@ -10,7 +10,7 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const APP_VERSION = "1.18.0";
+const APP_VERSION = "1.19.0";
 
 /* Many render functions rebuild an entire list on every refresh. When the
    generated markup is unchanged, skip the innerHTML write (and the handler
@@ -23,6 +23,23 @@ function setHtml(el, html) {
   HTML_SNAPSHOT.set(el, html);
   return true;
 }
+
+/* CSP script-src 'self' blocks inline onerror= attributes. Delegate image
+   fallbacks via a capture-phase listener instead (error does not bubble). */
+document.addEventListener("error", (ev) => {
+  const img = ev.target;
+  if (!(img instanceof HTMLImageElement)) return;
+  const fb = img.getAttribute("data-fallback");
+  if (!fb) return;
+  img.removeAttribute("data-fallback");
+  if (fb === "logo") {
+    img.src = CUSTOM_LOGO;
+  } else if (fb === "emoji") {
+    img.style.display = "none";
+    const sib = img.nextElementSibling;
+    if (sib) sib.style.display = "inline";
+  }
+}, true);
 
 /* ==========================================================================
    全局状态
@@ -272,14 +289,6 @@ function setCollapsed(v) {
 }
 
 const VIEW_TITLES = { chat: "对话", account: "账号管理", providers: "第三方模型", skills: "技能", memory: "记忆", slash: "快捷命令", knowledge: "知识库", experts: "专家", tasks: "定时任务", connectors: "连接器", local: "本地设置" };
-const SECONDARY_VIEWS = ["memory", "slash", "providers", "account", "local"];
-function setNavMore(open) {
-  const panel = $("side-more-panel");
-  const btn = $("side-more-toggle");
-  if (!panel || !btn) return;
-  panel.hidden = !open;
-  btn.setAttribute("aria-expanded", open ? "true" : "false");
-}
 function showView(view) {
   if (!VIEW_TITLES[view]) view = "chat";
   state.view = view;
@@ -290,13 +299,6 @@ function showView(view) {
     if (active) i.setAttribute("aria-current", "page");
     else i.removeAttribute("aria-current");
   });
-  const secondary = SECONDARY_VIEWS.includes(view);
-  if (secondary && !state.settings.navMoreOpen) {
-    state.settings.navMoreOpen = true;
-    saveSettings();
-  }
-  setNavMore(!!state.settings.navMoreOpen);
-  if ($("side-more")) $("side-more").classList.toggle("has-active", secondary);
   document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + view));
   $("view-title").textContent = VIEW_TITLES[view];
   document.querySelectorAll(".top-only-chat").forEach((el) => { el.hidden = view !== "chat"; });
@@ -824,7 +826,7 @@ function modelIconSrc(value) {
 }
 function modelIconImg(src, cls) {
   const fallback = CUSTOM_LOGO;
-  return `<img class="${cls || "model-ic"}" src="${esc(src || fallback)}" alt="" loading="lazy" onerror="this.onerror=null;this.src='${fallback}'" />`;
+  return `<img class="${cls || "model-ic"}" src="${esc(src || fallback)}" alt="" loading="lazy" data-fallback="logo" />`;
 }
 function modelTagHtml(value) {
   if (!value) return "";
@@ -1501,14 +1503,14 @@ async function prefetchAgentDocs(id) {
 /* 官方 PersonalizationPanel 实测唯一数据源：8 项（1 默认 + 7 命名）。
    value 是英文 slug（与 WorkBuddy tone_style 原样透传一致），label 是 zh-cn 显示名。 */
 const AGENT_TONE_STYLES = [
-  { value: "", label: "（默认）" },
-  { value: "professional", label: "专业严谨" },
-  { value: "friendly", label: "亲和友善" },
-  { value: "straightforward", label: "直言不讳" },
-  { value: "creative", label: "天马行空" },
-  { value: "efficient", label: "高效务实" },
-  { value: "sarcastic", label: "毒舌吐槽" },
-  { value: "socratic", label: "启发引导" },
+  { value: "", label: "（默认）", hint: "不设定特定风格。" },
+  { value: "professional", label: "专业严谨", hint: "清晰、准确、值得信赖。" },
+  { value: "friendly", label: "亲和友善", hint: "温暖、平易近人、鼓励支持。" },
+  { value: "straightforward", label: "直言不讳", hint: "简明扼要、不废话、直击要点。" },
+  { value: "creative", label: "天马行空", hint: "富有想象力、善用比喻类比。" },
+  { value: "efficient", label: "高效务实", hint: "最少文字、最大信息量。" },
+  { value: "sarcastic", label: "毒舌吐槽", hint: "犀利吐槽、但绝不伤人。" },
+  { value: "socratic", label: "启发引导", hint: "用提问引导思考、授人以渔。" },
 ];
 const AGENT_TONE_STYLE_MAP = Object.create(null);
 AGENT_TONE_STYLES.forEach((it) => { AGENT_TONE_STYLE_MAP[it.value] = it.label; });
@@ -4247,108 +4249,6 @@ const THEME_VAR_WHITELIST = [
 ];
 const THEME_PACK_PRESETS = [
   { id: "default", name: "默认黑白", light: {}, dark: {} },
-  {
-    id: "forest", name: "森林",
-    light: {
-      "--bg-page": "#fbfdf9", "--bg-layout": "#fbfdf9", "--bg-sidebar": "#f2f7f1",
-      "--bg-secondary": "#eef5ec", "--bg-tertiary": "#e4efe2", "--bg-elevated": "#ffffff",
-      "--bg-hover": "rgba(31, 111, 67, 0.07)", "--bg-active": "rgba(31, 111, 67, 0.13)",
-      "--brand": "#1f6f43", "--brand-hover": "#175a36", "--brand-soft": "rgba(31, 111, 67, 0.1)",
-      "--composer-focus": "#1f6f43", "--sidebar-item-hover": "#e7f0e5",
-      "--sidebar-item-active-bg": "#dfeadd", "--user-bubble-bg": "#e1efe3", "--sidebar-border": "#e2ebe0",
-    },
-    dark: {
-      "--bg-page": "#0b120e", "--bg-layout": "#0b120e", "--bg-sidebar": "#0f1712",
-      "--bg-secondary": "#151f18", "--bg-tertiary": "#1b2820", "--bg-elevated": "#132018",
-      "--brand": "#58c98a", "--brand-hover": "#78d9a2", "--composer-focus": "#58c98a",
-      "--user-bubble-bg": "#1d3226", "--sidebar-item-active-bg": "rgba(88, 201, 138, 0.16)",
-    },
-  },
-  {
-    id: "ocean", name: "海洋",
-    light: {
-      "--bg-page": "#f8fbff", "--bg-layout": "#f8fbff", "--bg-sidebar": "#eff5fc",
-      "--bg-secondary": "#eaf2fb", "--bg-tertiary": "#dfeaf8", "--bg-elevated": "#ffffff",
-      "--bg-hover": "rgba(31, 111, 235, 0.07)", "--bg-active": "rgba(31, 111, 235, 0.13)",
-      "--brand": "#1f6feb", "--brand-hover": "#1859c4", "--brand-soft": "rgba(31, 111, 235, 0.1)",
-      "--composer-focus": "#1f6feb", "--sidebar-item-hover": "#e6effb",
-      "--sidebar-item-active-bg": "#dbe8fa", "--user-bubble-bg": "#dceafc", "--sidebar-border": "#dfe9f6",
-    },
-    dark: {
-      "--bg-page": "#0a1018", "--bg-layout": "#0a1018", "--bg-sidebar": "#0e1622",
-      "--bg-secondary": "#141e2d", "--bg-tertiary": "#1a2638", "--bg-elevated": "#111b29",
-      "--brand": "#6aa8ff", "--brand-hover": "#8ab9ff", "--composer-focus": "#6aa8ff",
-      "--user-bubble-bg": "#1c2f4a", "--sidebar-item-active-bg": "rgba(106, 168, 255, 0.16)",
-    },
-  },
-  {
-    id: "sunset", name: "日落",
-    light: {
-      "--bg-page": "#fffaf6", "--bg-layout": "#fffaf6", "--bg-sidebar": "#fdf1e8",
-      "--bg-secondary": "#fceee3", "--bg-tertiary": "#f8e2d2", "--bg-elevated": "#ffffff",
-      "--bg-hover": "rgba(217, 119, 6, 0.08)", "--bg-active": "rgba(217, 119, 6, 0.15)",
-      "--brand": "#c2541a", "--brand-hover": "#a24514", "--brand-soft": "rgba(194, 84, 26, 0.1)",
-      "--composer-focus": "#c2541a", "--sidebar-item-hover": "#fbe8da",
-      "--sidebar-item-active-bg": "#f7dcc8", "--user-bubble-bg": "#fbe3d1", "--sidebar-border": "#f4e2d4",
-    },
-    dark: {
-      "--bg-page": "#140e0a", "--bg-layout": "#140e0a", "--bg-sidebar": "#1b130d",
-      "--bg-secondary": "#251a12", "--bg-tertiary": "#302218", "--bg-elevated": "#20160f",
-      "--brand": "#f59e5b", "--brand-hover": "#fbb47e", "--composer-focus": "#f59e5b",
-      "--user-bubble-bg": "#3a2618", "--sidebar-item-active-bg": "rgba(245, 158, 91, 0.18)",
-    },
-  },
-  {
-    id: "rose", name: "玫瑰",
-    light: {
-      "--bg-page": "#fffafb", "--bg-layout": "#fffafb", "--bg-sidebar": "#fdf0f3",
-      "--bg-secondary": "#fcecf0", "--bg-tertiary": "#f8dfe6", "--bg-elevated": "#ffffff",
-      "--bg-hover": "rgba(219, 39, 119, 0.07)", "--bg-active": "rgba(219, 39, 119, 0.13)",
-      "--brand": "#be185d", "--brand-hover": "#a0134e", "--brand-soft": "rgba(190, 24, 93, 0.1)",
-      "--composer-focus": "#be185d", "--sidebar-item-hover": "#fbe4ea",
-      "--sidebar-item-active-bg": "#f7d6e0", "--user-bubble-bg": "#fbdde7", "--sidebar-border": "#f5e1e7",
-    },
-    dark: {
-      "--bg-page": "#130c10", "--bg-layout": "#130c10", "--bg-sidebar": "#1a1016",
-      "--bg-secondary": "#24161e", "--bg-tertiary": "#2f1c27", "--bg-elevated": "#1f131a",
-      "--brand": "#f472b6", "--brand-hover": "#f898c9", "--composer-focus": "#f472b6",
-      "--user-bubble-bg": "#3a1f2e", "--sidebar-item-active-bg": "rgba(244, 114, 182, 0.18)",
-    },
-  },
-  {
-    id: "cyber", name: "赛博",
-    light: {
-      "--bg-page": "#f7f9fc", "--bg-layout": "#f7f9fc", "--bg-sidebar": "#eef3f9",
-      "--bg-secondary": "#e9f0f8", "--bg-tertiary": "#dde8f4", "--bg-elevated": "#ffffff",
-      "--brand": "#0891b2", "--brand-hover": "#0e7490", "--brand-soft": "rgba(8, 145, 178, 0.12)",
-      "--composer-focus": "#0891b2", "--sidebar-item-active-bg": "#d8e9f3", "--user-bubble-bg": "#d9eef6",
-    },
-    dark: {
-      "--bg-page": "#070b12", "--bg-layout": "#070b12", "--bg-sidebar": "#0a111b",
-      "--bg-secondary": "#0f1a28", "--bg-tertiary": "#142335", "--bg-elevated": "#0c1622",
-      "--text-primary": "#e6faff", "--text-secondary": "rgba(200, 240, 255, 0.72)",
-      "--brand": "#22d3ee", "--brand-hover": "#67e8f9", "--composer-focus": "#22d3ee",
-      "--user-bubble-bg": "#0f2f3d", "--sidebar-item-active-bg": "rgba(34, 211, 238, 0.16)",
-      "--border-primary": "rgba(34, 211, 238, 0.18)",
-    },
-  },
-  {
-    id: "paper", name: "纸质护眼",
-    light: {
-      "--bg-page": "#f8f3e7", "--bg-layout": "#f8f3e7", "--bg-sidebar": "#f1ead9",
-      "--bg-secondary": "#f2ecdd", "--bg-tertiary": "#e9e0cc", "--bg-elevated": "#fdf9ef",
-      "--text-primary": "#3b3226", "--text-secondary": "#6b5f4e",
-      "--border-primary": "#ddd3bd", "--brand": "#7a5c2e", "--brand-hover": "#63491f",
-      "--composer-bg": "#fdf9ef", "--composer-border": "#ddd3bd", "--composer-focus": "#7a5c2e",
-      "--sidebar-item-active-bg": "#e6dcc6", "--user-bubble-bg": "#ebe2cd",
-    },
-    dark: {
-      "--bg-page": "#17140f", "--bg-layout": "#17140f", "--bg-sidebar": "#1d1912",
-      "--bg-secondary": "#241f17", "--bg-tertiary": "#2c261c", "--bg-elevated": "#201b14",
-      "--brand": "#d8b56c", "--brand-hover": "#e7c886", "--composer-focus": "#d8b56c",
-      "--user-bubble-bg": "#332b1f", "--sidebar-item-active-bg": "rgba(216, 181, 108, 0.18)",
-    },
-  },
 ];
 let appliedThemeVars = [];
 
@@ -5370,7 +5270,7 @@ function renderSkillMarket() {
   setHtml(box, m.skills.map((s) => {
     const icon = String(s.icon || "");
     const iconHtml = /^https?:\/\//i.test(icon)
-      ? `<img src="${esc(icon)}" alt="" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='inline'" /><span class="mk-emoji" style="display:none">🧩</span>`
+      ? `<img src="${esc(icon)}" alt="" loading="lazy" data-fallback="emoji" /><span class="mk-emoji" style="display:none">🧩</span>`
       : `<span class="mk-emoji">${esc(icon || "🧩")}</span>`;
     const meta = [s.publisher, s.version ? "v" + s.version : ""].filter(Boolean).join(" · ");
     const busy = m.installing === s.slug;
@@ -5691,7 +5591,7 @@ async function loadExpertMarket(force = false) {
 function expertMarketIconHtml(it) {
   const emoji = it.icon || expertIconEmoji(it.icon_name);
   if (/^https?:\/\//i.test(String(it.icon_url || ""))) {
-    return `<img src="${esc(it.icon_url)}" alt="" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='inline'" /><span class="mk-emoji" style="display:none">${esc(emoji)}</span>`;
+    return `<img src="${esc(it.icon_url)}" alt="" loading="lazy" data-fallback="emoji" /><span class="mk-emoji" style="display:none">${esc(emoji)}</span>`;
   }
   return `<span class="mk-emoji">${esc(emoji)}</span>`;
 }
@@ -7410,13 +7310,6 @@ function bindEvents() {
   $("settings-done").addEventListener("click", closeSettings);
   $("settings-modal").addEventListener("click", (e) => { if (e.target === $("settings-modal")) closeSettings(); });
 
-  // 侧栏「更多功能」折叠
-  $("side-more-toggle").addEventListener("click", () => {
-    state.settings.navMoreOpen = !state.settings.navMoreOpen;
-    saveSettings();
-    setNavMore(state.settings.navMoreOpen);
-  });
-
   // 全局快捷键
   document.addEventListener("keydown", (e) => {
     const ctrl = e.ctrlKey || e.metaKey;
@@ -7510,7 +7403,6 @@ function migrateLocalStorageKeys() {
   state.reasoning = loadReasoningPrefs();
   applyTheme();
   setCollapsed(state.settings.sidebarCollapsed);
-  setNavMore(!!state.settings.navMoreOpen);
   updateHint();
   bindEvents();
   loadSlashCommands();
@@ -7668,6 +7560,7 @@ function openFeatureWindow(id) {
 function closeFeatureWindow(mask) {
   if (!mask) return;
   mask.hidden = true;
+  if (mask.id === "integrations-window") stopChannelPolling();
   restoreFeatureCards();
 }
 function topFeatureWindow() {
@@ -7679,6 +7572,8 @@ function topFeatureWindow() {
   return null;
 }
 function closeAllFeatureWindows() {
+  const chWin = $("integrations-window");
+  if (chWin && !chWin.hidden) stopChannelPolling();
   Object.values(FEATURE_MODALS).forEach((id) => { const el = $(id); if (el) el.hidden = true; });
   restoreFeatureCards();
 }
@@ -8683,6 +8578,20 @@ function toneStyleOptions(current) {
   if (v && !opts.some((it) => it.value === v)) opts.push({ value: v, label: v });
   return opts;
 }
+/* 回复风格卡片：官方 PersonalizationPanel 的 8 档卡片式选择（名称 + 说明）。
+   非常规/旧值由 toneStyleOptions 补入为无说明卡片，避免丢失用户已有选择。 */
+function renderToneCards(current) {
+  const box = $("as-tone-cards");
+  if (!box) return;
+  const v = String(current || "").trim();
+  const opts = toneStyleOptions(v);
+  setHtml(box, opts.map((o) => {
+    const meta = AGENT_TONE_STYLES.find((it) => it.value === o.value);
+    const active = o.value === v;
+    const hint = meta ? meta.hint : "";
+    return `<button type="button" class="tone-card${active ? " active" : ""}" data-tone="${esc(o.value)}" aria-pressed="${active ? "true" : "false"}"><span class="tone-card-name">${esc(o.label)}</span><span class="tone-card-hint">${esc(hint)}</span></button>`;
+  }).join(""));
+}
 /* 渲染 #as-tool-control：镜像每专家内置工具开关（复用 #af-tools 的状态源）+ 入口按钮。
    复用项 #15：勾选调用 setAgentBuiltinTool（与 #af-tools 同一函数），不新建存储。 */
 function renderToolControlMirror() {
@@ -8724,8 +8633,7 @@ async function loadAgentSettingsWindow() {
   applyTeamGate();
   // #2 经济模式
   setChecked("as-economy-mode", a.economyMode !== false);
-  // #3 全应用检索（原生置灰）+ 本地替代：以既有知识库开关为真正生效源。
-  const appSearch = $("as-all-app-search"); if (appSearch) { appSearch.value = "unavailable"; appSearch.disabled = true; }
+  // #3 本地替代：以既有知识库开关为真正生效源。
   if (typeof loadKnowledge === "function") { try { await loadKnowledge(); } catch { /* ignore */ } }
   const kbOn = !!(state.knowledge && state.knowledge.enabled !== false);
   if (a.localSearchEnabled !== kbOn) { a.localSearchEnabled = kbOn; saveSettings(); }
@@ -8750,6 +8658,7 @@ async function loadAgentSettingsWindow() {
     setHtml(toneSel, opts.map((o) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join(""));
     toneSel.value = a.toneStyle || "";
   }
+  renderToneCards(a.toneStyle);
   setVal("as-custom-prompt", a.customPrompt);
   // #15 工具管控镜像
   const sel = $("as-tool-expert");
@@ -8758,9 +8667,6 @@ async function loadAgentSettingsWindow() {
     if (state.expertId) sel.value = state.expertId;
     await loadToolControlDisabled(sel.value);
   } else renderToolControlMirror();
-  // #16 浏览器控制（原生置灰）
-  const browserSwitch = $("as-browser-control"); if (browserSwitch) { browserSwitch.checked = false; browserSwitch.disabled = true; }
-  const browserInstall = $("as-browser-install"); if (browserInstall) browserInstall.disabled = true;
   // #17 运行时工具
   setChecked("as-runtime-tools-cb", a.runtimeToolsEnabled !== false);
 }
@@ -8798,6 +8704,21 @@ function bindAgentSettings() {
     else if (t.id === "as-custom-prompt") { a.customPrompt = t.value; saveSettings(); }
   });
   win.addEventListener("click", (e) => {
+    const toneCard = e.target.closest(".tone-card");
+    if (toneCard) {
+      const value = toneCard.dataset.tone || "";
+      const a = agentSettings();
+      a.toneStyle = value; saveSettings();
+      const cards = $("as-tone-cards");
+      if (cards) cards.querySelectorAll(".tone-card").forEach((c) => {
+        const on = c === toneCard;
+        c.classList.toggle("active", on);
+        c.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+      const toneSel = $("as-tone-style");
+      if (toneSel) toneSel.value = value;
+      return;
+    }
     const b = e.target.closest("[data-as-goto]");
     if (!b) return;
     const where = b.dataset.asGoto;
@@ -9124,7 +9045,181 @@ const INT_LABELS = {
   require_approval: "需审批的操作（逗号分隔）", command_denylist: "命令黑名单（逗号分隔）",
   max_shell_timeout_sec: "Shell 超时（秒）",
 };
-const INT_LIST_FIELDS = new Set(["providers", "models", "channels", "runners", "require_approval", "command_denylist"]);
+const INT_LIST_FIELDS = new Set(["providers", "models", "runners", "require_approval", "command_denylist"]);
+
+/* ---------- IM 渠道配置面板（channels 域专用，5 个官方 Bot） ----------
+   凭证读写走 GET/PUT /api/personal/integrations/channels，运行状态走
+   /api/personal/channels/status。字段密钥与后端 sanitize 掩码保持一致：
+   secret / app_secret / token 渲染为密码框，回显 "********" 时不回写。 */
+const CHANNEL_DEFS = [
+  {
+    kind: "feishu", name: "飞书", form: "官方长连接",
+    fields: [
+      { key: "app_id", label: "App ID", type: "text" },
+      { key: "app_secret", label: "App Secret", type: "password" },
+    ],
+    hint: "凭证获取：飞书开放平台 > 应用详情 > 凭证与基础信息（企业自建应用，开通长连接事件订阅）。",
+  },
+  {
+    kind: "dingtalk", name: "钉钉", form: "官方 Bot",
+    fields: [
+      { key: "app_key", label: "App Key", type: "text" },
+      { key: "app_secret", label: "App Secret", type: "password" },
+    ],
+    hint: "凭证获取：钉钉开放平台 > 应用开发 > 凭证管理（企业内部应用机器人）。",
+  },
+  {
+    kind: "wecom", name: "企业微信", form: "官方 AI Bot",
+    fields: [
+      { key: "bot_id", label: "Bot ID", type: "text" },
+      { key: "secret", label: "Secret", type: "password" },
+      { key: "ws_url", label: "WebSocket 地址", type: "text" },
+    ],
+    hint: "凭证获取：企业微信管理后台 > 智能机器人（AI Bot）> 获取 Bot ID / Secret / WS 地址。",
+  },
+  {
+    kind: "qq", name: "QQ", form: "官方 Bot",
+    fields: [
+      { key: "app_id", label: "App ID", type: "text" },
+      { key: "secret", label: "Secret", type: "password" },
+    ],
+    hint: "凭证获取：QQ 开放平台 > 应用管理 > 机器人（获取 AppID 与 Secret）。",
+  },
+  {
+    kind: "wechat", name: "微信", form: "iLink Bot（非个人号）",
+    fields: [
+      { key: "token", label: "会话 Token", type: "password" },
+      { key: "account_id", label: "账号 ID", type: "text" },
+    ],
+    hint: "通过 iLink Bot 扫码绑定，不是个人微信号；会话凭证过期需重新扫码。",
+  },
+];
+let chPollTimer = null;
+
+function normalizeChannelCreds(settings) {
+  const ch = settings && settings.channels;
+  return (ch && typeof ch === "object" && !Array.isArray(ch)) ? ch : {};
+}
+function readChannelCreds(card) {
+  const creds = {};
+  let configured = true;
+  card.querySelectorAll("[data-ch-key]").forEach((el) => {
+    const k = el.dataset.chKey;
+    const v = String(el.value || "").trim();
+    if (el.type === "password") {
+      if (v && v !== "********") creds[k] = v; // 掩码哨兵不回写，保留后端已存密钥
+      if (!v) configured = false;
+    } else {
+      if (v) creds[k] = v; else configured = false;
+    }
+  });
+  return { creds, configured };
+}
+function channelCardHtml(def, cred) {
+  const fields = def.fields.map((f) => {
+    const saved = !!(cred && cred[f.key]);
+    const val = (f.type === "password" && saved) ? "********" : ((cred && cred[f.key]) || "");
+    const ph = f.type === "password" ? (saved ? "已保存，留空保持不变" : "请输入") : "";
+    return `<label class="ch-field"><span>${esc(f.label)}</span><input class="input" type="${f.type}" data-ch-key="${esc(f.key)}" value="${esc(val)}" placeholder="${esc(ph)}" autocomplete="off" /></label>`;
+  }).join("");
+  return `<div class="ch-card" data-kind="${esc(def.kind)}">
+    <div class="ch-card-head">
+      <div class="ch-title"><strong>${esc(def.name)}</strong><span class="ch-form">${esc(def.form)}</span></div>
+      <span class="ch-badge" data-role="badge">未配置</span>
+    </div>
+    <div class="ch-fields">${fields}</div>
+    <div class="ch-actions">
+      <button class="btn primary small" data-act="save" type="button">保存凭证</button>
+      <button class="btn ghost small" data-act="start" type="button">启动连接</button>
+      <button class="btn ghost small" data-act="stop" type="button">停止连接</button>
+      <button class="btn ghost small" data-act="test" type="button">发送测试消息</button>
+      <button class="btn ghost small" data-act="refresh" type="button">刷新状态</button>
+    </div>
+    <div class="ch-foot">${esc(def.hint)}</div>
+    <div class="ch-err" data-role="err" hidden></div>
+  </div>`;
+}
+async function renderChannelsPanel() {
+  const box = $("int-config"); if (!box) return;
+  let creds = {};
+  try {
+    const res = await api("/api/personal/integrations/channels");
+    creds = normalizeChannelCreds(res && res.settings);
+  } catch { /* 凭证接口暂不可用时仍渲染空表单，允许用户先填写 */ }
+  const cards = CHANNEL_DEFS.map((def) => channelCardHtml(def, creds[def.kind])).join("");
+  setHtml(box, `<p class="ch-note">每个渠道独立保存凭证并管理连接；状态每 5 秒自动刷新。凭证仅存本机，密钥以掩码显示。</p><div class="ch-grid">${cards}</div>`);
+  box.querySelectorAll(".ch-card").forEach((card) => {
+    const { configured } = readChannelCreds(card);
+    const badge = card.querySelector('[data-role="badge"]');
+    if (badge) { badge.textContent = configured ? "已配置" : "未配置"; badge.className = configured ? "ch-badge configured" : "ch-badge"; }
+  });
+  await refreshChannelStatus();
+}
+async function refreshChannelStatus() {
+  const box = $("int-config"); if (!box) return;
+  try {
+    const d = await api("/api/personal/channels/status");
+    const byKind = new Map(((d && d.channels) || []).map((c) => [c.kind, c]));
+    box.querySelectorAll(".ch-card").forEach((card) => updateChannelBadge(card, byKind.get(card.dataset.kind)));
+  } catch { /* 状态接口尚未就绪时保留当前徽标，不影响凭证填写 */ }
+}
+function updateChannelBadge(card, st) {
+  const badge = card.querySelector('[data-role="badge"]');
+  const errBox = card.querySelector('[data-role="err"]');
+  if (!badge) return;
+  const { configured } = readChannelCreds(card);
+  let text = configured ? "已配置" : "未配置";
+  let cls = configured ? "ch-badge configured" : "ch-badge";
+  if (st && st.last_error) { text = "连接错误"; cls = "ch-badge error"; }
+  else if (st && st.running) { text = "运行中"; cls = "ch-badge running"; }
+  badge.textContent = text;
+  badge.className = cls;
+  if (errBox) {
+    if (st && st.last_error) { errBox.textContent = String(st.last_error); errBox.hidden = false; }
+    else { errBox.textContent = ""; errBox.hidden = true; }
+  }
+}
+function startChannelPolling() {
+  stopChannelPolling();
+  chPollTimer = setInterval(() => {
+    const win = $("integrations-window");
+    const sel = $("int-domain");
+    if (!win || win.hidden || !sel || sel.value !== "channels") { stopChannelPolling(); return; }
+    void refreshChannelStatus();
+  }, 5000);
+}
+function stopChannelPolling() {
+  if (chPollTimer) { clearInterval(chPollTimer); chPollTimer = null; }
+}
+async function saveChannelCreds(card, kind) {
+  const { creds } = readChannelCreds(card);
+  try {
+    await api("/api/personal/integrations/channels", "PUT", { channels: { [kind]: creds } });
+    toast("凭证已保存");
+    await renderChannelsPanel();
+  } catch (e) { toast(`保存失败：${e.message}`); }
+}
+async function channelAction(card, kind, action) {
+  const { configured } = readChannelCreds(card);
+  if ((action === "start" || action === "send-test") && !configured) { toast("请先填写凭证"); return; }
+  const label = action === "start" ? "连接已启动" : action === "stop" ? "连接已停止" : "测试消息已发送";
+  try {
+    const r = await api(`/api/personal/channels/${encodeURIComponent(kind)}/${action}`, "POST");
+    if (r && r.ok === false) toast(`操作失败：${r.message || r.error || "未知错误"}`);
+    else toast(label);
+    await refreshChannelStatus();
+  } catch (e) { toast(`操作失败：${e.message}`); }
+}
+function channelPanelClick(e) {
+  const btn = e.target && e.target.closest && e.target.closest(".ch-actions [data-act]");
+  if (!btn) return;
+  const card = btn.closest(".ch-card"); if (!card) return;
+  const kind = card.dataset.kind;
+  const act = btn.dataset.act;
+  if (act === "save") void saveChannelCreds(card, kind);
+  else if (act === "start" || act === "stop" || act === "test") void channelAction(card, kind, act === "test" ? "send-test" : act);
+  else if (act === "refresh") void refreshChannelStatus();
+}
 async function loadIntegrationsWindow() {
   const msg = $("int-msg"); if (msg) msg.hidden = true;
   try { await loadIntegDomain(intUI.domain); } catch (e) { if (msg) { msg.textContent = e.message; msg.hidden = false; } }
@@ -9164,6 +9259,15 @@ async function loadAdapterStatus() {
 async function loadIntegDomain(domain) {
   intUI.domain = domain;
   const sel = $("int-domain"); if (sel) sel.value = domain;
+  const isChannels = domain === "channels";
+  const toolbar = $("int-generic-toolbar");
+  if (toolbar) toolbar.hidden = isChannels;
+  if (isChannels) {
+    stopChannelPolling();
+    await renderChannelsPanel();
+    startChannelPolling();
+    return;
+  }
   const d = await api(`/api/personal/integrations/${encodeURIComponent(domain)}`);
   const cfg = d.settings || {};
   const box = $("int-config"); if (!box) return;
@@ -9219,6 +9323,7 @@ async function checkIntegCommand() {
   if ($("ws-git-commit")) $("ws-git-commit").addEventListener("click", () => wsGit("commit"));
   if ($("ws-cp-create")) $("ws-cp-create").addEventListener("click", createWsCheckpoint);
   if ($("int-domain")) $("int-domain").addEventListener("change", (e) => loadIntegDomain(e.target.value).catch((err) => toast(err.message)));
+  if ($("int-config")) $("int-config").addEventListener("click", channelPanelClick); // 事件委托：卡片重建不重复绑定
   if ($("int-refresh")) $("int-refresh").addEventListener("click", () => loadIntegDomain(intUI.domain).catch((err) => toast(err.message)));
   if ($("int-save")) $("int-save").addEventListener("click", saveInteg);
   if ($("int-probe")) $("int-probe").addEventListener("click", probeInteg);

@@ -367,7 +367,41 @@ function createSplashWindow() {
 }
 
 function isLocalUrl(url) {
-  return typeof url === "string" && url.startsWith(backendUrl);
+  // Structural comparison, not a string prefix: a crafted URL such as
+  // `http://127.0.0.1:<port>.evil.example/` must NOT be mistaken for the
+  // local dashboard. Parse both sides and compare the security-sensitive
+  // components; reject anything that fails to parse.
+  if (typeof url !== "string" || !backendUrl) return false;
+  try {
+    const parsed = new URL(url);
+    const base = new URL(backendUrl);
+    return (
+      parsed.protocol === "http:" &&
+      parsed.hostname === "127.0.0.1" &&
+      parsed.port === base.port &&
+      parsed.username === "" &&
+      parsed.password === ""
+    );
+  } catch {
+    return false;
+  }
+}
+
+// Only hand browser-navigable URLs to the system shell. `file:` and
+// `javascript:` are deliberately excluded (they can execute local code or
+// script in another context). The custom protocol is limited to the single
+// URL the bundled dashboard actually uses to hand off to the official client.
+const SAFE_EXTERNAL_SCHEMES = new Set(["http:", "https:"]);
+const SAFE_CUSTOM_URLS = new Set(["workbuddy://knowledge"]);
+function isSafeExternalUrl(url) {
+  if (typeof url !== "string") return false;
+  try {
+    const parsed = new URL(url);
+    if (SAFE_EXTERNAL_SCHEMES.has(parsed.protocol)) return true;
+    return SAFE_CUSTOM_URLS.has(url.trim().toLowerCase());
+  } catch {
+    return false;
+  }
 }
 
 function createMainWindow() {
@@ -406,7 +440,7 @@ function createMainWindow() {
     if (isLocalUrl(url)) {
       return { action: "allow" };
     }
-    if (/^(https?:\/\/|workbuddy:\/\/)/i.test(url)) {
+    if (isSafeExternalUrl(url)) {
       shell.openExternal(url).catch(() => {});
     }
     return { action: "deny" };
@@ -414,7 +448,7 @@ function createMainWindow() {
   mainWindow.webContents.on("will-navigate", (event, url) => {
     if (isLocalUrl(url)) return;
     event.preventDefault();
-    if (/^(https?:\/\/|workbuddy:\/\/)/i.test(url)) shell.openExternal(url).catch(() => {});
+    if (isSafeExternalUrl(url)) shell.openExternal(url).catch(() => {});
   });
 
   mainWindow.on("close", (event) => {
@@ -604,14 +638,19 @@ if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   // The dashboard is a 2D local web UI; software rendering avoids GPU-process
-  // crashes on VMs / remote desktops where D3D is unavailable, and the Chromium
-  // sandbox is disabled so the shell also starts inside restricted sessions.
+  // crashes on VMs / remote desktops where D3D is unavailable. Keep the
+  // Chromium renderer sandbox enabled: both BrowserWindows already request
+  // `sandbox: true`, and a global `--no-sandbox` would silently disable that
+  // containment. If a restricted session genuinely cannot start with the
+  // sandbox, opt in explicitly via `FERRIOCTO_NO_SANDBOX=1` and accept the risk.
   app.disableHardwareAcceleration();
   app.commandLine.appendSwitch("disable-gpu");
   app.commandLine.appendSwitch("disable-gpu-compositing");
   app.commandLine.appendSwitch("disable-gpu-sandbox");
   app.commandLine.appendSwitch("in-process-gpu");
-  app.commandLine.appendSwitch("no-sandbox");
+  if ((process.env.FERRIOCTO_NO_SANDBOX || "").trim() === "1") {
+    app.commandLine.appendSwitch("no-sandbox");
+  }
   app.on("second-instance", () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore();

@@ -24,6 +24,143 @@ fn err(code: &'static str, status: u16, msg: impl Into<String>) -> IntegError {
     IntegError { code, status, message: msg.into() }
 }
 
+/// SSRF guard shared by the connection probe, the skill URL importer and the
+/// custom-MCP test/RPC paths.
+///
+/// Only https is universally allowed, and only for public DNS hosts. Plain
+/// http is restricted to the three GitHub hosts the skill importer downloads
+/// from plus any host explicitly named in the `OCTOP_MCP_HTTP_ALLOW`
+/// environment variable (comma-separated, exact or sub-domain match).
+/// Loopback, private, link-local and literal IP targets - in every common
+/// notation, including the `.local` / `.internal` / `.localdomain` /
+/// `.home.arpa` suffixes - are always rejected so a remote page cannot use
+/// this loopback sidecar to reach the local network.
+pub fn is_safe_external_url(url: &str) -> bool {
+    let url = url.trim();
+    let (scheme, rest) = match url.split_once("://") {
+        Some((s, r)) => (s.to_ascii_lowercase(), r),
+        None => return false,
+    };
+    if scheme != "https" && scheme != "http" {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    // Reject userinfo tricks such as `github.com@127.0.0.1`.
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.is_empty()
+        || host_port.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    if host_port.starts_with('[') {
+        // Bracketed IPv6 literal (::1, fc00::/7, fe80::/10, mapped v4...).
+        return false;
+    }
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() || !host_looks_public(&host) {
+        return false;
+    }
+    if scheme == "http" {
+        const GITHUB_HTTP_ALLOWED: &[&str] = &[
+            "github.com",
+            "raw.githubusercontent.com",
+            "codeload.github.com",
+        ];
+        return GITHUB_HTTP_ALLOWED.contains(&host.as_str())
+            || host_in_http_allowlist(&host);
+    }
+    true
+}
+
+/// Strict public-host check shared by every caller. Combines the original
+/// `is_ip_literal_host` rejection with the stricter custom-MCP rules:
+/// reserved local suffixes are refused and a public host must be a FQDN with
+/// an alphabetic TLD.
+fn host_looks_public(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if host == "localhost"
+        || [".localhost", ".local", ".internal", ".localdomain", ".home.arpa"]
+            .iter()
+            .any(|s| host.ends_with(s))
+    {
+        return false;
+    }
+    if is_ip_literal_host(host) {
+        return false;
+    }
+    // A public hostname must be a FQDN with an alphabetic TLD.
+    let Some((_name, tld)) = host.rsplit_once('.') else {
+        return false;
+    };
+    !tld.is_empty() && tld.chars().all(|c| c.is_ascii_alphabetic())
+}
+
+fn is_ip_literal_host(host: &str) -> bool {
+    if host.parse::<std::net::Ipv4Addr>().is_ok() || host.parse::<std::net::Ipv6Addr>().is_ok() {
+        return true;
+    }
+    if host.contains(':') {
+        // Unbracketed IPv6.
+        return true;
+    }
+    // Decimal / hex integer encodings of IPv4 (2130706433, 0x7f000001).
+    if let Some(hex) = host.strip_prefix("0x") {
+        return !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit());
+    }
+    if host.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    // Dotted decimal / octal encodings where every part is numeric, covering
+    // odd leading-zero forms `Ipv4Addr` may refuse to parse (010.0.0.1).
+    if host
+        .split('.')
+        .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+    {
+        return true;
+    }
+    // Explicit private / reserved ranges, including odd leading-zero forms
+    // that `Ipv4Addr` may refuse to parse.
+    for prefix in ["127.", "10.", "192.168.", "169.254.", "0.0.0.0"] {
+        if host.starts_with(prefix) {
+            return true;
+        }
+    }
+    if let Some(second) = host.strip_prefix("172.").and_then(|r| r.split('.').next()) {
+        if let Ok(n) = second.parse::<u8>() {
+            if (16..=31).contains(&n) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Hosts explicitly allowed for plaintext HTTP by the operator via the
+/// comma-separated `OCTOP_MCP_HTTP_ALLOW` variable (exact or sub-domain match).
+fn host_in_http_allowlist(host: &str) -> bool {
+    let Ok(allow) = std::env::var("OCTOP_MCP_HTTP_ALLOW") else {
+        return false;
+    };
+    allow
+        .split(',')
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .any(|h| {
+            let h = h.trim_end_matches('.').to_ascii_lowercase();
+            host == h || host.ends_with(&format!(".{h}"))
+        })
+}
+
 fn file() -> PathBuf { personal_root().join("integrations.json") }
 
 const DOMAINS: &[&str] = &[
@@ -62,7 +199,7 @@ fn defaults(domain: &str) -> Value {
         "acp" => json!({"runners": {}}),
         "tls" => json!({"enabled": false, "domain": "", "email": ""}),
         "observability" => json!({"langfuse": {"enabled": false, "public_key": "", "host": "https://cloud.langfuse.com", "secret_key_set": false}, "cls": {"enabled": false, "region": "", "topic_id": ""}}),
-        "channels" => json!({"channels": []}),
+        "channels" => json!({"channels": {}}),
         "guardrails" => json!({
             "require_approval": ["shell", "file_delete"],
             "command_denylist": ["rm -rf /", "format c:", "del /f /s /q"],
@@ -74,7 +211,18 @@ fn defaults(domain: &str) -> Value {
 
 pub fn list() -> Value {
     match load_all() {
-        Ok(root) => json!({"ok": true, "settings": root, "domains": DOMAINS}),
+        Ok(root) => {
+            // Never expose raw credentials through the bulk list endpoint.
+            // sanitize() is idempotent and leaves non-credential domains intact.
+            let settings = root.as_object().map(|map| {
+                let mut clean = serde_json::Map::new();
+                for (domain, value) in map {
+                    clean.insert(domain.clone(), sanitize(domain, value));
+                }
+                Value::Object(clean)
+            }).unwrap_or(root);
+            json!({"ok": true, "settings": settings, "domains": DOMAINS})
+        }
         Err(e) => json!({"ok": false, "error": e.code, "message": e.message}),
     }
 }
@@ -144,7 +292,10 @@ fn merge_config(existing: Value, patch: &Value) -> Value {
 /// Remove secret values before returning to the UI (masking like upstream).
 pub fn sanitize(domain: &str, settings: &Value) -> Value {
     let mut v = settings.clone();
-    let secret_keys = ["api_key", "secret_key", "token", "app_secret", "access_token", "password"];
+    let secret_keys = [
+        "api_key", "secret_key", "token", "app_secret", "app_key", "secret", "access_token",
+        "password",
+    ];
     fn walk(v: &mut Value, keys: &[&str]) {
         match v {
             Value::Object(map) => {
@@ -165,6 +316,17 @@ pub fn sanitize(domain: &str, settings: &Value) -> Value {
     v
 }
 
+/// Credential fields for the channel form, sourced from the single schema in
+/// `channels_gateway` so the UI and the offline preflight agree.
+fn credential_fields_json(kind: &str) -> Value {
+    Value::Array(
+        crate::channels_gateway::credential_spec(kind)
+            .into_iter()
+            .map(|f| f.to_value())
+            .collect(),
+    )
+}
+
 /// Preset catalogue (voice / media providers) — from upstream presets.
 pub fn presets(kind: &str) -> Value {
     match kind {
@@ -179,9 +341,11 @@ pub fn presets(kind: &str) -> Value {
             {"id":"local","display_name":"本地服务","capabilities":["stt","tts"],"base_url":"http://127.0.0.1:9000"}
         ]}),
         "channels" => json!({"ok": true, "kinds": [
-            {"kind":"feishu","label":"飞书"},{"kind":"dingtalk","label":"钉钉"},{"kind":"qq","label":"QQ"},
-            {"kind":"wechat","label":"微信"},{"kind":"wecom","label":"企业微信"},{"kind":"telegram","label":"Telegram"},
-            {"kind":"discord","label":"Discord"},{"kind":"slack","label":"Slack"},{"kind":"whatsapp","label":"WhatsApp"}
+            {"kind":"feishu","label":"飞书","hint":"飞书开放平台企业自建应用凭证","fields":credential_fields_json("feishu")},
+            {"kind":"dingtalk","label":"钉钉","hint":"钉钉开放平台 Stream 模式机器人","fields":credential_fields_json("dingtalk")},
+            {"kind":"wecom","label":"企业微信 AI Bot","hint":"企业微信 AI Bot（第三方 wecom-aibot-sdk），ws_url 非 websocket_url","fields":credential_fields_json("wecom")},
+            {"kind":"qq","label":"QQ","hint":"QQ 开放平台 Bot v2，clientSecret 映射为 secret","fields":credential_fields_json("qq")},
+            {"kind":"wechat","label":"微信（iLink Bot）","hint":"微信 iLink Bot 扫码绑定所得 token；非个人微信号","fields":credential_fields_json("wechat")}
         ]}),
         _ => json!({"ok": false, "error": "PRESET_KIND_INVALID", "message": "未知预设类型"}),
     }
@@ -192,10 +356,13 @@ pub fn presets(kind: &str) -> Value {
 pub fn probe(base_url: &str) -> Value {
     let url = base_url.trim();
     if url.is_empty() { return json!({"ok": false, "reachable": false, "message": "未配置服务地址"}); }
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return json!({"ok": false, "reachable": false, "message": "地址须以 http:// 或 https:// 开头"});
+    if !is_safe_external_url(url) {
+        return json!({"ok": false, "reachable": false, "message": "地址不在允许范围"});
     }
-    match ureq::get(url).timeout(Duration::from_secs(6)).call() {
+    // ureq 2.x configures redirects on the Agent. Disable them so a trusted
+    // host cannot 30x-redirect the probe into a loopback/private address.
+    let agent = ureq::AgentBuilder::new().redirects(0).build();
+    match agent.get(url).timeout(Duration::from_secs(6)).call() {
         Ok(resp) => json!({"ok": true, "reachable": true, "status": resp.status()}),
         Err(ureq::Error::Status(code, _)) => json!({"ok": true, "reachable": true, "status": code}),
         Err(e) => json!({"ok": false, "reachable": false, "message": e.to_string()}),
@@ -209,12 +376,42 @@ pub fn check_command(command: &str) -> Value {
         .unwrap_or_else(|_| defaults("guardrails"));
     let denylist: Vec<String> = cfg.get("command_denylist").and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-    let lower = command.to_ascii_lowercase();
-    let hit = denylist.iter().find(|d| !d.is_empty() && lower.contains(&d.to_ascii_lowercase()));
+    let tokens = normalized_command_tokens(command);
+    let hit = denylist.iter().find(|d| contains_token_sequence(&tokens, &normalized_command_tokens(d)));
     match hit {
         Some(d) => json!({"ok": true, "allowed": false, "reason": "command_denied", "matched": d}),
         None => json!({"ok": true, "allowed": true, "reason": "ok", "require_approval": cfg.get("require_approval").cloned().unwrap_or(json!([]))}),
     }
+}
+
+/// Normalize a command into lowercase tokens: split on any whitespace
+/// (spaces, tabs, newlines) and expand combined short flags (`-rf` -> `-r`,
+/// `-f`) so the same dangerous command written with different spacing or flag
+/// grouping still matches a denylist entry.
+fn normalized_command_tokens(command: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in command.to_ascii_lowercase().split_whitespace() {
+        if token.len() > 2 && token.starts_with('-') && !token.starts_with("--")
+            && token[1..].chars().all(|c| c.is_ascii_alphabetic())
+        {
+            for c in token[1..].chars() {
+                out.push(format!("-{c}"));
+            }
+        } else {
+            out.push(token.to_string());
+        }
+    }
+    out
+}
+
+/// True only when `needle` appears as a contiguous token subsequence of
+/// `haystack` (token-level, not substring, matching).
+fn contains_token_sequence(haystack: &[String], needle: &[String]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    (0..=haystack.len() - needle.len())
+        .any(|i| haystack[i..i + needle.len()] == needle[..])
 }
 
 #[cfg(test)]
@@ -239,6 +436,40 @@ mod tests {
     }
 
     #[test]
+    fn channel_secrets_are_masked_in_both_shapes() {
+        // New object shape keyed by kind.
+        let object_cfg = json!({"channels": {
+            "feishu": {"app_id": "cli_a", "app_secret": "fs-secret"},
+            "dingtalk": {"app_key": "dt-key", "app_secret": "dt-secret"},
+            "qq": {"app_id": "1020", "secret": "qq-secret"},
+            "wechat": {"token": "wx-token", "account_id": "12345"}
+        }});
+        let clean = sanitize("channels", &object_cfg);
+        let ch = &clean["channels"];
+        assert_eq!(ch["feishu"]["app_id"], "cli_a");
+        assert_eq!(ch["feishu"]["app_secret"], "********");
+        assert_eq!(ch["dingtalk"]["app_key"], "********");
+        assert_eq!(ch["dingtalk"]["app_secret"], "********");
+        assert_eq!(ch["qq"]["app_id"], "1020");
+        assert_eq!(ch["qq"]["secret"], "********");
+        assert_eq!(ch["wechat"]["token"], "********");
+        assert_eq!(ch["wechat"]["account_id"], "12345");
+
+        // Legacy array shape (entries carry a `kind`).
+        let array_cfg = json!({"channels": [
+            {"kind": "wecom", "bot_id": "bot-a", "secret": "wc-secret", "ws_url": "wss://x"}
+        ]});
+        let clean = sanitize("channels", &array_cfg);
+        assert_eq!(clean["channels"][0]["secret"], "********");
+        assert_eq!(clean["channels"][0]["bot_id"], "bot-a");
+        assert_eq!(clean["channels"][0]["ws_url"], "wss://x");
+
+        // Empty values stay empty rather than becoming a mask sentinel.
+        let empty = sanitize("channels", &json!({"channels": {"qq": {"secret": ""}}}));
+        assert_eq!(empty["channels"]["qq"]["secret"], "");
+    }
+
+    #[test]
     fn guardrail_denies_dangerous_command() {
         let r = check_command("sudo rm -rf /");
         assert_eq!(r["allowed"], false);
@@ -250,5 +481,134 @@ mod tests {
     fn probe_rejects_bad_url() {
         assert_eq!(probe("")["reachable"], false);
         assert_eq!(probe("ftp://x")["reachable"], false);
+        // H4: loopback / private / literal-IP targets must be refused.
+        for bad in [
+            "http://127.0.0.1:22",
+            "https://127.0.0.1",
+            "http://localhost:8080",
+            "http://10.0.0.5",
+            "http://172.16.0.1",
+            "http://192.168.1.1",
+            "http://169.254.169.254/latest/meta-data",
+            "http://0.0.0.0",
+            "https://[::1]",
+        ] {
+            let r = probe(bad);
+            assert_eq!(r["reachable"], false, "probe must reject {bad}");
+            assert_eq!(r["message"], "地址不在允许范围");
+        }
+    }
+
+    #[test]
+    fn is_safe_external_url_allowlist() {
+        for good in [
+            "https://example.com/skill.zip",
+            "https://codeload.github.com/o/r/zip/HEAD",
+            "https://raw.githubusercontent.com/o/r/main/SKILL.md",
+            "http://github.com/o/r",
+            "http://raw.githubusercontent.com/o/r/main/SKILL.md",
+            "http://codeload.github.com/o/r/zip/HEAD",
+        ] {
+            assert!(is_safe_external_url(good), "should allow {good}");
+        }
+        for bad in [
+            "http://example.com/x.zip",
+            "http://127.0.0.1:22",
+            "https://127.0.0.1",
+            "http://localhost:8080",
+            "https://10.1.2.3",
+            "https://172.31.255.254",
+            "https://192.168.0.1",
+            "https://169.254.169.254",
+            "https://0.0.0.0",
+            "https://[::1]",
+            "https://2130706433",
+            "https://0x7f000001",
+            "https://010.0.0.1",
+            "https://213.070.643.3",
+            // Reserved local suffixes from the strict custom-MCP check.
+            "https://intranet.local/x",
+            "https://corp.internal/x",
+            "https://box.localdomain/x",
+            "https://gw.home.arpa/x",
+            // A public host must be a FQDN with an alphabetic TLD.
+            "https://singlelabel",
+            "https://foo.123",
+            "https://github.com@127.0.0.1/x",
+            "file:///etc/passwd",
+            "ftp://example.com",
+        ] {
+            assert!(!is_safe_external_url(bad), "should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn http_plaintext_allowlist_env() {
+        // GitHub stays accepted without any env configuration (skill importer).
+        assert!(is_safe_external_url("http://github.com/o/r"));
+        // An unrelated public http host stays rejected by default.
+        assert!(!is_safe_external_url("http://allow.example.org/mcp"));
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("OCTOP_MCP_HTTP_ALLOW", v),
+                    None => std::env::remove_var("OCTOP_MCP_HTTP_ALLOW"),
+                }
+            }
+        }
+        let _env = EnvGuard(std::env::var_os("OCTOP_MCP_HTTP_ALLOW"));
+        std::env::set_var("OCTOP_MCP_HTTP_ALLOW", " allow.example.org, github.com ");
+        assert!(is_safe_external_url("http://allow.example.org/mcp"));
+        assert!(is_safe_external_url("http://sub.allow.example.org/mcp"));
+        assert!(!is_safe_external_url("http://not-example.org/mcp"));
+        // The env allowlist never bypasses the strict public-host check.
+        assert!(!is_safe_external_url("http://allow.example.org.local/mcp"));
+    }
+
+    #[test]
+    fn guardrail_denies_whitespace_and_flag_variants() {
+        assert_eq!(check_command("rm\t-rf\t/")["allowed"], false);
+        assert_eq!(check_command("rm  -rf  /")["allowed"], false);
+        assert_eq!(check_command("rm -r -f /")["allowed"], false);
+        assert_eq!(check_command("git status")["allowed"], true);
+    }
+
+    #[test]
+    fn list_masks_secrets_after_put() {
+        // H2: PUT a credential then confirm the bulk list never echoes it.
+        use crate::personal::TEST_HOME_LOCK;
+        struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(v) => std::env::set_var(self.0, v),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+        let _lock = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("octop-integ-list-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+        let _g1 = EnvGuard("FERRIOCTO_HOME", std::env::var_os("FERRIOCTO_HOME"));
+        let _g2 = EnvGuard("OCTOP_HOME", std::env::var_os("OCTOP_HOME"));
+        std::env::set_var("FERRIOCTO_HOME", &root);
+        std::env::set_var("OCTOP_HOME", &root);
+
+        let put_result = put("media", &json!({"api_key": "sk-SECRET123", "enabled": true}));
+        assert_eq!(put_result["ok"], true);
+        let listed = list();
+        assert_eq!(listed["ok"], true);
+        assert!(
+            !listed.to_string().contains("sk-SECRET123"),
+            "plaintext secret leaked in list(): {listed}"
+        );
+        assert_eq!(listed["settings"]["media"]["api_key"], "********");
+        drop(_g1);
+        drop(_g2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
