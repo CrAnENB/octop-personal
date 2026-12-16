@@ -178,6 +178,17 @@ fn load_all() -> IResult<Value> {
             root[*d] = defaults(d);
         }
     }
+    // Backward compatibility: guardrails configs saved before `security_level`
+    // existed (or with a null value) are read back as the default tier.
+    if let Some(guardrails) = root.get_mut("guardrails") {
+        let missing = guardrails
+            .get("security_level")
+            .map(|v| !v.is_string())
+            .unwrap_or(true);
+        if missing {
+            guardrails["security_level"] = json!("default");
+        }
+    }
     Ok(root)
 }
 
@@ -201,9 +212,11 @@ fn defaults(domain: &str) -> Value {
         "observability" => json!({"langfuse": {"enabled": false, "public_key": "", "host": "https://cloud.langfuse.com", "secret_key_set": false}, "cls": {"enabled": false, "region": "", "topic_id": ""}}),
         "channels" => json!({"channels": {}}),
         "guardrails" => json!({
+            "security_level": "default",
             "require_approval": ["shell", "file_delete"],
             "command_denylist": ["rm -rf /", "format c:", "del /f /s /q"],
             "max_shell_timeout_sec": 120,
+            "block_official_channel": false,
         }),
         _ => json!({}),
     }
@@ -367,6 +380,34 @@ pub fn probe(base_url: &str) -> Value {
         Err(ureq::Error::Status(code, _)) => json!({"ok": true, "reachable": true, "status": code}),
         Err(e) => json!({"ok": false, "reachable": false, "message": e.to_string()}),
     }
+}
+
+/// Read the three-tier security level from the `guardrails` domain.
+///
+/// Levels: `"chat_only"` (no tools injected), `"default"` (safe A-class tools)
+/// and `"full_access"`. Missing/blank/legacy configs are treated as
+/// `"default"` for backward compatibility.
+pub fn guardrails_security_level() -> String {
+    let cfg = load_all()
+        .map(|r| r.get("guardrails").cloned().unwrap_or_else(|| defaults("guardrails")))
+        .unwrap_or_else(|_| defaults("guardrails"));
+    cfg.get("security_level")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string()
+}
+
+/// Privacy switch: when `guardrails.block_official_channel` is true, requests
+/// routed to the official WorkBuddy/CodeBuddy cloud endpoint are refused so
+/// conversations and images never leave the machine via that channel.
+pub fn official_channel_blocked() -> bool {
+    load_all()
+        .map(|r| r.get("guardrails").cloned().unwrap_or_else(|| defaults("guardrails")))
+        .ok()
+        .and_then(|cfg| cfg.get("block_official_channel").and_then(Value::as_bool))
+        .unwrap_or(false)
 }
 
 /// Guardrail check for a planned shell command (upstream `security.py` +

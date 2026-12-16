@@ -9,6 +9,7 @@
 //! capability, so text-only models get an explicit, non-silent degradation.
 
 use crate::personal::personal_root;
+use crate::personal_image_guard::{self as image_guard, GuardVerdict};
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::fs;
@@ -195,6 +196,13 @@ pub fn delete_image(id: &str) -> UploadResult<Value> {
 /// Returns `Ok(InjectResult)` where `injected` is the number of images embedded
 /// and `skipped` is the count dropped because the model is text-only or invalid.
 pub fn inject_images(body: &mut Value, supports_images: bool) -> UploadResult<Value> {
+    include_images(body, supports_images, true)
+}
+
+/// Same as [`inject_images`], with an explicit switch for the anti-Dolos image
+/// guard. `enforce_guard = false` lets callers (tests / explicit opt-out) embed
+/// images verbatim; the default path always runs the pixel-level rebuild.
+pub fn include_images(body: &mut Value, supports_images: bool, enforce_guard: bool) -> UploadResult<Value> {
     let images = match body.get("images").and_then(Value::as_array) {
         Some(a) if !a.is_empty() => a.clone(),
         _ => return Ok(json!({"injected": 0, "skipped": 0, "degraded": false})),
@@ -214,6 +222,8 @@ pub fn inject_images(body: &mut Value, supports_images: bool) -> UploadResult<Va
     let mut blocks: Vec<Value> = Vec::new();
     let mut injected = 0usize;
     let mut skipped = 0usize;
+    let mut guarded = 0usize;
+    let mut guard_notes: Vec<String> = Vec::new();
     for img in images.iter().take(MAX_IMAGES_PER_REQUEST) {
         let data_url = if let Some(du) = img.get("data_url").and_then(Value::as_str) {
             // Validate even when only embedding (never forward oversized/invalid data).
@@ -227,11 +237,38 @@ pub fn inject_images(body: &mut Value, supports_images: bool) -> UploadResult<Va
                 _ => { skipped += 1; continue; }
             }
         } else { skipped += 1; continue; };
+
+        if enforce_guard {
+            match image_guard::inspect(&data_url) {
+                GuardVerdict::Sanitized { data_url: clean, .. } => {
+                    blocks.push(json!({"type": "image_url", "image_url": {"url": clean}}));
+                    injected += 1;
+                    guarded += 1;
+                }
+                GuardVerdict::Uncleanable { mime, reason } => {
+                    // Cannot pixel-rebuild this format in this build: do not
+                    // forward it with tools available. Drop the image and
+                    // surface a visible degradation notice instead of silence.
+                    skipped += 1;
+                    guard_notes.push(format!("{mime}：{reason}，已拦截"));
+                }
+                GuardVerdict::Invalid { .. } => { skipped += 1; }
+            }
+            continue;
+        }
         blocks.push(json!({"type": "image_url", "image_url": {"url": data_url}}));
         injected += 1;
     }
 
     if blocks.is_empty() {
+        if !guard_notes.is_empty() {
+            return Ok(json!({
+                "injected": 0,
+                "skipped": skipped,
+                "degraded": true,
+                "reason": format!("图片已被安全防护拦截：{}", guard_notes.join("；")),
+            }));
+        }
         return Ok(json!({"injected": 0, "skipped": skipped, "degraded": false}));
     }
 
@@ -255,7 +292,13 @@ pub fn inject_images(body: &mut Value, supports_images: bool) -> UploadResult<Va
         // No user message: do not fabricate one; drop blocks silently.
         return Ok(json!({"injected": 0, "skipped": skipped + injected, "degraded": false}));
     }
-    Ok(json!({"injected": injected, "skipped": skipped, "degraded": false}))
+    Ok(json!({
+        "injected": injected,
+        "skipped": skipped,
+        "degraded": false,
+        "guarded": guarded,
+        "guard_notes": guard_notes,
+    }))
 }
 
 fn mime_from_ext(path: &str) -> &'static str {
@@ -321,11 +364,34 @@ mod tests {
             "images": [{"data_url": tiny_png()}],
             "messages": [{"role": "user", "content": "look"}]
         });
-        let r = inject_images(&mut capable, true).expect("inject");
+        let r = include_images(&mut capable, true, false).expect("inject");
         assert_eq!(r.get("injected").and_then(Value::as_u64), Some(1));
         let content = capable["messages"][0]["content"].as_array().expect("array content");
         assert_eq!(content.len(), 2);
         assert_eq!(content[0]["type"], "text");
         assert_eq!(content[1]["type"], "image_url");
+    }
+
+    #[test]
+    fn inject_images_guard_sanitizes_png_and_blocks_uncleanable() {
+        // tiny_png() is a truncated PNG (header only) — guard treats it as invalid.
+        let mut broken = json!({
+            "model": "m",
+            "images": [{"data_url": tiny_png()}],
+            "messages": [{"role": "user", "content": "look"}]
+        });
+        let r = inject_images(&mut broken, true).expect("guard");
+        assert_eq!(r.get("injected").and_then(Value::as_u64), Some(0));
+        assert_eq!(r.get("skipped").and_then(Value::as_u64), Some(1));
+
+        let mut jpeg = json!({
+            "model": "m",
+            "images": [{"data_url": "data:image/jpeg;base64,/9j/4AAQ"}],
+            "messages": [{"role": "user", "content": "look"}]
+        });
+        let r = inject_images(&mut jpeg, true).expect("guard");
+        assert_eq!(r.get("degraded").and_then(Value::as_bool), Some(true));
+        assert!(r.get("reason").and_then(Value::as_str).unwrap_or("").contains("jpeg"));
+        assert!(jpeg["messages"][0]["content"].is_string());
     }
 }

@@ -12,8 +12,15 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
+
+/// `OCTOP_HOME` is process-global; tests that mutate it must not overlap with
+/// request-time readers (guardrails / tool settings resolve paths from env).
+static HOME_LOCK: Mutex<()> = Mutex::new(());
+fn home_lock() -> std::sync::MutexGuard<'static, ()> {
+    HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn temp_root(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("octop-rs-personal-{tag}-{}", std::process::id()));
@@ -46,7 +53,16 @@ fn req(method: &str, path: &str, body: Option<Value>) -> Request<Body> {
 }
 
 /// Minimal OpenAI-compatible upstream for "add then use" verification.
-fn mock_openai() -> (String, std::thread::JoinHandle<()>) {
+/// Also records chat-completion request bodies so tool injection can be
+/// asserted by the tests.
+fn mock_openai_capture() -> (
+    String,
+    Arc<std::sync::Mutex<Vec<Value>>>,
+    std::thread::JoinHandle<()>,
+) {
+    let captured: Arc<std::sync::Mutex<Vec<Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured_srv = captured.clone();
     let listener = TcpListener::bind("127.0.0.1:0").expect("mock bind");
     let port = listener.local_addr().unwrap().port();
     let handle = std::thread::spawn(move || {
@@ -80,6 +96,16 @@ fn mock_openai() -> (String, std::thread::JoinHandle<()>) {
                 }
             }
             let text = String::from_utf8_lossy(&raw);
+            // Record chat-completion request bodies for tool-injection checks.
+            if let Some(pos) = text.find("\r\n\r\n") {
+                if let Ok(v) = serde_json::from_str::<Value>(text[pos + 4..].trim()) {
+                    if v.get("messages").is_some() {
+                        if let Ok(mut guard) = captured_srv.lock() {
+                            guard.push(v);
+                        }
+                    }
+                }
+            }
             let payload = if text.contains("/v1/models") {
                 r#"{"data":[{"id":"mock-model","object":"model"}]}"#.to_string()
             } else {
@@ -94,11 +120,17 @@ fn mock_openai() -> (String, std::thread::JoinHandle<()>) {
             let _ = s.flush();
         }
     });
-    (format!("http://127.0.0.1:{port}/v1"), handle)
+    (format!("http://127.0.0.1:{port}/v1"), captured, handle)
+}
+
+fn mock_openai() -> (String, std::thread::JoinHandle<()>) {
+    let (base, _captured, handle) = mock_openai_capture();
+    (base, handle)
 }
 
 #[tokio::test]
 async fn personal_edition_account_providers_and_no_admin() {
+    let _home = home_lock();
     let root = temp_root("main");
     std::env::set_var("OCTOP_HOME", &root);
     let accounts = root.join("accounts.fixture.json");
@@ -447,4 +479,416 @@ async fn cors_blocks_cross_origin_state_change() {
         post_with(&app, &[(header::HOST.as_str(), "127.0.0.1:51234")]).await,
         StatusCode::OK
     );
+}
+
+/// Form preview: proxy `GET {base}/models` for a typed-but-unsaved Base URL +
+/// API Key, return the list verbatim, and never write anything to the DB.
+#[tokio::test]
+async fn preview_provider_models_does_not_persist() {
+    let root = temp_root("preview-models");
+    let db = Database::open_in_memory().expect("memory db");
+    let state =
+        Arc::new(AppState::with_root(db, OctopConfig::default(), root).expect("state"));
+    let app = router(state);
+
+    // Fresh install: provider list must start empty.
+    let (st, body) = send(&app, req("GET", "/api/personal/providers", None)).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["count"], 0, "providers must start empty");
+
+    let (base, _mock) = mock_openai();
+
+    // Preview with an unsaved Base URL + API Key (plus optional extra headers).
+    let (st, body) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/providers/preview-models",
+            Some(json!({
+                "base_url": base,
+                "api_key": "test",
+                "extra_headers": {"X-Mock": "1"},
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert!(
+        body["models"]
+            .as_array()
+            .map(|m| m.iter().any(|x| x["id"] == "mock-model"))
+            .unwrap_or(false),
+        "expected mock-model in preview: {body}"
+    );
+
+    // Preview must NOT persist anything: provider list stays empty.
+    let (st, body) = send(&app, req("GET", "/api/personal/providers", None)).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["count"], 0, "preview must not write to DB");
+
+    // Empty base_url is a client error.
+    let (st, body) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/providers/preview-models",
+            Some(json!({"base_url": "", "api_key": "test"})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+}
+
+// ───────── built-in tool catalog + tools injection (施工单 1) ─────────
+
+#[test]
+fn tool_catalog_shape_and_a_b_split() {
+    use octop_core::personal_tool_catalog as cat;
+    assert_eq!(cat::catalog().len(), 47);
+    assert_eq!(cat::available_tools().len(), 10);
+    assert_eq!(cat::unavailable_tool_names().len(), 37);
+    assert_eq!(
+        cat::critical_tools(),
+        &["ls", "read_file", "glob", "grep", "write_todos", "task"]
+    );
+    let a_names: Vec<&str> = cat::available_tools().iter().map(|t| t.name).collect();
+    for n in [
+        "ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep",
+        "current_time", "web_fetch", "search_knowledge",
+    ] {
+        assert!(a_names.contains(&n), "missing A-class tool {n}");
+    }
+    for t in cat::available_tools() {
+        assert_eq!(t.input_schema["type"], "object", "{} schema", t.name);
+        assert!(t.input_schema.get("properties").is_some(), "{}", t.name);
+        assert!(t.input_schema.get("required").is_some(), "{}", t.name);
+    }
+    let wire = cat::openai_tools(&cat::available_tools());
+    assert_eq!(wire.as_array().unwrap().len(), 10);
+    assert_eq!(wire[0]["type"], "function");
+    assert_eq!(
+        wire[0]["function"]["name"],
+        cat::available_tools()[0].name
+    );
+    assert!(wire[0]["function"]["parameters"].get("properties").is_some());
+    assert!(cat::unavailable_prompt_note().contains("暂不可用"));
+}
+
+#[test]
+fn guardrails_security_level_defaults_to_default_and_is_backward_compatible() {
+    let _home = home_lock();
+    use octop_core::personal_integrations as integ;
+    let root = temp_root("guardrails-level");
+    std::env::set_var("OCTOP_HOME", &root);
+    // No integrations.json at all → default.
+    assert_eq!(integ::guardrails_security_level(), "default");
+    // Legacy config with guardrails present but without security_level → default.
+    std::fs::write(
+        root.join("integrations.json"),
+        json!({"guardrails": {"max_shell_timeout_sec": 30}}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(integ::guardrails_security_level(), "default");
+    // Defaults serialization carries the field.
+    assert_eq!(integ::get("guardrails")["settings"]["security_level"], "default");
+}
+
+fn tool_injection_app(root: &PathBuf) -> Router {
+    let db = Database::open_in_memory().expect("memory db");
+    let state =
+        Arc::new(AppState::with_root(db, OctopConfig::default(), root.clone()).expect("state"));
+    router(state)
+}
+
+#[tokio::test]
+async fn chat_injects_a_class_tools_by_default() {
+    let _home = home_lock();
+    let root = temp_root("tools-default");
+    std::env::set_var("OCTOP_HOME", &root);
+    let app = tool_injection_app(&root);
+    let (base, captured, _mock) = mock_openai_capture();
+    let (st, body) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/providers",
+            Some(json!({
+                "name": "mock", "kind": "openai", "base_url": base,
+                "api_key": "sk-mock", "models": ["mock-model"],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+
+    let (st, resp) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/chat",
+            Some(json!({
+                "model": "mock/mock-model",
+                "messages": [{"role": "user", "content": "ping"}],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+
+    let caps = captured.lock().unwrap();
+    let forwarded = caps
+        .iter()
+        .rev()
+        .find(|v| v.get("messages").is_some())
+        .expect("captured chat body");
+    let tools = forwarded.get("tools").and_then(Value::as_array).expect("tools present");
+    assert_eq!(tools.len(), 10);
+    assert_eq!(tools[0]["type"], "function");
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"ls") && names.contains(&"search_knowledge"));
+    assert!(!names.iter().any(|n| *n == "task"), "B-class task must not be injected");
+}
+
+#[tokio::test]
+async fn chat_only_security_level_suppresses_tools() {
+    let _home = home_lock();
+    let root = temp_root("tools-chatonly");
+    std::env::set_var("OCTOP_HOME", &root);
+    let app = tool_injection_app(&root);
+    let (base, captured, _mock) = mock_openai_capture();
+    let (st, body) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/providers",
+            Some(json!({
+                "name": "mock", "kind": "openai", "base_url": base,
+                "api_key": "sk-mock", "models": ["mock-model"],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+
+    // Set guardrails.security_level = chat_only via the real API.
+    let (st, body) = send(
+        &app,
+        req(
+            "PUT",
+            "/api/personal/integrations/guardrails",
+            Some(json!({"security_level": "chat_only"})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    let (st, resp) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/chat",
+            Some(json!({
+                "model": "mock/mock-model",
+                "messages": [{"role": "user", "content": "ping"}],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+
+    let caps = captured.lock().unwrap();
+    let forwarded = caps
+        .iter()
+        .rev()
+        .find(|v| v.get("messages").is_some())
+        .expect("captured chat body");
+    assert!(forwarded.get("tools").is_none(), "chat_only must not inject tools");
+}
+
+#[tokio::test]
+async fn disabled_builtin_filters_a_class_tools() {
+    let _home = home_lock();
+    let root = temp_root("tools-denylist");
+    std::env::set_var("OCTOP_HOME", &root);
+    let app = tool_injection_app(&root);
+    let (base, captured, _mock) = mock_openai_capture();
+    let (st, body) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/providers",
+            Some(json!({
+                "name": "mock", "kind": "openai", "base_url": base,
+                "api_key": "sk-mock", "models": ["mock-model"],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+
+    // Disable a non-critical A-class tool via the real tool-settings API.
+    let (st, body) = send(
+        &app,
+        req(
+            "PUT",
+            "/api/personal/agents/agent-1/tools",
+            Some(json!({"disabled_builtin": ["web_fetch"], "plugins": {}})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    let (st, resp) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/chat",
+            Some(json!({
+                "model": "mock/mock-model",
+                "expert_id": "agent-1",
+                "messages": [{"role": "user", "content": "ping"}],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+
+    let caps = captured.lock().unwrap();
+    let forwarded = caps
+        .iter()
+        .rev()
+        .find(|v| v.get("messages").is_some())
+        .expect("captured chat body");
+    let tools = forwarded.get("tools").and_then(Value::as_array).expect("tools present");
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tools.len(), 9, "{names:?}");
+    assert!(!names.contains(&"web_fetch"), "disabled tool must be filtered: {names:?}");
+    assert!(names.contains(&"ls"), "critical tool must survive: {names:?}");
+}
+
+#[tokio::test]
+async fn tools_catalog_endpoint_matches_frontend_contract() {
+    let root = temp_root("tools-catalog");
+    let app = tool_injection_app(&root);
+    let (st, body) = send(&app, req("GET", "/api/personal/tools/catalog", None)).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let tools = body["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 47);
+    // Frontend contract: name/category/description/available/critical.
+    for t in tools {
+        assert!(t["name"].is_string(), "{t}");
+        assert!(t["category"].is_string(), "{t}");
+        assert!(t["description"].is_string(), "{t}");
+        assert!(t["available"].is_boolean(), "{t}");
+        assert!(t["critical"].is_boolean(), "{t}");
+    }
+    let available = tools.iter().filter(|t| t["available"] == true).count();
+    let critical: Vec<&str> = tools
+        .iter()
+        .filter(|t| t["critical"] == true)
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(available, 10, "A-class count");
+    assert_eq!(critical.len(), 6, "critical count");
+    assert!(critical.contains(&"ls") && critical.contains(&"task"));
+}
+
+#[tokio::test]
+async fn official_channel_block_switch_refuses_cloud_models() {
+    let _home = home_lock();
+    let root = temp_root("official-block");
+    std::env::set_var("OCTOP_HOME", &root);
+    let app = tool_injection_app(&root);
+
+    let (st, body) = send(
+        &app,
+        req(
+            "PUT",
+            "/api/personal/integrations/guardrails",
+            Some(json!({"block_official_channel": true})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["settings"]["block_official_channel"], true);
+
+    let (st, resp) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/chat",
+            Some(json!({
+                "model": "official/some-model",
+                "messages": [{"role": "user", "content": "ping"}],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    assert_eq!(resp["error"]["code"], "OFFICIAL_CHANNEL_BLOCKED");
+}
+
+#[tokio::test]
+async fn image_guard_blocks_jpeg_and_suppresses_tools_for_the_round() {
+    let _home = home_lock();
+    let root = temp_root("image-guard");
+    std::env::set_var("OCTOP_HOME", &root);
+    let app = tool_injection_app(&root);
+    let (base, captured, _mock) = mock_openai_capture();
+    let (st, body) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/providers",
+            Some(json!({
+                "name": "mock", "kind": "openai", "base_url": base,
+                "api_key": "sk-mock", "models": ["mock-model"],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+
+    let (st, resp) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/chat",
+            Some(json!({
+                "model": "mock/mock-model",
+                "supports_images": true,
+                "images": [{"data_url": "data:image/jpeg;base64,/9j/4AAQ"}],
+                "messages": [{"role": "user", "content": "look"}],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+
+    let caps = captured.lock().unwrap();
+    let forwarded = caps
+        .iter()
+        .rev()
+        .find(|v| v.get("messages").is_some())
+        .expect("captured chat body");
+    assert!(
+        forwarded.get("tools").is_none(),
+        "blocked image round must not carry tools"
+    );
+    let content = forwarded["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .last()
+        .unwrap()["content"]
+        .clone();
+    assert!(content.is_string(), "blocked image must not become an image block: {content}");
 }
