@@ -716,4 +716,28 @@ Dashboard `/` 与 SPA 路由返回 index.html，`/assets/app-entry.*.js` 按 `Ac
 - **吉祥物**（用户要求）：原 `ferriocto-mascot.png` 是 1536×1536 白底 RGB（无 alpha），导致背景残留。重新抠图去背 + 紧裁切为 1481×901 RGBA 透明 PNG（章鱼+螃蟹+白文件夹完整保留），替换源码图并同步 docs/宣传片副本。前端修正 3 处展示（登录页/欢迎空态/助手头像：宽幅图按高度自适应、头像 `cover`→`contain`），新增 6 处（技能/知识库/专家/定时任务空态 + 本机信息卡片标题），统一 `.mascot--sm/md/lg` 档位与明暗主题滤镜；共 8 处引用。独立 QA 全 PASS。
 - **更新检测**（用户要求）：原默认 Gitee 占位源 + 白名单仅 `gitee.com`，导致更新检测永远静默跳过、且无法从 GitHub Release 下载。改为默认指向 GitHub raw `update.json`（`CrAnENB/octop-personal` personal 分支），白名单精确加入 GitHub 官方域名，保留 SSRF 防护与 env 覆盖。
 - **版本**：功能性版本号 1.17.0 → 1.18.0（`APP_VERSION`、文件头注释、`package.json`、`build-client.sh`、`octop-client.iss`、MCP 握手 `clientInfo.version`、市场 User-Agent）；历史批次注释中的 1.17.0 保持不变。
-- **打包/上传/桌面更新**：待回填（安装包字节数、sha256、Release 资源、桌面安装验证）。
+- **打包/上传**：`OctopDesktop-Personal-Setup-1.18.0-win64.exe` 编译成功，139,028,967 字节，sha256 `5a63b18b28ec65f43ef82888cf38bf258905180668cc0ab80a70acbffa2ca292`；`update.json` 已推送 personal 分支并经 raw 线路回读确认。Release v1.18.0（asset id 已建）安装包资产已上传落地：GitHub API 回读 `size=139028967`、`browser_download_url=https://github.com/CrAnENB/octop-personal/releases/download/v1.18.0/OctopDesktop-Personal-Setup-1.18.0-win64.exe`，与 `update.json` 完全一致。
+- **桌面更新**：1.18.0 安装包打包后又完成了设置精简（删不可用开关/更多导航页）、主题仅留黑白、回复风格卡片化等改动，故桌面应用不在 1.18.0 停留，统一在后续 1.19.0 收口安装（含本批 IM 渠道能力）。
+
+## 1.19.0 收口清单（进行中，渠道定稿后执行）
+
+含本批 IM 渠道（QQ/微信/企业微信/飞书/钉钉官方 Bot）、1.18 打包后的设置精简/主题黑白/回复风格卡片、第二轮安全修复。版本号 1.18.0 → 1.19.0 待改点位（已盘清）：
+- `desktop-client/package.json:4` version
+- `desktop-client/build-client.sh:18` VERSION 默认值
+- `installer/octop-client.iss:8` AppVersion
+- `desktop-client/personal-ui/assets/app.js:1` 文件头注释 + `:13` APP_VERSION
+- `crates/octop-core/src/personal_knowledge_market.rs:67` User-Agent
+- `crates/octop-core/src/personal_connectors.rs:1378` MCP clientInfo.version
+- 根目录 `update.json` version/name/url（Release v1.19.0 建好后）
+- `index.html` about 版本文案（若有 1.18.0 字样）
+
+### 1.19.0 执行实况（2026-12-16）
+- **渠道接线完成**：五个适配器全部落盘（feishu.rs 手写 pbbp2 Protobuf 帧、dingtalk.rs Stream JSON、wecom.rs AI Bot JSON、qq.rs Bot v2 Gateway、weixin.rs iLink 长轮询），`channels/mod.rs` 取消 5 处注释，`channels_runtime.rs::register_builtin` 注册 5 adapter + 5 send-test sender（凭证现读、test_target 指定目标）。新增 49 项协议单测（含本地 mock WSS/HTTP 帧断言）。
+- **安全修复全部闭环**：见 docs/SECURITY_PERFORMANCE_REVIEW.md 第二轮——0 Critical / 5 High / 7 Medium / 5 Low 全部修复；core 193 passed、api lib 53 passed、前端 node --check + 更新器 25/17 项全绿；H1 curl 五组实测通过。
+- **测试隔离**：`personal_agent_files.rs` 两处测试改唯一 id + DirGuard，消除并行 HOME 竞争，三次并行 `cargo test` 全绿（不再依赖 --test-threads=1）。
+- **全量回归**：`cargo test --offline --workspace -- --test-threads=1` 全绿（core 193 / api 53 / cli 14 / 集成 9/10/8/15）。
+- **升版**：6 处源码版本号 1.18.0 → 1.19.0（package.json / build-client.sh / octop-client.iss / app.js 头+常量 / knowledge_market UA / connectors clientInfo），各留 .bak-v118。
+- **构建**：后端 release 18,504,192 字节；客户端 332M；安装包 `OctopDesktop-Personal-Setup-1.19.0-win64.exe` 140,060,571 字节、sha256 `17cee24bd26f3fa78170f2263d01d4ad62a5298f711cab0d2f595f1eedaca3f0`。组装时清掉了误打进 dashboard 的 5 个 .bak 文件。
+- **烟测**：隔离 HOME 启动 1.19.0 后端，health OK；`/api/personal/channels/status` 返回 5 渠道 `registered:true, running:false`（无凭证诚实态）；无凭证 start 返回精确缺字段提示。烟测进程已清理，未触碰桌面正式应用。
+- **Release**：v1.19.0 已建（id 484400271），安装包上传中；`update.json` 已写 1.19.0（size/sha256/url 对齐），待 asset 确认后推送 personal 分支。
+- **待办**：asset 上传确认 → 推送 update.json → 静默安装桌面端 → 桌面烟测 → git commit/push。

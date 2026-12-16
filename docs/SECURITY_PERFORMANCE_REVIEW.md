@@ -189,3 +189,57 @@ for p in paths {
 
 ### 结论
 两个 Major（M-1 安全、M-2 性能）与三个低风险 Minor（m-1、m-4、m-5）已修复并有测试/冒烟背书；冻结数字（core 159 + CLI 14）复核一致。本轮未升版本号、未重打安装包——这些是独立决策；若需随版本交付，需另行升版打包。
+
+---
+
+## 第二轮审查（2026-12-16，FerriOcto 1.18 → 1.19 收口前）
+
+两名审查工程师并行覆盖 Rust 后端（约 3.9 万行）与 Electron 主进程/前端/更新器，全部只读、结论带 `文件:行号`。合计 **0 Critical / 5 High / 7 Medium / 5 Low**。
+
+### High（5）
+
+| 编号 | 位置 | 漏洞 | 影响 | 修复方向 |
+|---|---|---|---|---|
+| H1 | `octop-api/src/routes_personal.rs:151-212` + `lib.rs:495` + `main.rs:141-152` | CORS Origin 把 `null`/`file://`/任意 `127.0.0.1:*`/`localhost:*` 当可信并回显，无 CSRF | 恶意网页/iframe sandbox opaque origin 可跨源读写全部 state-changing API（chat、uploads、workspace、backup） | Origin 必须与 Host 派生的 `http://{host}` 精确相等；非空且不匹配的非 GET 直接 403。注：`null`/`file://` 分支是上一轮 M-1 修复时引入，本轮回退 |
+| H2 | `octop-api/src/routes_personal.rs:2651` + `personal_integrations.rs:75-80` | `integ_list` 绕过 `sanitize()` 直接回显 integrations.json 原始内容 | GET 明文泄漏 api_key/secret/token/password；叠加 H1 可被跨站读取 | 每个 domain 过 `sanitize(domain, settings)` 后组装，形状不变 |
+| H3 | `octop-core/src/personal_skills.rs:991-1016`、`:1144-1164` | 技能 URL 导入只查 http(s) 前缀 + 后缀，无 host 白名单，ureq 跟随重定向 | SSRF：可打 `169.254.169.254` 云元数据、本机内部端口，响应部分回显 | 新建 `is_safe_external_url`：禁 IP 字面量/私网/环回，https 任意公网、http 限 GitHub 域，禁跟随重定向 |
+| H4 | `octop-core/src/personal_integrations.rs:206-219` `probe()` | 任意 URL GET，无 host 校验 | 内网端口探测 | 复用 H3 的 URL 校验函数 |
+| FE-H1 | `desktop-client/src/main.js:614` | 全局 `--no-sandbox` 抹掉渲染器沙箱（窗口虽 `sandbox:true`） | 渲染器一旦被攻破直接拿 OS 级权限 | 删除该 appendSwitch，保留 GPU 开关 |
+
+### Medium（7）
+
+| 编号 | 位置 | 漏洞 | 修复方向 |
+|---|---|---|---|
+| M5 | `personal_connectors.rs:985-997`、`:1259-1400` | 自定义 MCP URL 可指向内网，POST 任意 JSON-RPC | `valid_http_url` 复用安全 URL 校验 |
+| M6 | `personal_connectors.rs:1487-1527` | `export_mcp` 导出 headers/env 凭据明文 | 导出时掩码疑似 key 与 Authorization/Cookie |
+| M7 | `personal_integrations.rs:221-234`、`personal_ops.rs:106-157` | 命令黑名单用子串匹配，`rm\t-rf\t/` 绕过 | 按空白规范化后 token 子序列匹配（个人版暂无执行 sink，属决策层） |
+| M8 | `personal_voice.rs:118-137`、`:199-214` | 语音 python 路径可指向任意可执行文件 | 文件名白名单 + 存在性校验 |
+| FE-M1 | `main.js:369-371` 等 | `isLocalUrl` 用 `url.startsWith(backendUrl)`，`...:<port>.evil.com` 被当本地，放行导航/权限 | 改 `new URL()` 结构化比较 host/port/protocol |
+| FE-M2 | `updater.js:405`、`:492-500` | sha256/size 校验是可选的，manifest 缺省即完全不校验完整性 | Release artifact 强制 64 位 hex sha256，缺失直接 throw |
+| FE-M3 | `updater.js:545-579` | 下载无绝对大小上限，size=0 可灌满磁盘 | 累加 received，超 512MB 取消+销毁 |
+
+### Low（5）
+
+- `L9` `routes_personal.rs:1221-1240` `strip_thinking_tags` 重复扫描（可控）。
+- `L10` router 无 `DefaultBodyLimit`（建议 100MB，注意前端图片 8MB×12）。
+- `FE-L1` `updater.js:402` 文件名净化不处理 `..`/Windows 保留名。
+- `FE-L2` `main.js:409/417` `openExternal` 放行 `workbuddy://` 与明文 http。
+- `FE-L3` `personal-ui/index.html:3-9` 无 CSP（当前无远程脚本，配合 FE-M1 时缺第二道防线）。
+
+### 已核实安全（勿重复报）
+
+Zip Slip 四套解压均净化（plugins/backup/market/skills）；路径穿越有词法 + canonical + symlink 双重 containment（workspace/agent_files/uploads/knowledge）；SQL 全参数化，动态 SQL 仅拼硬编码白名单字段；fernet 常量时间 HMAC + 随机 IV、tokens HS256 白名单 + exp/iat/nbf、OAuth state 80bit 单次；默认绑 `127.0.0.1`；backup import 128MB/条目上限。
+
+### 修复与验证
+
+- **前端 FE 全部 7 项已修**（`main.js`/`updater.js`/`index.html`）：`node --check` main.js/updater.js OK；`update-integration.js` 25 项 OK、`update-unconfigured.js` 17 项 OK。CSP 加 `script-src 'self'` 后，原 4 处内联 `onerror=` 图标降级被拦（会出破图）——lead 在 `personal-ui/assets/app.js` 加捕获阶段全局 `error` 委托 + `data-fallback` 标记（logo/emoji）替代内联 handler，内联事件属性清零，`node --check` OK。
+- **后端 M5-M8 已修**（`personal_connectors.rs`/`personal_ops.rs`/`personal_voice.rs`）：`cargo test --offline -p octop-core` → lib 191 passed（含 5 新测试）、auth 9、backend_paths 10、db_users 8、parity_vectors 15；`cargo check --offline -p octop-api` OK。
+- 进行中：后端 H1-H4/M7(CORS+列表泄漏+SSRF+护栏)、QQ/微信渠道适配器、飞书/钉钉/企微私有 WS 协议调研。全部回来后跑全量回归并回填最终回显。
+- **URL 校验收敛完成**：`personal_integrations.rs::is_safe_external_url` 成为外部公网校验唯一实现（https 任意公网 FQDN；http 仅 GitHub 三域或 `OCTOP_MCP_HTTP_ALLOW` env 白名单；拒环回/私网/IP 字面量/本地后缀），`personal_connectors.rs` 的重复 `safe_url`/`host_looks_public` 已删除并委托过去。`personal_adapters.rs::valid_http_url` 保留独立语义（本地服务配置，环回合法；只做结构化 scheme/authority 校验挡伪装），两套注释各自说明用途。`cargo test --offline -p octop-core` → **193 passed / 0 failed**。
+
+### 第二轮修复验证汇总（2026-12-16）
+- 0 Critical；5 High（H1 CORS/CSRF、H2 列表明文泄漏、H3 技能 SSRF、H4 probe SSRF、FE-H1 no-sandbox）+ 7 Medium + 5 Low **全部修复**。
+- 后端 core **193 passed**；api 集成 4+3 passed；`cargo build --offline -p octop-api` OK。
+- 前端 `node --check` main.js/updater.js/app.js OK；update-integration 25 项、update-unconfigured 17 项全 ok。
+- H1 curl 五组实测：null origin 无 ACAO、同源正常、精确 origin 回显、跨源 PUT 403、OPTIONS 204。
+- 此轮结论：本地单机定位本身不是漏洞，但 CORS 反射 + 列表接口绕过掩码是真实可利用链，已一并堵死。

@@ -101,3 +101,30 @@
 附：官方 WB 基线关键证据路径
 `F:/WO/WorkBuddy/versions/5.13.1/resources/app.asar`（内部 `/renderer/assets/zh-cn-*.js`、`/main/menu-i18n.js`、`/renderer/assets/settings-search-anchors-*.js`）
 `F:/WO/WorkBuddy/versions/5.13.1/resources/app.asar.unpacked/`（product.json、16 extension.json、builtin-expert-recommendations/curated-experts.json、56 SKILL.md）
+
+---
+
+## IM 渠道接入实现（2026-12-16，1.19.0）
+
+上游 Octop 本体**不含** IM 适配器，全部在 MIT 独立包 `TencentCloud/octop-gateway` 1.0.7。个人版按"纯 Rust 重写、5 个官方 Bot、无凭证先交付可配置+协议级可验证"落地。
+
+### 协议调研结论（逐行读上游 SDK 源码）
+| 渠道 | 接收协议 | 是否需公网回调 | Rust 复刻 |
+|---|---|---|---|
+| QQ Bot v2 | WSS Gateway + JSON（op=10 Hello / op=2 Identify / op=1 心跳 / op=0 事件） | 否 | 直接（tokio-tungstenite） |
+| 微信 iLink Bot | HTTP 长轮询 getupdates(35s) | 否 | 直接（reqwest） |
+| 钉钉 Stream | WS + 纯 JSON（CloudEvents，data 二次解析）+ WS 层 ping 60s | 否 | 直接（非 MQTT） |
+| 企微 AI Bot | WS + 纯 JSON（cmd/headers.req_id/body）+ 30s ping | 否 | 直接 |
+| 飞书 | WS + **Protobuf 二进制帧**（pbbp2，2 个 message） | 否 | 手写 protobuf 编解码（无 prost 依赖） |
+
+关键坑：飞书 PONG 帧可覆盖心跳间隔、须按 sender_type=bot 过滤自身、content 二次解析；钉钉 ACK 必回否则重推、回复走 sessionWebhook REST；企微回复须透传入站 req_id、按钮事件是 msgtype=event+eventtype=template_card_event；微信 errcode=-14 会话过期需重扫。
+
+### 架构落点
+- `octop-core/src/channels_gateway.rs`：ChannelKind/凭证 schema/纯协议构造器（5 个 token body + ilink_headers + qq_identify）。
+- `octop-api/src/channels_runtime.rs`：ChannelAdapter trait（boxed future + Arc<Self>，对象安全）、RuntimeContext.ask_agent（唯一 Agent 桥接，POST 本地 /api/personal/chat）、ChannelManager（退避重连/状态/测试发送）、4 条 API。
+- `octop-api/src/channels/{qq,weixin,dingtalk,wecom,feishu}.rs`：各渠道适配器，待接线。
+- 凭证字段已纠偏（微信 token/account_id、企微 bot_id/secret/ws_url、QQ app_id/secret），sanitize 掩码补 secret/app_key，channels 默认改对象形态并兼容旧数组。
+- 前端 `personal-ui`：5 渠道卡片配置面板 + 状态轮询 + 启动/停止/测试。
+
+### 验证边界
+无平台凭证 → 交付到"可配置 + 协议帧自洽单测 + mock 收发链"；端到端实机联调待用户提供真实凭证。

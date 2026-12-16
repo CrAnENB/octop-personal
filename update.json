@@ -1,10 +1,10 @@
 {
-  "version": "1.18.0",
-  "notes": "吉祥物透明化（去白底/统一尺寸、新增 6 处展示）；更新检测接通 GitHub 真实发布源，可自动检查并下载新版本。",
+  "version": "1.19.0",
+  "notes": "新增 IM 渠道接入（QQ/微信/企业微信/飞书/钉钉官方 Bot，纯 Rust 常驻引擎）；修复第二轮安全审查发现的 CORS/CSRF、密钥明文回显、SSRF 等问题；设置精简与主题黑白收口。",
   "released_at": "2026-12-16",
   "channel": "stable",
-  "name": "OctopDesktop-Personal-Setup-1.18.0-win64.exe",
-  "size": 139028967,
-  "sha256": "5a63b18b28ec65f43ef82888cf38bf258905180668cc0ab80a70acbffa2ca292",
-  "url": "https://github.com/CrAnENB/octop-personal/releases/download/v1.18.0/OctopDesktop-Personal-Setup-1.18.0-win64.exe"
+  "name": "OctopDesktop-Personal-Setup-1.19.0-win64.exe",
+  "size": 140060571,
+  "sha256": "17cee24bd26f3fa78170f2263d01d4ad62a5298f711cab0d2f595f1eedaca3f0",
+  "url": "https://github.com/CrAnENB/octop-personal/releases/download/v1.19.0/OctopDesktop-Personal-Setup-1.19.0-win64.exe"
 }
