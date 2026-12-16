@@ -710,3 +710,10 @@ Dashboard `/` 与 SPA 路由返回 index.html，`/assets/app-entry.*.js` 按 `Ac
 - **人格测试删除**（用户要求）：移除功能中心 MBTI 入口、`#mbti-window` 弹窗、前端 `mbtiUI` 全套逻辑与样式、后端 7 条 `/api/personal/mbti/*` 路由 + handlers + `personal_mbti.rs` + 题目/档案 JSON。保留专家模板库"MBTI 16 型"标签页（硬编码 16 型模板，不依赖已删 JSON）与 `.mbti-tag` 团队状态标签。独立 QA 复核删干净、无误伤。
 - **版本与打包**：九处版本引用 1.16.0 → 1.17.0。后端 `cargo build --release` 三 crate 通过；`build-client.sh` 组装客户端（328M）含 1.17.0 / 吉祥物 / 语音脚本 / 新后端 exe；人格测试从打包 UI 清除、智能体设置窗口在位；ISCC 编译 `dist/OctopDesktop-Personal-Setup-1.17.0-win64.exe`（139,320,079 字节）。隔离烟测：独立端口 18765 + 独立数据目录起后端，`/api/personal/status` 正常、MBTI 路由 404；测试数据（含真实账号昵称）已清除。
 - **口径**：1.14.0 / 1.15.0 / 1.16.0 历史数字继续冻结，本节只追加。core 测试 217 passed（较此前 222 减少 5，正是删除的 personal_mbti 自带单测）。
+
+## 1.18.0 吉祥物透明化 / 更新检测接通 GitHub
+
+- **吉祥物**（用户要求）：原 `ferriocto-mascot.png` 是 1536×1536 白底 RGB（无 alpha），导致背景残留。重新抠图去背 + 紧裁切为 1481×901 RGBA 透明 PNG（章鱼+螃蟹+白文件夹完整保留），替换源码图并同步 docs/宣传片副本。前端修正 3 处展示（登录页/欢迎空态/助手头像：宽幅图按高度自适应、头像 `cover`→`contain`），新增 6 处（技能/知识库/专家/定时任务空态 + 本机信息卡片标题），统一 `.mascot--sm/md/lg` 档位与明暗主题滤镜；共 8 处引用。独立 QA 全 PASS。
+- **更新检测**（用户要求）：原默认 Gitee 占位源 + 白名单仅 `gitee.com`，导致更新检测永远静默跳过、且无法从 GitHub Release 下载。改为默认指向 GitHub raw `update.json`（`CrAnENB/octop-personal` personal 分支），白名单精确加入 GitHub 官方域名，保留 SSRF 防护与 env 覆盖。
+- **版本**：功能性版本号 1.17.0 → 1.18.0（`APP_VERSION`、文件头注释、`package.json`、`build-client.sh`、`octop-client.iss`、MCP 握手 `clientInfo.version`、市场 User-Agent）；历史批次注释中的 1.17.0 保持不变。
+- **打包/上传/桌面更新**：待回填（安装包字节数、sha256、Release 资源、桌面安装验证）。

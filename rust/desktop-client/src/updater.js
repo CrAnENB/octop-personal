@@ -4,10 +4,11 @@
 // timers and native notifications; the dashboard stays a plain local web UI
 // and talks to the shell through the `octopUpdater` bridge in preload.js.
 //
-// Release metadata is a small JSON manifest served through Gitee's raw line.
-// The installer itself is fetched from a Gitee release/attachment line when the
-// user explicitly clicks "update"; redirects to Gitee's own CDN are allowed,
-// anything else is rejected so a tampered manifest cannot redirect downloads.
+// Release metadata is a small JSON manifest served from the public GitHub repo
+// (raw.githubusercontent.com). The installer itself is fetched from a GitHub
+// Release asset when the user explicitly clicks "update"; redirects to the
+// exact set of official GitHub/Gitee hosts are allowed, anything else is
+// rejected so a tampered manifest cannot redirect downloads.
 
 "use strict";
 
@@ -29,15 +30,24 @@ const REMIND_LATER_MS = 24 * 60 * 60 * 1000;
 const EMIT_INTERVAL_MS = 180;
 const USER_AGENT = "Octop-Desktop-Updater";
 
-// Placeholder release repository. Set OCTOP_UPDATE_GITEE_OWNER / _REPO (or the
-// full OCTOP_UPDATE_MANIFEST URL) to point at the real Gitee release repo.
+// Default release source is the real public GitHub repository. The manifest is
+// served from the `personal` branch root of CrAnENB/octop-personal, and installers
+// are published as GitHub Release assets. OCTOP_UPDATE_MANIFEST still overrides
+// the manifest URL in full; the Gitee env vars below remain as a custom-source
+// option but are no longer the default.
+const GITHUB_RAW_ORIGIN = (process.env.OCTOP_UPDATE_GITHUB_RAW_ORIGIN || "https://raw.githubusercontent.com").replace(/\/+$/, "");
+const GITHUB_OWNER = "CrAnENB";
+const GITHUB_REPO = "octop-personal";
+const GITHUB_BRANCH = "personal";
+const DEFAULT_MANIFEST = `${GITHUB_RAW_ORIGIN}/${GITHUB_OWNER}/${GITHUB_REPO}/${GITHUB_BRANCH}/update.json`;
+
+// Legacy placeholder repo, kept only to detect an explicitly unconfigured source.
 const PLACEHOLDER_OWNER = "octop-personal";
 const PLACEHOLDER_REPO = "octop-personal-releases";
 const GITEE_ORIGIN = (process.env.OCTOP_UPDATE_GITEE_ORIGIN || "https://gitee.com").replace(/\/+$/, "");
 const GITEE_OWNER = process.env.OCTOP_UPDATE_GITEE_OWNER || PLACEHOLDER_OWNER;
 const GITEE_REPO = process.env.OCTOP_UPDATE_GITEE_REPO || PLACEHOLDER_REPO;
 const GITEE_BRANCH = process.env.OCTOP_UPDATE_GITEE_BRANCH || "main";
-const DEFAULT_MANIFEST = `${GITEE_ORIGIN}/${GITEE_OWNER}/${GITEE_REPO}/raw/${GITEE_BRANCH}/update.json`;
 
 function allowedExtraHosts() {
   return new Set(
@@ -48,10 +58,21 @@ function allowedExtraHosts() {
   );
 }
 
-/** Gitee download line: gitee.com and its own subdomains (raw/release/CDN). */
+// Official download hosts, matched by exact equality only (no wildcard suffix
+// matching, so a look-alike domain can never pass the whitelist).
+const GITHUB_HOSTS = new Set([
+  "github.com",
+  "raw.githubusercontent.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+  "api.github.com",
+]);
+
+/** Gitee subdomains plus the exact set of official GitHub download hosts. */
 function isAllowedHost(host) {
   const h = String(host || "").toLowerCase();
   if (h === "gitee.com" || h.endsWith(".gitee.com")) return true;
+  if (GITHUB_HOSTS.has(h)) return true;
   return allowedExtraHosts().has(h);
 }
 
@@ -233,21 +254,49 @@ function setState(patch) {
   broadcast();
 }
 
-function manifestUrl() {
-  return (process.env.OCTOP_UPDATE_MANIFEST || DEFAULT_MANIFEST).trim();
+function giteeSourceExplicit() {
+  return Boolean(
+    process.env.OCTOP_UPDATE_GITEE_ORIGIN ||
+      process.env.OCTOP_UPDATE_GITEE_OWNER ||
+      process.env.OCTOP_UPDATE_GITEE_REPO ||
+      process.env.OCTOP_UPDATE_GITEE_BRANCH,
+  );
 }
 
-/** False while the built-in placeholder Gitee repo is still in use. */
+function giteeManifestUrl() {
+  const origin = String(process.env.OCTOP_UPDATE_GITEE_ORIGIN || GITEE_ORIGIN).replace(/\/+$/, "");
+  const owner = process.env.OCTOP_UPDATE_GITEE_OWNER || GITEE_OWNER;
+  const repo = process.env.OCTOP_UPDATE_GITEE_REPO || GITEE_REPO;
+  const branch = process.env.OCTOP_UPDATE_GITEE_BRANCH || GITEE_BRANCH;
+  return `${origin}/${owner}/${repo}/raw/${branch}/update.json`;
+}
+
+function manifestUrl() {
+  const override = (process.env.OCTOP_UPDATE_MANIFEST || "").trim();
+  if (override) return override;
+  // Gitee env vars still work as an explicit custom source, but are no longer
+  // the default; with no env at all we use the real GitHub raw manifest.
+  if (giteeSourceExplicit()) return giteeManifestUrl();
+  return DEFAULT_MANIFEST;
+}
+
+/**
+ * The default GitHub source is a real, configured repository. Only an explicit
+ * request to use the old placeholder owner/repo (without a manifest override)
+ * is treated as "not configured" — kept for tests and custom-source safety.
+ */
 function updateSourceConfigured() {
   if ((process.env.OCTOP_UPDATE_MANIFEST || "").trim()) return true;
+  if (!giteeSourceExplicit()) return true;
   const owner = process.env.OCTOP_UPDATE_GITEE_OWNER || PLACEHOLDER_OWNER;
   const repo = process.env.OCTOP_UPDATE_GITEE_REPO || PLACEHOLDER_REPO;
   return owner !== PLACEHOLDER_OWNER || repo !== PLACEHOLDER_REPO;
 }
-const UPDATE_NOT_CONFIGURED = "更新源尚未配置：请设置 OCTOP_UPDATE_MANIFEST 指向你的 Gitee 仓库 update.json（或设置 OCTOP_UPDATE_GITEE_OWNER / OCTOP_UPDATE_GITEE_REPO）";
+const UPDATE_NOT_CONFIGURED =
+  "更新源尚未配置：请设置 OCTOP_UPDATE_MANIFEST 指向真实 update.json，或设置 OCTOP_UPDATE_GITEE_OWNER / OCTOP_UPDATE_GITEE_REPO 指向你的发布仓库";
 
 /* --------------------------------------------------------------------------
-   HTTP with Gitee-line host checks and redirect following
+   HTTP with host allowlist checks and redirect following
    -------------------------------------------------------------------------- */
 
 function requestRaw(urlString, opts = {}, redirects = 0) {
@@ -370,7 +419,7 @@ async function check(manual = false) {
   state.suppressed = false;
   setState({ phase: "checking", error: "" });
   if (!updateSourceConfigured()) {
-    ctx.log?.("update check skipped: placeholder Gitee source (set OCTOP_UPDATE_MANIFEST)");
+    ctx.log?.("update check skipped: placeholder source configured via env (set OCTOP_UPDATE_MANIFEST)");
     if (!manual) {
       setState({ phase: "up-to-date", error: "", hasUpdate: false });
       return publicState();
@@ -417,7 +466,7 @@ function friendlyError(err) {
 }
 
 /* --------------------------------------------------------------------------
-   Download through the Gitee line
+   Download through the allowlisted release line
    -------------------------------------------------------------------------- */
 
 function updateDir() {
@@ -546,7 +595,7 @@ async function runDownload() {
     }
   });
   if (!urls.length) {
-    setState({ phase: "error", error: "版本清单中没有可用的 Gitee 下载线路" });
+    setState({ phase: "error", error: "版本清单中没有可用的下载线路" });
     return;
   }
   const target = targetPath(artifact);

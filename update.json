@@ -1,0 +1,10 @@
+{
+  "version": "1.18.0",
+  "notes": "吉祥物透明化（去白底/统一尺寸、新增 6 处展示）；更新检测接通 GitHub 真实发布源，可自动检查并下载新版本。",
+  "released_at": "2026-12-16",
+  "channel": "stable",
+  "name": "OctopDesktop-Personal-Setup-1.18.0-win64.exe",
+  "size": 139028967,
+  "sha256": "5a63b18b28ec65f43ef82888cf38bf258905180668cc0ab80a70acbffa2ca292",
+  "url": "https://github.com/CrAnENB/octop-personal/releases/download/v1.18.0/OctopDesktop-Personal-Setup-1.18.0-win64.exe"
+}

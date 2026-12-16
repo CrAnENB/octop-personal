@@ -51,6 +51,10 @@ html[data-theme="light"] {
   --scrollbar: rgba(0, 0, 0, 0.18);
   --logo-filter: none;
   --mascot-filter: drop-shadow(0 6px 16px rgba(0, 0, 0, 0.08));
+  /* 吉祥物尺寸档位（透明 PNG，宽高比约 1.64:1，统一按高度约束等比显示） */
+  --mascot-sm: 32px;
+  --mascot-md: 112px;
+  --mascot-lg: 128px;
   --chip-bg: #f3f4f6;
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", "Noto Sans SC", "Microsoft YaHei", sans-serif;
   --font-mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
@@ -289,9 +293,28 @@ select.input { appearance: none; cursor: pointer; padding-right: 28px;
   margin-bottom: 6px;
 }
 .login-logo img { width: 34px; height: 34px; filter: var(--logo-filter); }
+/* 吉祥物公共样式：透明宽幅 PNG（约 1.64:1），只按高度定档、宽度自适应，
+   禁止 cover / aspect-ratio:1 造成的裁切与拉伸；明暗主题复用同一 filter。 */
+.mascot {
+  display: block;
+  object-fit: contain;
+  image-rendering: auto;
+  flex-shrink: 0;
+  filter: var(--mascot-filter);
+}
+.mascot--sm { width: auto; height: var(--mascot-sm); max-width: 100%; }
+.mascot--md { width: auto; height: var(--mascot-md); max-width: 70%; }
+.mascot--lg { width: auto; height: var(--mascot-lg); max-width: 100%; }
+/* 空态提示里的吉祥物：与文字同行，不与按钮/列表争抢空间 */
+.mascot-hint { display: flex; align-items: center; gap: 10px; }
+.mascot-hint .mascot { width: auto; height: var(--mascot-sm); max-width: 88px; }
+/* 卡片标题内嵌吉祥物（如「本机信息」） */
+.card-head h2.mascot-title { display: inline-flex; align-items: center; gap: 8px; }
+
 .login-mascot {
-  width: 128px; height: auto; max-width: 100%;
-  object-fit: contain; filter: var(--mascot-filter);
+  width: auto; height: var(--mascot-lg); max-width: 100%;
+  object-fit: contain; image-rendering: auto; flex-shrink: 0;
+  filter: var(--mascot-filter);
   margin: 6px 0 10px;
 }
 .login-hero h1 { font-size: 30px; letter-spacing: -0.01em; }
@@ -603,10 +626,12 @@ html[data-theme="light"] .side-brand .logo-dark { display: none; }
   margin-top: 2px;
 }
 img.msg-avatar {
-  display: block; width: 32px; height: 32px;
+  display: block; width: var(--mascot-sm); height: var(--mascot-sm);
+  padding: 2px;
   border-radius: 50%; border: 1px solid var(--border-primary);
   background: var(--bg-elevated);
-  object-fit: cover; object-position: center;
+  /* 双人宽幅图用 contain 才能完整显示红章鱼+橙螃蟹，cover 会裁掉一只 */
+  object-fit: contain; image-rendering: auto; flex-shrink: 0;
   filter: var(--mascot-filter);
 }
 .msg-main { min-width: 0; max-width: 100%; }
@@ -746,7 +771,11 @@ img.msg-avatar {
   padding: 26px 0 12px;
   animation: msg-in 0.25s ease;
 }
-.welcome-mascot { width: 132px; max-width: 60%; height: auto; aspect-ratio: 1; object-fit: contain; margin-bottom: 14px; filter: var(--mascot-filter); }
+.welcome-mascot {
+  width: auto; height: var(--mascot-md); max-width: 70%;
+  object-fit: contain; image-rendering: auto; flex-shrink: 0;
+  margin-bottom: 14px; filter: var(--mascot-filter);
+}
 .welcome h2 { font-size: 24px; font-weight: 700; letter-spacing: -0.01em; }
 .welcome .hint { margin: 8px 0 24px; max-width: 460px; }
 .quick-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; width: 100%; max-width: 620px; }

@@ -1,4 +1,4 @@
-/* FerriOcto 个人版 1.17.0 — 经典风格 UI 与功能移植
+/* FerriOcto 个人版 1.18.0 — 经典风格 UI 与功能移植
    对话（流式 / 思考过程 / 用量 / 附件 / 重新生成 / 编辑重发）、会话管理、
    账号管理、头像区积分弹层、第三方模型、设置面板、主题切换、快捷键、
    模型图标 / 倍率 / 右键简介 / 思考强度档位 / 出厂上下文占用 / AI 润色提示词、
@@ -10,7 +10,7 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const APP_VERSION = "1.17.0";
+const APP_VERSION = "1.18.0";
 
 /* Many render functions rebuild an entire list on every refresh. When the
    generated markup is unchanged, skip the innerHTML write (and the handler
@@ -655,7 +655,7 @@ const QUICK_PROMPTS = [
 
 function welcomeHtml() {
   return `<div class="welcome">
-    <img class="welcome-mascot" src="/assets/img/ferriocto-mascot.png" alt="FerriOcto 吉祥物：Rust 螃蟹与 Octo 章鱼伙伴" />
+    <img class="mascot mascot--md welcome-mascot" src="/assets/img/ferriocto-mascot.png" alt="FerriOcto 吉祥物：Rust 螃蟹与 Octo 章鱼伙伴" />
     <h2>我可以帮你做什么？</h2>
     <p class="hint">在下方选择模型并输入消息。${state.guest ? "游客模式可使用第三方模型。" : "已登录 WorkBuddy，可使用官方模型与第三方模型。"}</p>
     <div class="quick-grid">
@@ -1331,7 +1331,7 @@ function messageNode(m, idx) {
   else contentHtml = renderMarkdown(m.content || "") || `<span class="md-note">${m.error ? "" : "（空回复）"}</span>`;
   const stoppedNote = m.stopped && m.content ? '<p class="md-note">（已停止生成）</p>' : "";
   return `<div class="msg assistant" data-idx="${idx}">
-    <img class="msg-avatar" src="/assets/img/ferriocto-mascot.png" alt="FerriOcto 助手" />
+    <img class="mascot mascot--sm msg-avatar" src="/assets/img/ferriocto-mascot.png" alt="FerriOcto 助手" />
     <div class="msg-main">
       <div class="who-mini"><strong>FerriOcto</strong>
         ${modelTagHtml(m.model)}
@@ -3113,7 +3113,7 @@ function renderSkillList() {
   const box = $("skill-list");
   if (!box) return;
   if (!state.skills.length) {
-    setHtml(box, '<div class="hint">还没有技能。点击右上角「导入技能包」导入 ZIP / 链接，或「新建技能」编写一个 SKILL.md。</div>');
+    setHtml(box, '<div class="hint mascot-hint"><img class="mascot mascot--sm" src="/assets/img/ferriocto-mascot.png" alt="" /><span>还没有技能。点击右上角「导入技能包」导入 ZIP / 链接，或「新建技能」编写一个 SKILL.md。</span></div>');
     return;
   }
   const skillHtml = state.skills.map((s) => `
@@ -4502,7 +4502,7 @@ function renderKnowledge() {
         <button class="btn ghost small" type="button" data-kb-action="toggle">${b.enabled === false ? "启用" : "停用"}</button>
         <button class="icon-btn" type="button" title="删除知识库" data-kb-action="delete"><svg class="ic"><use href="#i-trash"/></svg></button>
       </div>
-    </div>`).join("") : '<div class="hint">还没有知识库。填写名称后点击「新建知识库」，再往里面添加文档。</div>');
+    </div>`).join("") : '<div class="hint mascot-hint"><img class="mascot mascot--sm" src="/assets/img/ferriocto-mascot.png" alt="" /><span>还没有知识库。填写名称后点击「新建知识库」，再往里面添加文档。</span></div>');
   renderKbDetail();
 }
 function renderKbDetail() {
@@ -4734,7 +4734,7 @@ function renderExperts() {
         <button class="icon-btn" type="button" title="导出 JSON" data-expert-action="export" data-id="${esc(e.id)}"><svg class="ic"><use href="#i-download"/></svg></button>
         <button class="icon-btn" type="button" title="删除" data-expert-action="delete" data-id="${esc(e.id)}"><svg class="ic"><use href="#i-trash"/></svg></button>
       </span>
-    </div>`).join("") : '<div class="hint">还没有自定义专家。可以在下方模板库一键添加，或填写表单创建。</div>';
+    </div>`).join("") : '<div class="hint mascot-hint"><img class="mascot mascot--sm" src="/assets/img/ferriocto-mascot.png" alt="" /><span>还没有自定义专家。可以在下方模板库一键添加，或填写表单创建。</span></div>';
   const editing = state.expertEditing;
   $("expert-form-title").textContent = editing ? "编辑专家" : "添加专家";
   $("expert-save-btn").textContent = editing ? "保存修改" : "添加专家";
@@ -4938,7 +4938,7 @@ function renderTasks() {
   const box = $("task-list");
   if (!box) return;
   if (!state.tasks.length) {
-    setHtml(box, '<div class="hint">还没有定时任务。填写名称、计划与提示词后点击「创建任务」。</div>');
+    setHtml(box, '<div class="hint mascot-hint"><img class="mascot mascot--sm" src="/assets/img/ferriocto-mascot.png" alt="" /><span>还没有定时任务。填写名称、计划与提示词后点击「创建任务」。</span></div>');
     return;
   }
   box.innerHTML = state.tasks.map((t) => {
