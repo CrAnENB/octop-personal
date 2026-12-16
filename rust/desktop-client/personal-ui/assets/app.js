@@ -250,6 +250,170 @@ $("confirm-cancel").addEventListener("click", () => resolveConfirm(false));
 $("confirm-modal").addEventListener("click", (e) => { if (e.target === $("confirm-modal")) resolveConfirm(false); });
 
 /* ==========================================================================
+   向用户提问（ask_user_question）澄清弹窗
+   与确认框同款 Promise + resolver 模式；支持 2-4 题、单选卡片 / 多选勾选，
+   每题附一个"或直接输入你的回答"的自定义框（自定义文本优先于选项）。
+   ========================================================================== */
+let askResolver = null;
+let askState = null;
+
+/* 题干兼容 question / prompt / text 三种键；选项可为字符串或 {label,description}。 */
+function normalizeAskQuestions(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((q) => {
+    if (q == null) return null;
+    if (typeof q === "string") return { question: q, header: "", options: [], multi_select: false };
+    if (typeof q !== "object") return null;
+    const question = q.question ?? q.prompt ?? q.text;
+    if (question == null && !Array.isArray(q.options)) return null;
+    const options = (Array.isArray(q.options) ? q.options : []).map((o) => {
+      if (o == null) return null;
+      if (typeof o === "string") return { label: o, description: "" };
+      if (typeof o === "object") {
+        const label = o.label ?? o.name ?? o.value;
+        if (label == null) return null;
+        return { label: String(label), description: String(o.description ?? o.hint ?? "") };
+      }
+      return null;
+    }).filter(Boolean);
+    return {
+      question: String(question ?? ""),
+      header: String(q.header ?? ""),
+      options,
+      multi_select: q.multi_select === true || q.multiSelect === true,
+    };
+  }).filter(Boolean);
+}
+
+function askQuestion(rawQuestions) {
+  const questions = normalizeAskQuestions(rawQuestions);
+  if (!questions.length) return Promise.resolve(null);
+  if (askResolver) resolveAsk(null); // 上一次提问未收尾又触发：先按取消处理，避免 resolver 串台。
+  return new Promise((resolve) => {
+    askResolver = resolve;
+    askState = { questions };
+    const container = $("ask-questions");
+    const html = questions.map((q, qi) => {
+      const header = q.header ? `<div class="ask-q-header">${esc(q.header)}</div>` : "";
+      const title = q.question ? `<div class="ask-q-title">${esc(q.question)}</div>` : "";
+      let opts = "";
+      if (q.options.length) {
+        if (q.multi_select) {
+          const items = q.options.map((o, oi) => {
+            const desc = o.description ? `<span class="ask-opt-desc">${esc(o.description)}</span>` : "";
+            return `<label class="check-inline ask-check" data-qi="${qi}"><input type="checkbox" data-qi="${qi}" data-opt="${oi}" /> <span class="ask-opt-label">${esc(o.label)}</span>${desc}</label>`;
+          }).join("");
+          opts = `<div class="ask-options multi" data-qi="${qi}">${items}</div>`;
+        } else {
+          const items = q.options.map((o, oi) => {
+            const desc = o.description ? `<span class="tone-card-hint">${esc(o.description)}</span>` : "";
+            return `<button type="button" class="tone-card ask-opt-card" data-qi="${qi}" data-opt="${oi}"><span class="tone-card-name">${esc(o.label)}</span>${desc}</button>`;
+          }).join("");
+          opts = `<div class="ask-options single" data-qi="${qi}">${items}</div>`;
+        }
+      }
+      const custom = `<div class="ask-custom"><input type="text" class="ask-custom-input" data-qi="${qi}" placeholder="或直接输入你的回答" autocomplete="off" /></div>`;
+      return `<div class="ask-q" data-qi="${qi}">${header}${title}${opts}${custom}</div>`;
+    }).join("");
+    // 每次打开都重建 DOM，避免 setHtml 快照命中后残留上次的勾选/激活态。
+    HTML_SNAPSHOT.delete(container);
+    container.innerHTML = html;
+    updateAskSubmit();
+    $("ask-modal").hidden = false;
+    const firstInput = container.querySelector(".ask-custom-input");
+    if (firstInput) setTimeout(() => firstInput.focus(), 0);
+  });
+}
+
+/* 自定义输入优先：填写后该题选项被忽略，并淡化显示。返回已回答题数。 */
+function updateAskSubmit() {
+  const root = $("ask-questions");
+  if (!root) return 0;
+  let answered = 0;
+  root.querySelectorAll(".ask-q").forEach((qEl) => {
+    const custom = qEl.querySelector(".ask-custom-input");
+    const filled = !!(custom && custom.value.trim());
+    qEl.classList.toggle("custom-filled", filled);
+    if (filled) { answered++; return; }
+    const checked = qEl.querySelector(".ask-options.multi input:checked");
+    const active = qEl.querySelector(".ask-options.single .tone-card.active");
+    if (checked || active) answered++;
+  });
+  const submit = $("ask-submit");
+  if (submit) {
+    submit.disabled = answered === 0;
+    submit.title = answered === 0 ? "请至少选择或填写一个回答" : "";
+  }
+  const hint = $("ask-hint");
+  if (hint) hint.textContent = answered === 0 ? "至少回答一题：选择选项或直接输入" : `已回答 ${answered} 题`;
+  return answered;
+}
+
+function collectAskAnswers() {
+  const root = $("ask-questions");
+  const answers = [];
+  if (!root || !askState) return answers;
+  askState.questions.forEach((q, qi) => {
+    const qEl = root.querySelector(`.ask-q[data-qi="${qi}"]`);
+    if (!qEl) return;
+    const custom = qEl.querySelector(".ask-custom-input");
+    const typed = custom ? custom.value.trim() : "";
+    let value = "";
+    if (typed) {
+      value = typed; // 自定义答复优先，忽略本题选项
+    } else if (q.multi_select) {
+      const labels = [];
+      qEl.querySelectorAll(".ask-options.multi input[data-opt]:checked").forEach((input) => {
+        const o = q.options[Number(input.dataset.opt)];
+        if (o) labels.push(o.label);
+      });
+      value = labels.join("; ");
+    } else {
+      const active = qEl.querySelector(".ask-options.single .tone-card.active[data-opt]");
+      const o = active ? q.options[Number(active.dataset.opt)] : null;
+      if (o) value = o.label;
+    }
+    if (value) answers.push({ question_idx: qi, value });
+  });
+  return answers;
+}
+
+function resolveAsk(value) {
+  $("ask-modal").hidden = true;
+  askState = null;
+  const submit = $("ask-submit");
+  if (submit) submit.disabled = false;
+  if (askResolver) { const r = askResolver; askResolver = null; r(value); }
+}
+
+$("ask-submit").addEventListener("click", () => {
+  const answers = collectAskAnswers();
+  if (!answers.length) { updateAskSubmit(); toast("请至少回答一个问题"); return; }
+  resolveAsk(answers);
+});
+$("ask-cancel").addEventListener("click", () => resolveAsk(null));
+$("ask-close").addEventListener("click", () => resolveAsk(null));
+$("ask-modal").addEventListener("click", (e) => { if (e.target === $("ask-modal")) resolveAsk(null); });
+$("ask-questions").addEventListener("click", (e) => {
+  const card = e.target.closest(".ask-opt-card");
+  if (card) {
+    const box = card.closest(".ask-options");
+    box.querySelectorAll(".tone-card").forEach((c) => c.classList.toggle("active", c === card));
+    updateAskSubmit();
+  }
+});
+$("ask-questions").addEventListener("change", (e) => {
+  const input = e.target.closest("input[type=checkbox]");
+  if (!input) return;
+  const label = input.closest(".ask-check");
+  if (label) label.classList.toggle("checked", input.checked);
+  updateAskSubmit();
+});
+$("ask-questions").addEventListener("input", (e) => {
+  if (e.target.classList && e.target.classList.contains("ask-custom-input")) updateAskSubmit();
+});
+
+/* ==========================================================================
    主题
    ========================================================================== */
 const darkQuery = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : { matches: false };
@@ -1721,12 +1885,13 @@ async function requestAssistant() {
   let thinking = "";
   let lastPaint = 0;
   let paintTimer = null;
+  let awaitingUser = false; // 收到 hitl_required、等待用户回答时在气泡上标记
 
   const paintBubble = () => {
     if (!bubbleEl) return;
     paintTimer = null;
     lastPaint = Date.now();
-    setHtml(bubbleEl, renderMarkdown(full));
+    setHtml(bubbleEl, renderMarkdown(full) + (awaitingUser ? `<div class="hitl-wait">等待你的回答…</div>` : ""));
     bubbleEl.classList.add("streaming");
     if (nearBottom($("chat-scroll"))) $("chat-scroll").scrollTop = $("chat-scroll").scrollHeight;
   };
@@ -1752,6 +1917,7 @@ async function requestAssistant() {
     const body = buildChatBody(model, state.messages.slice(0, idx));
     const handlers = {
       onDelta: (text) => {
+        awaitingUser = false;
         full = text;
         pending.content = full;
         schedulePaint();
@@ -1764,6 +1930,7 @@ async function requestAssistant() {
       },
       onToolCall: (t) => { pending.toolCalls = (pending.toolCalls || []).concat([t]); },
       onToolResult: () => { pending._toolDirty = true; },
+      onHitl: () => { awaitingUser = true; schedulePaint(); },
     };
     // 额度耗尽时，官方会问"是否用积分继续"。我们复刻这个交互：把上游原文
     // 弹给用户，确认后用同一请求体重发一次（上游按该账号的真实积分结算）。
@@ -1830,6 +1997,7 @@ async function requestAssistant() {
       }
     }
     if (result) {
+      if (result.hitlCancelled) pending.hitlCancelled = true;
       if (typeof result.text === "string" && result.text.length >= full.length) full = result.text;
       if (result.reasoning) thinking = result.reasoning;
       pending.content = full;
@@ -1843,7 +2011,8 @@ async function requestAssistant() {
     }
     delete pending.pending;
     delete pending._thinking;
-    if (!pending.content && !pending.reasoning) pending.error = "上游未返回内容";
+    awaitingUser = false;
+    if (!pending.content && !pending.reasoning) pending.error = pending.hitlCancelled ? "你已取消回答，本轮结束" : "上游未返回内容";
   } catch (e) {
     delete pending.pending;
     delete pending._thinking;
@@ -1880,7 +2049,41 @@ async function requestAssistant() {
   }
 }
 
-/** POST /api/personal/chat/stream，解析 SSE：delta / thinking / done / error。 */
+/** 把 SSE 响应非 2xx 转成带 code 的 Error（与 http api() 的错误形状一致）。 */
+async function sseHttpError(resp) {
+  let msg = `HTTP ${resp.status}`;
+  let errCode = null;
+  try {
+    const text = await resp.text();
+    const data = text ? JSON.parse(text) : {};
+    const raw = (data.error && (data.error.message || data.error.code)) || data.error;
+    if (raw) msg = typeof raw === "string" ? raw : JSON.stringify(raw);
+    if (data.error && data.error.code) errCode = data.error.code;
+  } catch { /* keep HTTP status */ }
+  const err = new Error(`HTTP ${resp.status} ${msg === `HTTP ${resp.status}` ? "" : msg}`.trim());
+  if (errCode) err.code = errCode;
+  return err;
+}
+
+/** 从 hitl_required.request.action_requests 中取 ask_user_question 的 questions；args 兼容 JSON 字符串。 */
+function hitlQuestionsFromRequest(request) {
+  try {
+    const req = request || {};
+    const actions = Array.isArray(req.action_requests) ? req.action_requests : [];
+    let action = actions.find((a) => a && a.name === "ask_user_question");
+    if (!action) action = actions[0];
+    if (!action) return null;
+    let args = action.args;
+    if (typeof args === "string") args = JSON.parse(args);
+    if (!args || typeof args !== "object") return null;
+    let questions = args.questions;
+    if (typeof questions === "string") questions = JSON.parse(questions);
+    if (!Array.isArray(questions) || !questions.length) return null;
+    return questions;
+  } catch { return null; }
+}
+
+/** POST /api/personal/chat/stream，解析 SSE：delta / thinking / done / tool_call / hitl_required / error。 */
 async function streamAnswer(model, body, handlers, signal) {
   const resp = await fetch("/api/personal/chat/stream", {
     method: "POST",
@@ -1888,71 +2091,109 @@ async function streamAnswer(model, body, handlers, signal) {
     body: JSON.stringify(body),
     signal,
   });
-  if (!resp.ok) {
-    let msg = `HTTP ${resp.status}`;
-    try {
-      const text = await resp.text();
-      const data = text ? JSON.parse(text) : {};
-      const raw = (data.error && (data.error.message || data.error.code)) || data.error;
-      if (raw) msg = typeof raw === "string" ? raw : JSON.stringify(raw);
-    } catch { /* keep HTTP status */ }
-    throw new Error(`HTTP ${resp.status} ${msg === `HTTP ${resp.status}` ? "" : msg}`.trim());
-  }
+  if (!resp.ok) throw await sseHttpError(resp);
   if (!resp.body) throw new Error("响应不支持流式读取");
-  const reader = resp.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
+
   let full = "";
   let thinking = "";
   let doneText = null;
   let reasoning = "";
   let usage = null;
   let credit = null;
+  let hitlCancelled = false;
   const toolCalls = [];
 
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let idx;
-    while ((idx = buffer.indexOf("\n\n")) >= 0) {
-      const block = buffer.slice(0, idx);
-      buffer = buffer.slice(idx + 2);
-      const dataLines = block.split("\n").filter((l) => l.startsWith("data:"));
-      if (!dataLines.length) continue;
-      const raw = dataLines.map((l) => l.slice(5).trim()).join("\n");
-      if (!raw || raw === "[DONE]") continue;
-      let ev;
-      try { ev = JSON.parse(raw); } catch { continue; }
-      if (ev.type === "delta" && typeof ev.text === "string") {
-        full += ev.text;
-        handlers.onDelta(full);
-      } else if (ev.type === "thinking" && typeof ev.text === "string") {
-        thinking += ev.text;
-        handlers.onThinking(thinking);
-      } else if (ev.type === "done") {
-        if (typeof ev.text === "string" && ev.text.length >= full.length) doneText = ev.text;
-        if (typeof ev.reasoning === "string" && ev.reasoning) reasoning = ev.reasoning;
-        if (ev.usage && typeof ev.usage === "object") usage = ev.usage;
-        if (ev.credit_account && typeof ev.credit_account === "object") credit = ev.credit_account;
-      } else if (ev.type === "tool_call") {
-        toolCalls.push({ id: String(ev.id || ""), name: String(ev.name || ""), arguments: String(ev.arguments || ""), result: "" });
-        if (typeof handlers.onToolCall === "function") handlers.onToolCall(toolCalls[toolCalls.length - 1]);
-      } else if (ev.type === "tool_result") {
-        const hit = toolCalls.find((t) => t.id === ev.id && t.id);
-        const target = hit || (toolCalls.length ? toolCalls[toolCalls.length - 1] : null);
-        if (target && typeof ev.text === "string") target.result = ev.text;
-        if (typeof handlers.onToolResult === "function") handlers.onToolResult(target || null);
-      } else if (ev.type === "notice") {
-        if (typeof ev.message === "string" && ev.message) toast(ev.message);
-      } else if (ev.type === "error") {
-        const err = new Error(ev.message || "上游返回错误");
-        if (ev.code) err.code = ev.code;
-        throw err;
+  /* 解析一条 SSE 流；命中 hitl_required 时弹窗提问，POST 答案后续跑，
+     递归读取新的 SSE 流。所有累积量在本闭包内共享，保证对话连贯。 */
+  async function consumeStream(response) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf("\n\n")) >= 0) {
+        const block = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 2);
+        const dataLines = block.split("\n").filter((l) => l.startsWith("data:"));
+        if (!dataLines.length) continue;
+        const raw = dataLines.map((l) => l.slice(5).trim()).join("\n");
+        if (!raw || raw === "[DONE]") continue;
+        let ev;
+        try { ev = JSON.parse(raw); } catch { continue; }
+        if (ev.type === "delta" && typeof ev.text === "string") {
+          full += ev.text;
+          handlers.onDelta(full);
+        } else if (ev.type === "thinking" && typeof ev.text === "string") {
+          thinking += ev.text;
+          handlers.onThinking(thinking);
+        } else if (ev.type === "done") {
+          if (typeof ev.text === "string" && ev.text.length >= full.length) doneText = ev.text;
+          if (typeof ev.reasoning === "string" && ev.reasoning) reasoning = ev.reasoning;
+          if (ev.usage && typeof ev.usage === "object") usage = ev.usage;
+          if (ev.credit_account && typeof ev.credit_account === "object") credit = ev.credit_account;
+        } else if (ev.type === "tool_call") {
+          toolCalls.push({ id: String(ev.id || ""), name: String(ev.name || ""), arguments: String(ev.arguments || ""), result: "" });
+          if (typeof handlers.onToolCall === "function") handlers.onToolCall(toolCalls[toolCalls.length - 1]);
+        } else if (ev.type === "tool_result") {
+          const hit = toolCalls.find((t) => t.id === ev.id && t.id);
+          const target = hit || (toolCalls.length ? toolCalls[toolCalls.length - 1] : null);
+          if (target && typeof ev.text === "string") target.result = ev.text;
+          if (typeof handlers.onToolResult === "function") handlers.onToolResult(target || null);
+        } else if (ev.type === "notice") {
+          if (typeof ev.message === "string" && ev.message) toast(ev.message);
+        } else if (ev.type === "error") {
+          const err = new Error(ev.message || "上游返回错误");
+          if (ev.code) err.code = ev.code;
+          throw err;
+        } else if (ev.type === "hitl_required") {
+          if (typeof handlers.onHitl === "function") {
+            try { handlers.onHitl(ev.request); } catch { /* UI 标记失败不阻断提问 */ }
+          }
+          const request = ev.request || {};
+          const pendingId = request.pending_id;
+          const questions = hitlQuestionsFromRequest(request);
+          if (!pendingId || !questions) {
+            toast("收到提问请求，但内容无法解析，已跳过");
+            continue;
+          }
+          const answers = await askQuestion(questions);
+          if (signal && signal.aborted) {
+            hitlCancelled = true;
+            try { await reader.cancel(); } catch { /* ignore */ }
+            return;
+          }
+          if (!answers) {
+            // 用户取消：结束本轮，不把随后到达的 done 当成最终回复。
+            hitlCancelled = true;
+            toast("已取消回答，本轮对话结束");
+            try { await reader.cancel(); } catch { /* ignore */ }
+            return;
+          }
+          const ansResp = await fetch(`/api/personal/chat/ask-user/${encodeURIComponent(String(pendingId))}/answer`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+            body: JSON.stringify({ answers }),
+            signal,
+          });
+          if (!ansResp.ok) throw await sseHttpError(ansResp);
+          if (!ansResp.body) throw new Error("回答接口响应不支持流式读取");
+          // 原流在 hitl_required 后通常紧跟 done；停掉它，避免空 done 覆盖续跑答案。
+          try { await reader.cancel(); } catch { /* ignore */ }
+          doneText = null;
+          await consumeStream(ansResp);
+          return;
+        }
       }
     }
   }
+
+  await consumeStream(resp);
+
   const text = doneText != null ? doneText : full;
+  if (hitlCancelled) return { text, reasoning: reasoning || thinking, usage, credit, toolCalls, hitlCancelled: true };
   if (doneText != null && doneText !== full) handlers.onDelta(doneText);
   if (reasoning && reasoning !== thinking) handlers.onThinking(reasoning);
   return { text, reasoning: reasoning || thinking, usage, credit, toolCalls };
@@ -3093,6 +3334,38 @@ async function submitProvider() {
   } catch (e) {
     $("provider-add-result").hidden = false;
     out("provider-add-result", "添加失败：" + e.message);
+  }
+}
+
+// 仅拉取可用模型回填表单，不保存 provider
+async function fetchModelsIntoForm() {
+  const base = $("p-base").value.trim();
+  if (!base) return toast("请先填写 Base URL");
+  const key = $("p-key").value.trim();
+  const body = { base_url: base, api_key: key };
+  const rawHeaders = $("p-headers").value.trim();
+  if (rawHeaders) {
+    try { body.extra_headers = JSON.parse(rawHeaders); }
+    catch { return toast("额外请求头不是合法 JSON"); }
+  }
+  try {
+    const r = await api("/api/personal/providers/preview-models", "POST", body);
+    if (r && r.ok && Array.isArray(r.models) && r.models.length) {
+      $("p-models").value = r.models.map((m) => m.id).join(", ");
+      $("provider-add-result").hidden = false;
+      out("provider-add-result", JSON.stringify(r.models, null, 2));
+      toast(`已获取 ${r.models.length} 个模型`);
+    } else {
+      const msg = "获取失败：" + ((r && r.error) || "未返回模型");
+      $("provider-add-result").hidden = false;
+      out("provider-add-result", msg);
+      toast(msg);
+    }
+  } catch (e) {
+    const msg = "获取失败：" + e.message;
+    $("provider-add-result").hidden = false;
+    out("provider-add-result", msg);
+    toast(msg);
   }
 }
 
@@ -6875,6 +7148,7 @@ function bindEvents() {
 
   // 第三方模型
   $("provider-add-btn").addEventListener("click", submitProvider);
+  $("p-fetch-models").addEventListener("click", fetchModelsIntoForm);
   $("provider-cancel-btn").addEventListener("click", cancelEditProvider);
   $("providers-refresh").addEventListener("click", async () => { await loadModels(); toast("列表已刷新"); });
 
@@ -7336,6 +7610,7 @@ function bindEvents() {
     }
     if (e.key === "Escape") {
       if (!$("mcp-tools-modal").hidden) { closeMcpTools(); return; }
+      if (!$("ask-modal").hidden) { resolveAsk(null); return; }
       if (!$("confirm-modal").hidden) { resolveConfirm(false); return; }
       if ($("share-modal") && !$("share-modal").hidden) { closeShareModal(); return; }
       if ($("expert-popover") && !$("expert-popover").hidden) { closeExpertPopover(); return; }
@@ -7418,6 +7693,7 @@ function migrateLocalStorageKeys() {
   autoResizePrompt();
   await loadStatus();
   void refreshVoicePlugin();
+  void refreshSecurityBadge(); // 当前安全等级徽标始终可见
   // Guarantee one credit account per available chat model, then render badges.
   void autoSyncCreditAccounts();
 })();
@@ -7518,6 +7794,7 @@ const FEATURE_MODALS = {
   "agentfiles": "agentfiles-window",
   "workspace": "workspace-window",
   "integrations": "integrations-window",
+  "security": "security-window",
   "plugins": "plugins-window",
   "skillpkgs": "skillpkgs-window",
   "expertbind": "expertbind-window",
@@ -7613,6 +7890,7 @@ function openFeature(name) {
   else if (name === "agentfiles") loadAgentFilesWindow();
   else if (name === "workspace") loadWorkspaceWindow();
   else if (name === "integrations") loadIntegrationsWindow();
+  else if (name === "security") loadSecurityWindow();
   else if (name === "plugins") loadPluginsWindow();
   else if (name === "skillpkgs") loadSkillPkgsWindow();
   else if (name === "expertbind") loadExpertBindWindow();
@@ -8592,12 +8870,61 @@ function renderToneCards(current) {
     return `<button type="button" class="tone-card${active ? " active" : ""}" data-tone="${esc(o.value)}" aria-pressed="${active ? "true" : "false"}"><span class="tone-card-name">${esc(o.label)}</span><span class="tone-card-hint">${esc(hint)}</span></button>`;
   }).join(""));
 }
+/* ---------- 工具目录（GET /api/personal/tools/catalog）----------
+   后端契约：{tools:[{name,category,description,available}]}。
+   available=true 可勾选；available=false（B 类）禁用并显示「当前不可用」；
+   category=CRITICAL（或 critical/required 标记）为核心工具，始终勾选且不可取消。
+   加载失败降级到内置 7 项硬编码（全部可勾选），并给出提示。 */
+const BUILTIN_TOOLS_FALLBACK = ["web_search", "image_gen", "code_exec", "memory_search", "current_time", "file_read", "file_write"];
+let toolCatalogCache = null; // {tools:[{name,category,description,available,critical}], degraded:boolean}
+
+function normalizeTool(t) {
+  const category = t.category == null ? "" : String(t.category);
+  const critical = t.critical === true || t.required === true || category.toUpperCase() === "CRITICAL";
+  return {
+    name: String(t.name || ""),
+    category,
+    description: t.description == null ? "" : String(t.description),
+    available: t.available !== false,
+    critical,
+  };
+}
+async function loadToolCatalog() {
+  try {
+    const r = await api("/api/personal/tools/catalog");
+    if (!Array.isArray(r.tools)) throw new Error("目录为空");
+    toolCatalogCache = { tools: r.tools.map(normalizeTool), degraded: false };
+  } catch {
+    toolCatalogCache = {
+      tools: BUILTIN_TOOLS_FALLBACK.map((name) => ({ name, category: "builtin", description: "", available: true, critical: false })),
+      degraded: true,
+    };
+  }
+  return toolCatalogCache;
+}
+async function getCatalogTools() {
+  return toolCatalogCache || await loadToolCatalog();
+}
+/* 生成单个工具勾选框；dataAttr = data-tool / data-as-tool，cls = ca-inline / check-inline */
+function toolCheckboxHtml(t, disabledSet, dataAttr, cls) {
+  const forced = t.critical || !t.available;
+  const checked = t.critical || (t.available && !disabledSet.has(t.name));
+  const title = t.critical ? "核心工具，不可关闭" : (!t.available ? "当前不可用" : (t.description || t.name));
+  const tag = t.critical
+    ? `<span class="tool-tag critical">核心</span>`
+    : (!t.available ? `<span class="tool-tag unavailable">当前不可用</span>` : "");
+  return `<label class="${cls}${t.critical ? " tool-critical" : ""}${!t.available ? " tool-unavailable" : ""}" title="${esc(title)}"><input type="checkbox" ${dataAttr}="${esc(t.name)}" ${checked ? "checked" : ""} ${forced ? "disabled" : ""} /> ${esc(t.name)}${tag}</label>`;
+}
+function toolCatalogHint(cat) {
+  return cat.degraded ? `<div class="hint tool-catalog-hint">工具目录加载失败，已按内置工具清单显示。</div>` : "";
+}
+
 /* 渲染 #as-tool-control：镜像每专家内置工具开关（复用 #af-tools 的状态源）+ 入口按钮。
    复用项 #15：勾选调用 setAgentBuiltinTool（与 #af-tools 同一函数），不新建存储。 */
-function renderToolControlMirror() {
+async function renderToolControlMirror() {
   const box = $("as-tool-mirror");
   if (!box) return;
-  const builtins = ["web_search", "image_gen", "code_exec", "memory_search", "current_time", "file_read", "file_write"];
+  const cat = await getCatalogTools();
   const expertSel = $("as-tool-expert");
   const id = expertSel ? expertSel.value : "";
   let disabled = new Set();
@@ -8606,20 +8933,20 @@ function renderToolControlMirror() {
     const cached = agentDocCache[id];
     if (cached && cached.toolDisabled) disabled = new Set(cached.toolDisabled);
   }
-  const checks = builtins.map((t) => `<label class="check-inline"><input type="checkbox" data-as-tool="${esc(t)}" ${disabled.has(t) ? "" : "checked"} /> ${esc(t)}</label>`).join("");
-  setHtml(box, `<div class="hint">与「专家文件与工具 → 内置工具开关」中的 7 项为同一配置。</div>
-    <div class="tpl-members">${checks}</div>
-    <div class="hint">连接器启停见「连接器」；命令护栏 require_approval 见「外部集成 → 命令护栏」。</div>`);
+  const checks = cat.tools.map((t) => toolCheckboxHtml(t, disabled, "data-as-tool", "check-inline")).join("");
+  setHtml(box, `${toolCatalogHint(cat)}<div class="hint">与「专家文件与工具 → 内置工具开关」为同一份配置。</div>
+    <div class="tpl-members tool-catalog-grid">${checks}</div>
+    <div class="hint">连接器启停见「连接器」；命令护栏与安全等级见「安全设置」。</div>`);
 }
 async function loadToolControlDisabled(id) {
-  if (!id || (agentDocCache[id] && agentDocCache[id].toolDisabled)) { renderToolControlMirror(); return; }
+  if (!id || (agentDocCache[id] && agentDocCache[id].toolDisabled)) { await renderToolControlMirror(); return; }
   try {
     const r = await api(`/api/personal/agents/${encodeURIComponent(id)}/tools`);
     const set = (r.settings && r.settings.disabled_builtin) || [];
     if (!agentDocCache[id]) agentDocCache[id] = { memory: "", profile: "", heartbeat: "" };
     agentDocCache[id].toolDisabled = set;
   } catch { /* ignore */ }
-  renderToolControlMirror();
+  await renderToolControlMirror();
 }
 async function loadAgentSettingsWindow() {
   const msg = $("agentsettings-msg");
@@ -8666,7 +8993,7 @@ async function loadAgentSettingsWindow() {
     setHtml(sel, (state.experts || []).map((e) => `<option value="${esc(e.id)}">${esc(e.name || e.id)}</option>`).join("") || '<option value="">（无专家）</option>');
     if (state.expertId) sel.value = state.expertId;
     await loadToolControlDisabled(sel.value);
-  } else renderToolControlMirror();
+  } else await renderToolControlMirror();
   // #17 运行时工具
   setChecked("as-runtime-tools-cb", a.runtimeToolsEnabled !== false);
 }
@@ -8899,9 +9226,9 @@ async function loadAgentFilesFor(id) {
     if ($("af-heartbeat-on")) $("af-heartbeat-on").checked = !!hb.enabled;
     if ($("af-heartbeat-text")) $("af-heartbeat-text").value = hb.instruction || "";
     const disabled = new Set((tools.settings && tools.settings.disabled_builtin) || []);
-    const builtins = ["web_search", "image_gen", "code_exec", "memory_search", "current_time", "file_read", "file_write"];
+    const cat = await getCatalogTools();
     const box = $("af-tools");
-    if (box) setHtml(box, builtins.map((t) => `<label class="ca-inline"><input type="checkbox" data-tool="${esc(t)}" ${disabled.has(t) ? "" : "checked"} /> ${esc(t)}</label>`).join(""));
+    if (box) setHtml(box, `${toolCatalogHint(cat)}<div class="tool-catalog-grid">${cat.tools.map((t) => toolCheckboxHtml(t, disabled, "data-tool", "ca-inline")).join("")}</div>`);
   } catch (e) { const m = $("af-msg"); m.textContent = e.message; m.hidden = false; }
 }
 async function saveAgentDoc(kind) {
@@ -8948,6 +9275,11 @@ async function saveAgentDoc(kind) {
 /* 内置工具开关唯一写源：#af-tools 与智能体设置 #as-tool-control 共用同一函数。 */
 async function setAgentBuiltinTool(expertId, name, enabled) {
   if (!expertId || !name) return;
+  // CRITICAL 核心工具不可取消勾选：即使触发 change 也拒绝关闭并回弹提示
+  if (!enabled && toolCatalogCache && toolCatalogCache.tools.some((t) => t.name === name && t.critical)) {
+    toast("核心工具不可关闭");
+    return;
+  }
   try { await api(`/api/personal/agents/${encodeURIComponent(expertId)}/tools`, "PATCH", { name, enabled }); }
   catch (err) { toast(`工具开关失败：${err.message}`); }
 }
@@ -9044,6 +9376,7 @@ const INT_LABELS = {
   default_video_provider: "默认生视频供应商", default_three_d_provider: "默认 3D 供应商",
   require_approval: "需审批的操作（逗号分隔）", command_denylist: "命令黑名单（逗号分隔）",
   max_shell_timeout_sec: "Shell 超时（秒）",
+  block_official_channel: "禁止官方云端通道（只用第三方/本地模型）",
 };
 const INT_LIST_FIELDS = new Set(["providers", "models", "runners", "require_approval", "command_denylist"]);
 
@@ -9329,6 +9662,115 @@ async function checkIntegCommand() {
   if ($("int-probe")) $("int-probe").addEventListener("click", probeInteg);
   if ($("int-check-cmd")) $("int-check-cmd").addEventListener("click", checkIntegCommand);
   if ($("int-adapters-refresh")) $("int-adapters-refresh").addEventListener("click", () => void loadAdapterStatus());
+})();
+
+/* ══════════════════ 独立安全设置 · 三档安全等级 + 徽标 ══════════════════
+   后端契约：GET/PUT /api/personal/integrations/guardrails 的配置对象含 security_level，
+   取值 chat_only / default / full_access，默认 default。 */
+const SECURITY_LEVELS = {
+  chat_only:   { label: "仅对话",   badge: "level-chat" },
+  default:     { label: "默认权限", badge: "level-default" },
+  full_access: { label: "完全权限", badge: "level-full" },
+};
+function normalizeSecurityLevel(level) {
+  return SECURITY_LEVELS[level] ? level : "default";
+}
+/* 徽标渲染：顶栏徽标 + 功能中心副标题 + 对话框当前等级 + 三档选中态。所有入口共用此函数。 */
+function renderSecurityBadge(level) {
+  const lv = normalizeSecurityLevel(level);
+  const meta = SECURITY_LEVELS[lv];
+  const badge = $("security-badge");
+  if (badge) {
+    badge.className = `security-badge ${meta.badge}`;
+    badge.title = `当前安全等级：${meta.label}。点击打开安全设置`;
+    const t = $("security-badge-text"); if (t) t.textContent = meta.label;
+  }
+  const sub = $("security-feature-sub"); if (sub) sub.textContent = `安全等级：${meta.label}`;
+  const cur = $("sec-current-badge");
+  if (cur) { cur.className = `security-badge ${meta.badge}`; cur.textContent = meta.label; }
+  document.querySelectorAll("#sec-level-cards [data-sec-level]").forEach((el) => {
+    const active = el.dataset.secLevel === lv;
+    el.classList.toggle("active", active);
+    el.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+}
+async function fetchSecurityLevel() {
+  const d = await api("/api/personal/integrations/guardrails");
+  const cfg = (d && d.settings && typeof d.settings === "object") ? d.settings : (d || {});
+  return normalizeSecurityLevel(cfg.security_level);
+}
+async function refreshSecurityBadge() {
+  try { renderSecurityBadge(await fetchSecurityLevel()); }
+  catch { renderSecurityBadge("default"); }
+}
+async function setSecurityLevel(level) {
+  const lv = normalizeSecurityLevel(level);
+  const msg = $("sec-msg"); if (msg) msg.hidden = true;
+  try {
+    await api("/api/personal/integrations/guardrails", "PUT", { security_level: lv });
+    renderSecurityBadge(lv);
+    toast(`安全等级已切换为「${SECURITY_LEVELS[lv].label}」`);
+    void refreshSecurityBadge(); // 以服务端为权威回读，防止并发写覆盖
+  } catch (e) {
+    if (msg) { msg.textContent = `切换失败：${e.message}`; msg.hidden = false; }
+    toast(`安全等级切换失败：${e.message}`);
+    void refreshSecurityBadge(); // 回滚显示到服务端真实值
+  }
+}
+/* 安全对话框内的命令护栏字段（与 #int-config 同一后端域，独立表单互不干扰） */
+async function loadSecurityGuardConfig() {
+  const box = $("sec-guard-config"); if (!box) return;
+  try {
+    const d = await api("/api/personal/integrations/guardrails");
+    const cfg = (d && d.settings && typeof d.settings === "object") ? d.settings : (d || {});
+    const fields = [];
+    for (const [k, v] of Object.entries(cfg)) {
+      if (k === "security_level" || k.endsWith("_set") || k === "configured") continue;
+      const label = INT_LABELS[k] || k;
+      if (typeof v === "boolean") fields.push(`<label class="int-field"><span>${esc(label)}</span><input type="checkbox" data-key="${esc(k)}" ${v ? "checked" : ""} /></label>`);
+      else if (typeof v === "number") fields.push(`<label class="int-field"><span>${esc(label)}</span><input type="number" data-key="${esc(k)}" value="${esc(String(v))}" /></label>`);
+      else if (INT_LIST_FIELDS.has(k)) fields.push(`<label class="int-field"><span>${esc(label)}（JSON）</span><textarea class="input" rows="2" data-key="${esc(k)}" data-json="1">${esc(JSON.stringify(v))}</textarea></label>`);
+      else if (typeof v === "string") fields.push(`<label class="int-field"><span>${esc(label)}</span><input type="text" data-key="${esc(k)}" value="${esc(v)}" ${/key|token|secret|password/i.test(k) ? 'placeholder="留空保持不变"' : ""} /></label>`);
+    }
+    setHtml(box, fields.join("") || `<span class="hint">该配置域暂无可编辑字段</span>`);
+  } catch (e) { setHtml(box, `<span class="hint">配置加载失败：${esc(e.message)}</span>`); }
+}
+async function saveSecurityGuardConfig() {
+  const msg = $("sec-msg"); if (msg) msg.hidden = true;
+  const body = {};
+  document.querySelectorAll("#sec-guard-config [data-key]").forEach((el) => {
+    if (el.dataset.json) { try { body[el.dataset.key] = JSON.parse(el.value); } catch { /* skip */ } }
+    else if (el.type === "checkbox") body[el.dataset.key] = el.checked;
+    else if (el.type === "number") body[el.dataset.key] = Number(el.value);
+    else if (el.value !== "") body[el.dataset.key] = el.value;
+  });
+  try { await api("/api/personal/integrations/guardrails", "PUT", body); toast("命令护栏配置已保存"); await loadSecurityGuardConfig(); }
+  catch (e) { if (msg) { msg.textContent = e.message; msg.hidden = false; } }
+}
+async function checkSecurityCommand() {
+  const out = $("sec-cmd-out"); if (!out) return;
+  try { const r = await api("/api/personal/integrations/check-command", "POST", { command: $("sec-cmd").value }); out.textContent = JSON.stringify(r, null, 2); }
+  catch (e) { out.textContent = `错误：${e.message}`; }
+}
+async function loadSecurityWindow() {
+  await refreshSecurityBadge();
+  await loadSecurityGuardConfig();
+}
+(function bindSecurityUI() {
+  const cards = $("sec-level-cards");
+  if (cards) cards.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-sec-level]");
+    if (btn) void setSecurityLevel(btn.dataset.secLevel);
+  });
+  const badge = $("security-badge");
+  if (badge) badge.addEventListener("click", () => openFeature("security"));
+  document.addEventListener("click", (e) => {
+    const goto = e.target.closest("[data-sec-goto]");
+    if (goto) openFeature(goto.dataset.secGoto);
+  });
+  if ($("sec-guard-refresh")) $("sec-guard-refresh").addEventListener("click", () => void loadSecurityGuardConfig());
+  if ($("sec-guard-save")) $("sec-guard-save").addEventListener("click", saveSecurityGuardConfig);
+  if ($("sec-check-cmd")) $("sec-check-cmd").addEventListener("click", checkSecurityCommand);
 })();
 
 /* ══════════════════ 1.15.0 follow-up-2: plugins / skill packages / bindings / jobs ══════════════════ */
