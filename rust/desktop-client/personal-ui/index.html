@@ -13,7 +13,7 @@
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: data:; connect-src 'self'; object-src 'none'; frame-src 'self'; base-uri 'self'; form-action 'self'" />
     <title>FerriOcto</title>
     <link rel="icon" type="image/svg+xml" href="/assets/img/favico.svg" />
-    <link rel="stylesheet" href="/assets/app.css?v=1.19.0" />
+    <link rel="stylesheet" href="/assets/app.css?v=1.19.0-ui2" />
   </head>
   <body>
     <!-- 图标库（线性风格，沿用 FerriOcto 的图标气质） -->
@@ -854,6 +854,15 @@
             </div>
           </div>
           <div class="setting-group">
+            <div class="setting-title">更多功能 <span class="hint inline">原侧栏「更多功能」，已并入设置</span></div>
+            <div class="feature-grid" id="side-more-grid">
+              <button class="feature-item" type="button" data-side-view="memory"><svg class="ic"><use href="#i-brain"/></svg><span>记忆</span><small>长期记忆与注入开关</small></button>
+              <button class="feature-item" type="button" data-side-view="slash"><svg class="ic"><use href="#i-sparkles"/></svg><span>快捷命令</span><small>自定义 / 命令模板</small></button>
+              <button class="feature-item" type="button" data-side-view="providers"><svg class="ic"><use href="#i-plug"/></svg><span>第三方模型</span><small>OpenAI / Anthropic 兼容接口</small></button>
+              <button class="feature-item" type="button" data-side-view="account"><svg class="ic"><use href="#i-user"/></svg><span>账号管理</span><small>切换账号与导入导出</small></button>
+            </div>
+          </div>
+          <div class="setting-group">
             <div class="setting-title">外观</div>
             <div class="seg" id="set-theme">
               <button data-theme="system">跟随系统</button>
@@ -1668,6 +1677,6 @@
     </div>
 
     <div id="toast" class="toast"></div>
-    <script src="/assets/app.js?v=1.19.0"></script>
+    <script src="/assets/app.js?v=1.19.0-ui2"></script>
   </body>
 </html>

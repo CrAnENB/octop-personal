@@ -7651,6 +7651,17 @@ function bindEvents() {
   $("settings-close").addEventListener("click", closeSettings);
   $("settings-done").addEventListener("click", closeSettings);
   $("settings-modal").addEventListener("click", (e) => { if (e.target === $("settings-modal")) closeSettings(); });
+  // 原侧栏「更多功能」并入设置：记忆 / 快捷命令 / 第三方模型 / 账号管理
+  (function bindSideMoreGrid() {
+    const grid = $("side-more-grid");
+    if (!grid) return;
+    grid.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-side-view]");
+      if (!btn) return;
+      closeSettings();
+      showView(btn.dataset.sideView);
+    });
+  })();
 
   // 全局快捷键
   document.addEventListener("keydown", (e) => {

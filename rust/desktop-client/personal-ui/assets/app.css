@@ -999,7 +999,10 @@ img.msg-avatar {
   display: flex; align-items: center; justify-content: center;
   padding: 20px;
   background: rgba(0, 0, 0, 0.42);
-  backdrop-filter: blur(2px);
+  /* 旧版这里是 backdrop-filter: blur(2px)。客户端用软件渲染
+     （main.js 关闭了硬件加速），全屏模糊会在设置弹窗滚动时每帧重算，
+     实测帧耗时从 16.6ms 涨到 25ms（p95 49ms）。去掉模糊后恢复 60fps，
+     仅保留半透明遮罩。 */
   animation: fade-in 0.14s ease;
 }
 @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
@@ -2111,3 +2114,44 @@ html[data-theme="dark"] .toast { background: #f3f4f6; color: #111827; }
 .tool-unavailable { opacity: 0.62; cursor: not-allowed; }
 .tool-critical { cursor: default; }
 .tool-unavailable input, .tool-critical input { cursor: not-allowed; }
+
+/* ==========================================================================
+   视觉打磨（2026-12-16）：滚动条、设置分组、功能卡片、输入区与焦点环
+   全部沿用既有设计变量，明暗主题自适应
+   ========================================================================== */
+
+/* 更轻的滚动条：变细、减淡，悬停才加深，滚动时视觉干扰更小 */
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--scrollbar) 70%, transparent); border: 2px solid transparent; border-radius: 8px; background-clip: content-box; }
+::-webkit-scrollbar-thumb:hover { background: var(--text-tertiary); border: 2px solid transparent; background-clip: content-box; }
+
+/* 滚动链隔离：滚动容器到底后不把滚动传给外层，滚轮手感更跟手 */
+.chat-scroll, .view-body, .session-list, .modal-body, .popover-list { overscroll-behavior: contain; }
+
+/* 设置弹窗：分组之间加细分隔线，不再靠大间距硬撑层次 */
+#settings-modal .setting-group { padding-top: 14px; border-top: 1px solid var(--border-secondary); }
+#settings-modal .setting-group:first-child { padding-top: 0; border-top: 0; }
+#settings-modal .setting-title { font-size: 11.5px; letter-spacing: 0.05em; }
+
+/* 功能中心卡片：图标放进柔和圆角底块，悬停有轻微浮起与投影 */
+.feature-item { gap: 5px; padding: 12px 13px; border-radius: 14px; background: var(--bg-secondary); transition: border-color .15s ease, background .15s ease, box-shadow .15s ease, transform .12s ease; }
+.feature-item .ic { box-sizing: content-box; width: 16px; height: 16px; padding: 5px; border-radius: 9px; background: var(--brand-soft); margin-bottom: 4px; }
+.feature-item:hover { border-color: color-mix(in srgb, var(--brand) 55%, var(--border-primary)); background: var(--bg-elevated); box-shadow: var(--shadow-sm); transform: translateY(-1px); }
+.feature-item:active { transform: translateY(0); box-shadow: none; }
+.feature-item small { color: var(--text-tertiary); }
+
+/* 输入区：更柔和的圆角与聚焦光环 */
+.composer { border-radius: 20px; box-shadow: var(--shadow-sm); }
+.composer:focus-within { box-shadow: 0 0 0 4px var(--brand-soft), var(--shadow-md); }
+
+/* 统一键盘焦点环，避免默认蓝框与主题打架 */
+:where(.btn, .icon-btn, .pill-btn, .feature-item, .model-option, .seg button, .seg-btn, .link-btn, .act-btn, .tab-btn):focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--brand) 55%, transparent);
+  outline-offset: 2px;
+}
+
+/* 聊天滚动区独立成层：软件渲染下滚动时免去整页重绘，滚轮不再一顿一顿 */
+.chat-scroll { will-change: transform; }
+
+/* 其余滚动容器同样成层/隔离绘制：侧栏会话、视图、弹层列表，滚轮全程 60fps */
+.session-list, .view-body, .modal-body, .popover-list { will-change: transform; }
