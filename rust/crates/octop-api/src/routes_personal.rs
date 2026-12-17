@@ -454,6 +454,22 @@ fn mask_key(key: Option<&str>) -> Value {
     }
 }
 
+/// Extra headers can carry credentials (e.g. a legacy `Authorization` header
+/// saved before auth-like names were rejected). Never echo their values back
+/// through the API: surface only the header names with a value-length marker.
+fn public_extra_headers(row: &store::ProviderRow) -> Value {
+    let raw = row.extra().get("headers").cloned().unwrap_or_else(|| json!({}));
+    let Some(map) = raw.as_object() else {
+        return json!({});
+    };
+    let mut out = Map::new();
+    for (name, value) in map {
+        let len = value.as_str().map(|s| s.len()).unwrap_or(0);
+        out.insert(name.clone(), Value::String(format!("<set:{len}>")));
+    }
+    Value::Object(out)
+}
+
 fn public_provider(row: &store::ProviderRow) -> Value {
     let models = wb::enrich_provider_models(
         &row.get_models(),
@@ -468,7 +484,7 @@ fn public_provider(row: &store::ProviderRow) -> Value {
         "base_url": row.base_url,
         "api_key": mask_key(row.api_key.as_deref()),
         "api_key_set": row.api_key.as_deref().is_some_and(|s| !s.is_empty()),
-        "extra_headers": row.extra().get("headers").cloned().unwrap_or_else(|| json!({})),
+        "extra_headers": public_extra_headers(row),
         "models": models,
         "note": row.note,
         "enabled": row.enabled,
@@ -588,6 +604,26 @@ fn models_json(body: &Value) -> std::result::Result<Option<String>, ApiError> {
     ))
 }
 
+/// Header names that carry credentials. Storing these in a provider's
+/// extra_headers would let any local API caller read them back (and could
+/// override the per-provider api_key), so reject them at write time.
+fn is_auth_header_name(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    matches!(
+        n.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "api-key"
+            | "apikey"
+            | "x-api-key"
+            | "x-auth-token"
+            | "x-auth"
+            | "authentication"
+    )
+}
+
 fn headers_extra(body: &Value) -> std::result::Result<Option<String>, ApiError> {
     let Some(raw) = body.get("extra_headers") else {
         return Ok(None);
@@ -597,6 +633,12 @@ fn headers_extra(body: &Value) -> std::result::Result<Option<String>, ApiError> 
         .ok_or_else(|| bad("EXTRA_HEADERS_INVALID", "extra_headers must be an object"))?;
     let mut headers = Map::new();
     for (k, v) in map {
+        if is_auth_header_name(k) {
+            return Err(bad(
+                "EXTRA_HEADERS_INVALID",
+                "auth-like headers are not allowed in extra_headers",
+            ));
+        }
         let text = v
             .as_str()
             .ok_or_else(|| bad("EXTRA_HEADERS_INVALID", "header values must be strings"))?;

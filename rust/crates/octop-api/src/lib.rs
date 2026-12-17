@@ -18,9 +18,29 @@ pub mod state;
 use axum::middleware;
 use axum::routing::{delete, get, post, put};
 use axum::Router;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 pub use state::AppState;
+
+/// Validate the sidecar bind address.
+///
+/// The personal sidecar has no authentication of its own: binding to a
+/// non-loopback interface would expose its unauthenticated API (including
+/// account export) to the local network. Loopback is always allowed; a
+/// non-loopback bind requires the explicit ``--allow-lan`` opt-in.
+pub fn validate_bind_addr(addr: SocketAddr, allow_lan: bool) -> Result<(), String> {
+    if addr.ip().is_loopback() {
+        return Ok(());
+    }
+    if allow_lan {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing to bind non-loopback address {addr} without --allow-lan; \
+         the sidecar API is unauthenticated and must stay on loopback"
+    ))
+}
 
 /// Build the personal-edition router.
 pub fn router(state: Arc<AppState>) -> Router {

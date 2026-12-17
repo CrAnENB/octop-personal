@@ -31,6 +31,7 @@ struct Args {
     host: Option<String>,
     port: Option<u16>,
     dashboard_dir: Option<PathBuf>,
+    allow_lan: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -41,6 +42,7 @@ fn parse_args() -> Result<Args, String> {
         host: None,
         port: None,
         dashboard_dir: None,
+        allow_lan: false,
     };
     let mut i = 0;
     while i < raw.len() {
@@ -62,9 +64,10 @@ fn parse_args() -> Result<Args, String> {
             "--dashboard-dir" => {
                 args.dashboard_dir = Some(PathBuf::from(value("--dashboard-dir")?));
             }
+            "--allow-lan" => args.allow_lan = true,
             "-h" | "--help" => {
                 println!(
-                    "octop-api [--config FILE] [--db FILE] [--host H] [--port P] [--dashboard-dir DIR]"
+                    "octop-api [--config FILE] [--db FILE] [--host H] [--port P] [--dashboard-dir DIR] [--allow-lan]"
                 );
                 std::process::exit(0);
             }
@@ -147,6 +150,7 @@ async fn run() -> Result<(), String> {
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .map_err(|e| format!("invalid bind address {host}:{port}: {e}"))?;
+    octop_api::validate_bind_addr(addr, args.allow_lan)?;
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("cannot bind {addr}: {e}"))?;

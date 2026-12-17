@@ -2005,3 +2005,99 @@ async fn security_review_merges_upstream_and_local_rules_with_override() {
 
     std::env::remove_var("OCTOP_HOME");
 }
+
+// ── P0 #2: non-loopback bind requires explicit opt-in ─────────────────────
+
+#[test]
+fn bind_addr_requires_loopback_unless_allow_lan() {
+    use std::net::SocketAddr;
+
+    let loopback_v4: SocketAddr = "127.0.0.1:53553".parse().unwrap();
+    let loopback_v6: SocketAddr = "[::1]:53553".parse().unwrap();
+    let lan: SocketAddr = "0.0.0.0:53553".parse().unwrap();
+    let lan_specific: SocketAddr = "192.168.1.10:53553".parse().unwrap();
+
+    // Loopback always allowed, with or without opt-in.
+    assert!(octop_api::validate_bind_addr(loopback_v4, false).is_ok());
+    assert!(octop_api::validate_bind_addr(loopback_v6, false).is_ok());
+
+    // Non-loopback rejected by default; allowed only with explicit flag.
+    let err = octop_api::validate_bind_addr(lan, false).unwrap_err();
+    assert!(err.contains("--allow-lan"), "{err}");
+    assert!(octop_api::validate_bind_addr(lan, true).is_ok());
+    let err2 = octop_api::validate_bind_addr(lan_specific, false).unwrap_err();
+    assert!(err2.contains("--allow-lan"), "{err2}");
+    assert!(octop_api::validate_bind_addr(lan_specific, true).is_ok());
+}
+
+// ── P0 #3: extra_headers must not carry or echo credentials ───────────────
+
+#[tokio::test]
+async fn provider_rejects_auth_like_extra_headers() {
+    let _home = home_lock();
+    let root = temp_root("provider-auth-headers");
+    std::env::set_var("OCTOP_HOME", &root);
+    let app = tool_injection_app(&root);
+
+    for header in [
+        "authorization",
+        "Authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+    ] {
+        let (st, body) = send(
+            &app,
+            req(
+                "POST",
+                "/api/personal/providers",
+                Some(json!({
+                    "name": format!("p-{}", header.to_lowercase().replace('-', "_")),
+                    "kind": "openai",
+                    "base_url": "http://127.0.0.1:1/v1",
+                    "extra_headers": {header: "s3cret"},
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "header {header} was accepted: {body}");
+        assert_eq!(body["error"]["code"], "EXTRA_HEADERS_INVALID", "{body}");
+    }
+    std::env::remove_var("OCTOP_HOME");
+}
+
+#[tokio::test]
+async fn provider_extra_headers_never_echo_secret_values() {
+    let _home = home_lock();
+    let root = temp_root("provider-header-echo");
+    std::env::set_var("OCTOP_HOME", &root);
+    let app = tool_injection_app(&root);
+
+    let (st, body) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/providers",
+            Some(json!({
+                "name": "hdr-echo",
+                "kind": "openai",
+                "base_url": "http://127.0.0.1:1/v1",
+                "extra_headers": {"X-Custom-Token": "super-secret-value"},
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+
+    let echoed = body["extra_headers"].to_string();
+    assert!(!echoed.contains("super-secret-value"), "secret leaked in create response: {echoed}");
+
+    let (st, list) = send(&app, req("GET", "/api/personal/providers", None)).await;
+    assert_eq!(st, StatusCode::OK);
+    let echoed = list["providers"][0]["extra_headers"].to_string();
+    assert!(!echoed.contains("super-secret-value"), "secret leaked in list response: {echoed}");
+    std::env::remove_var("OCTOP_HOME");
+}
