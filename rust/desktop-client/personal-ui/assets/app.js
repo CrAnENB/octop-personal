@@ -1089,6 +1089,15 @@ function reasoningPayloadForModel(value) {
   if (rs.cap.statusOnly) return { mode: "enabled", effort: "" };
   return { mode: rs.mode, effort: rs.effort };
 }
+/** Human-readable reasoning tag for a message bubble ("思考关闭" / "思考 高" / …). */
+function reasoningEffortLabelForModel(value) {
+  const rp = reasoningPayloadForModel(value);
+  if (!rp) return "";
+  if (rp.mode === "disabled") return "思考关闭";
+  if (rp.effort) return "思考 " + effortLabel(rp.effort);
+  if (rp.mode === "enabled") return "思考开启";
+  return "思考自动";
+}
 function updateReasoningUI() {
   const btn = $("reasoning-btn");
   const label = $("reasoning-btn-label");
@@ -1692,6 +1701,24 @@ function modelLabel(value) {
   return value.replace("/", " / ");
 }
 
+function prettyToolArgs(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "（空）";
+  try { return JSON.stringify(JSON.parse(s), null, 2); } catch { return s; }
+}
+
+/** 单张工具调用卡片（静态渲染与流式局部重绘共用）。 */
+function toolCardHtml(t) {
+  const args = prettyToolArgs(t.arguments);
+  const hasResult = typeof t.result === "string" && t.result.length > 0;
+  const failed = hasResult && /^\s*\{/.test(t.result) && /"ok"\s*:\s*false/.test(t.result);
+  const stateLabel = !hasResult ? "已调用" : (failed ? "失败" : "已完成");
+  return `<details class="tool-card" ${hasResult ? "" : "open"}>
+    <summary><svg class="ic"><use href="#i-sparkles"/></svg><span class="tool-name">${esc(t.name || "工具")}</span><span class="tool-state">${stateLabel}</span><svg class="ic chev"><use href="#i-chev-down"/></svg></summary>
+    <div class="tool-card-body"><div class="tool-label">参数</div><pre class="tool-code">${esc(args)}</pre>${hasResult ? `<div class="tool-label">结果</div><pre class="tool-code">${esc(prettyToolArgs(t.result))}</pre>` : ""}</div>
+  </details>`;
+}
+
 function messageNode(m, idx) {
   const isUser = m.role === "user";
   const isLast = idx === state.messages.length - 1;
@@ -1726,11 +1753,6 @@ function messageNode(m, idx) {
   }
 
   // assistant
-  const prettyToolArgs = (raw) => {
-    const s = String(raw || "").trim();
-    if (!s) return "（空）";
-    try { return JSON.stringify(JSON.parse(s), null, 2); } catch { return s; }
-  };
   const hasThinking = !!(m.reasoning) || m.pending || m._thinking;
   const thinkingHtml = hasThinking
     ? `<details class="thinking" ${m.pending && (m.reasoning || m._thinking) ? "open" : ""} ${m.reasoning || m._thinking ? "" : "hidden"}>
@@ -1741,14 +1763,7 @@ function messageNode(m, idx) {
   const usage = usageText(m.usage);
   const errHtml = m.error ? `<div class="msg-error">${esc(m.error)}</div>` : "";
   const toolHtml = (Array.isArray(m.toolCalls) && m.toolCalls.length)
-    ? `<div class="tool-cards">${m.toolCalls.map((t) => {
-        const args = prettyToolArgs(t.arguments);
-        const hasResult = typeof t.result === "string" && t.result.length > 0;
-        return `<details class="tool-card" ${hasResult ? "" : "open"}>
-          <summary><svg class="ic"><use href="#i-sparkles"/></svg><span class="tool-name">${esc(t.name || "工具")}</span><span class="tool-state">${hasResult ? "已完成" : "已调用"}</span><svg class="ic chev"><use href="#i-chev-down"/></svg></summary>
-          <div class="tool-card-body"><div class="tool-label">参数</div><pre class="tool-code">${esc(args)}</pre>${hasResult ? `<div class="tool-label">结果</div><pre class="tool-code">${esc(prettyToolArgs(t.result))}</pre>` : ""}</div>
-        </details>`;
-      }).join("")}</div>`
+    ? `<div class="tool-cards">${m.toolCalls.map((t) => toolCardHtml(t)).join("")}</div>`
     : "";
   let contentHtml;
   if (m.pending) contentHtml = esc(m.content || "");
@@ -2017,6 +2032,9 @@ function buildChatBody(model, messages) {
     ? crypto.randomUUID()
     : `c-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const body = { model, messages: buildApiMessages(messages), request_id: requestId };
+  // 客户端本地时区（JS getTimezoneOffset 约定，东八区为 -480）：创建 daily 定时任务
+  // 且模型未显式给 tz_offset 时，后端用它解释 HH:MM，避免按 UTC 落点。
+  body.client_tz_offset = new Date().getTimezoneOffset();
   // Per-conversation account: the backend looks up this id in the local
   // account store and sends as that account, spending its real credits.
   // Empty/unset falls back to the global login; no token ever crosses the wire.
@@ -2124,13 +2142,8 @@ async function requestAssistant() {
   }
 
   const pending = { role: "assistant", content: "", reasoning: "", model, ts: Date.now(), pending: true };
-  const rp = reasoningPayloadForModel(model);
-  if (rp) {
-    if (rp.mode === "disabled") pending.reasoningEffortLabel = "思考关闭";
-    else if (rp.effort) pending.reasoningEffortLabel = "思考 " + effortLabel(rp.effort);
-    else if (rp.mode === "enabled") pending.reasoningEffortLabel = "思考开启";
-    else pending.reasoningEffortLabel = "思考自动";
-  }
+  const initialReasoningLabel = reasoningEffortLabelForModel(model);
+  if (initialReasoningLabel) pending.reasoningEffortLabel = initialReasoningLabel;
   state.messages.push(pending);
   const idx = state.messages.length - 1;
   renderMessages();
@@ -2157,6 +2170,22 @@ async function requestAssistant() {
     setHtml(bubbleEl, renderMarkdown(full) + (awaitingUser ? `<div class="hitl-wait">等待你的回答…</div>` : ""));
     bubbleEl.classList.add("streaming");
     if (nearBottom($("chat-scroll"))) $("chat-scroll").scrollTop = $("chat-scroll").scrollHeight;
+  };
+  /* 流式输出中的工具卡片：在气泡之前局部重绘，不整页 renderMessages
+     （整页重绘会重新解析正在流式写入的 bubbleEl 引用）。 */
+  const paintToolCards = () => {
+    if (!node) return;
+    let box = node.querySelector(".tool-cards");
+    const calls = Array.isArray(pending.toolCalls) ? pending.toolCalls : [];
+    if (!calls.length) { if (box) box.remove(); return; }
+    if (!box) {
+      box = document.createElement("div");
+      box.className = "tool-cards";
+      const anchor = node.querySelector(".bubble");
+      if (anchor && anchor.parentNode) anchor.parentNode.insertBefore(box, anchor);
+      else return;
+    }
+    setHtml(box, calls.map((t) => toolCardHtml(t)).join(""));
   };
   const schedulePaint = () => {
     if (!bubbleEl) return;
@@ -2191,8 +2220,11 @@ async function requestAssistant() {
         pending._thinking = true;
         paintThinking();
       },
-      onToolCall: (t) => { pending.toolCalls = (pending.toolCalls || []).concat([t]); },
-      onToolResult: () => { pending._toolDirty = true; },
+      onToolCall: (t) => {
+        pending.toolCalls = (pending.toolCalls || []).concat([t]);
+        paintToolCards();
+      },
+      onToolResult: () => { paintToolCards(); },
       onHitl: () => { awaitingUser = true; schedulePaint(); },
     };
     // 额度耗尽时，官方会问"是否用积分继续"。上游没有"用积分继续"的请求字段：
@@ -2209,6 +2241,33 @@ async function requestAssistant() {
       const hit = list.find((x) => x && x.free_id === id && x.paid_id);
       return hit ? "official/" + hit.paid_id : "";
     };
+    // 额度耗尽确认 + 可选切换付费变体。返回 true 表示用户同意用积分重试。
+    const confirmQuotaContinue = async (err) => {
+      const paid = paidModelFor(model);
+      const hint = paid
+        ? `\n\n是否消耗积分使用付费版「${modelLabel(paid) || paid.split("/").pop()}」继续本次调用？积分由当前账号承担。`
+        : "\n\n是否使用当前账号的积分继续完成本次调用？积分由该账号承担。";
+      const ok = await askConfirm(
+        "免费额度已用完",
+        (err.message || "该模型的免费额度已用完。") + hint,
+        paid ? "消耗积分继续" : "用积分继续"
+      );
+      if (!ok) return false;
+      retriedQuota = true;
+      if (paid) {
+        // 切到付费变体：与官方客户端点「消耗积分使用该模型」一致。
+        model = paid;
+        body.model = paid;
+        pending.model = paid;
+        state.model = paid;
+        session.model = paid;
+        const nextLabel = reasoningEffortLabelForModel(paid);
+        if (nextLabel) pending.reasoningEffortLabel = nextLabel;
+        else delete pending.reasoningEffortLabel;
+        updateModelUI();
+      }
+      return true;
+    };
     for (;;) {
       try {
         result = await streamAnswer(model, body, handlers, streamController.signal);
@@ -2216,26 +2275,7 @@ async function requestAssistant() {
       } catch (e) {
         if (e.name === "AbortError") throw e;
         if (e.code === "QUOTA_EXHAUSTED" && !retriedQuota) {
-          const paid = paidModelFor(model);
-          const hint = paid
-            ? `\n\n是否消耗积分使用付费版「${modelLabel(paid) || paid.split("/").pop()}」继续本次调用？积分由当前账号承担。`
-            : "\n\n是否使用当前账号的积分继续完成本次调用？积分由该账号承担。";
-          const ok = await askConfirm(
-            "免费额度已用完",
-            (e.message || "该模型的免费额度已用完。") + hint,
-            paid ? "消耗积分继续" : "用积分继续"
-          );
-          if (!ok) throw e;
-          retriedQuota = true;
-          if (paid) {
-            // 切到付费变体：与官方客户端点「消耗积分使用该模型」一致。
-            model = paid;
-            body.model = paid;
-            pending.model = paid;
-            state.model = paid;
-            session.model = paid;
-            updateModelUI();
-          }
+          if (!(await confirmQuotaContinue(e))) throw e;
           // 丢弃失败前可能已产出的零星内容，从干净状态重发。
           full = ""; thinking = "";
           pending.content = ""; pending.reasoning = "";
@@ -2258,25 +2298,7 @@ async function requestAssistant() {
           } catch (de) {
             // 非流式回退同样可能报额度耗尽，走同一个确认逻辑（含付费变体切换）。
             if (de.code === "QUOTA_EXHAUSTED" && !retriedQuota) {
-              const paid = paidModelFor(model);
-              const hint = paid
-                ? `\n\n是否消耗积分使用付费版「${modelLabel(paid) || paid.split("/").pop()}」继续本次调用？积分由当前账号承担。`
-                : "\n\n是否使用当前账号的积分继续完成本次调用？积分由该账号承担。";
-              const ok = await askConfirm(
-                "免费额度已用完",
-                (de.message || "该模型的免费额度已用完。") + hint,
-                paid ? "消耗积分继续" : "用积分继续"
-              );
-              if (!ok) throw de;
-              retriedQuota = true;
-              if (paid) {
-                model = paid;
-                body.model = paid;
-                pending.model = paid;
-                state.model = paid;
-                session.model = paid;
-                updateModelUI();
-              }
+              if (!(await confirmQuotaContinue(de))) throw de;
               const d = await api("/api/personal/chat", "POST", body);
               const text = answerOf(d);
               const think = reasoningOf(d);
@@ -3050,6 +3072,7 @@ let modelsPromise = null;
 async function fetchOfficialModels() {
   if (!state.active || state.guest) {
     state.officialModels = [];
+    state.paidSwitches = [];
     state.officialModelError = "";
     return;
   }
@@ -10154,6 +10177,52 @@ async function checkSecurityCommand() {
 async function loadSecurityWindow() {
   await refreshSecurityBadge();
   await loadSecurityGuardConfig();
+  await loadSecurityApprovals();
+}
+/* 待处理审批（/api/personal/ops/approvals）：模型在默认权限下调用需审批工具时生成。
+   批准后模型重试同一 (tool, args) 即可通过门控，记录转为 consumed。 */
+async function loadSecurityApprovals() {
+  const box = $("sec-approvals-list");
+  if (!box) return;
+  try {
+    const d = await api("/api/personal/ops/approvals");
+    const pending = (d.approvals || []).filter((a) => a && a.status === "pending");
+    if (!pending.length) {
+      setHtml(box, `<p class="hint">暂无待处理审批</p>`);
+      return;
+    }
+    setHtml(box, pending.map((a) => `
+      <div class="sa-row" data-approval="${esc(a.id)}">
+        <div><div class="sa-name">${esc(a.tool || "工具")} <span class="badge">${esc(a.id || "")}</span> · ${esc(fmtTime(a.created_at))}</div>
+        <div class="sa-desc" title="${esc(a.summary || "")}">${esc(a.summary || "")}</div>
+        <pre class="tool-code">${esc(prettyToolArgs(a.command || ""))}</pre></div>
+        <div class="ca-toolbar">
+          <button class="btn primary small sec-approve" type="button" data-id="${esc(a.id)}">批准</button>
+          <button class="btn ghost small sec-reject" type="button" data-id="${esc(a.id)}">拒绝</button>
+        </div>
+      </div>`).join(""));
+    box.querySelectorAll("[data-id]").forEach((btn) => {
+      btn.addEventListener("click", () => decideSecurityApproval(btn.dataset.id, btn.classList.contains("sec-approve"), btn));
+    });
+  } catch (e) {
+    setHtml(box, `<p class="hint err">审批列表读取失败：${esc(e.message)}</p>`);
+  }
+}
+async function decideSecurityApproval(id, approve, btn) {
+  if (!id) return;
+  if (btn) btn.disabled = true;
+  try {
+    await api(`/api/personal/ops/approvals/${encodeURIComponent(id)}/decide`, "POST", {
+      approve: !!approve,
+      reason: approve ? "用户在安全设置中批准" : "用户在安全设置中拒绝",
+    });
+    toast(approve ? "已批准，请让模型重试该操作" : "已拒绝");
+  } catch (e) {
+    toast(`审批操作失败：${e.message}`);
+  } finally {
+    if (btn) btn.disabled = false;
+    await loadSecurityApprovals();
+  }
 }
 (function bindSecurityUI() {
   const cards = $("sec-level-cards");
@@ -10170,6 +10239,7 @@ async function loadSecurityWindow() {
   if ($("sec-guard-refresh")) $("sec-guard-refresh").addEventListener("click", () => void loadSecurityGuardConfig());
   if ($("sec-guard-save")) $("sec-guard-save").addEventListener("click", saveSecurityGuardConfig);
   if ($("sec-check-cmd")) $("sec-check-cmd").addEventListener("click", checkSecurityCommand);
+  if ($("sec-approvals-refresh")) $("sec-approvals-refresh").addEventListener("click", () => void loadSecurityApprovals());
 })();
 
 /* ══════════════════ 1.15.0 follow-up-2: plugins / skill packages / bindings / jobs ══════════════════ */

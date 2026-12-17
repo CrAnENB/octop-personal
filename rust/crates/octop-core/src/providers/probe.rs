@@ -698,6 +698,62 @@ pub fn response_reasoning(response: &Value, protocol: &str) -> String {
     out
 }
 
+/// Upper bound on streamed tool-call slots (`index`), shared with the official
+/// channel's merge, so a malformed stream cannot force unbounded allocation.
+const MAX_TOOL_CALL_SLOTS: usize = 64;
+const MAX_TOOL_CALL_ARGS_CHARS: usize = 64 * 1024;
+
+/// Accumulate OpenAI-style streamed `tool_calls` fragments into whole calls.
+fn merge_stream_tool_calls(acc: &mut Vec<Value>, frame: &Value) {
+    let Some(parts) = frame
+        .pointer("/choices/0/delta/tool_calls")
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    for part in parts {
+        let idx = part
+            .get("index")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0) as usize;
+        // A malformed or hostile stream must not be able to allocate an
+        // arbitrary number of slots: ignore fragments past a sane ceiling.
+        if idx >= MAX_TOOL_CALL_SLOTS {
+            continue;
+        }
+        while acc.len() <= idx {
+            acc.push(json!({
+                "id": "",
+                "type": "function",
+                "function": {"name": "", "arguments": ""},
+            }));
+        }
+        let slot = &mut acc[idx];
+        for key in ["id", "type"] {
+            if let Some(v) = part.get(key).and_then(Value::as_str) {
+                if !v.is_empty() {
+                    slot[key] = json!(v);
+                }
+            }
+        }
+        if let Some(function) = part.get("function") {
+            if let Some(name) = function.get("name").and_then(Value::as_str) {
+                if !name.is_empty() {
+                    slot["function"]["name"] = json!(name);
+                }
+            }
+            if let Some(args) = function.get("arguments").and_then(Value::as_str) {
+                let prev = slot["function"]["arguments"].as_str().unwrap_or("");
+                if prev.len() + args.len() <= MAX_TOOL_CALL_ARGS_CHARS {
+                    let joined = format!("{prev}{args}");
+                    slot["function"]["arguments"] = json!(joined);
+                }
+            }
+        }
+    }
+}
+
 /// Streaming variant of [`chat_completions`]: asks the provider for
 /// `stream: true` and forwards text deltas as frames arrive. Returns the same
 /// envelope as [`chat_completions`] (plus `streamed`); callers fall back to
@@ -785,6 +841,10 @@ pub fn chat_completions_stream(
     let mut reasoning = String::new();
     let mut usage = Value::Null;
     let mut frames: i64 = 0;
+    // Streamed tool_calls arrive in pieces exactly like the official channel:
+    // `id`/`name` once, `arguments` split across frames, each with an `index`.
+    let mut tool_calls: Vec<Value> = Vec::new();
+    let mut finish_reason = "stop".to_string();
     for line in BufReader::new(resp.into_reader()).lines() {
         let line = match line {
             Ok(l) => l,
@@ -807,6 +867,12 @@ pub fn chat_completions_stream(
         };
         if let Some(u) = frame_usage(&frame) {
             usage = u;
+        }
+        merge_stream_tool_calls(&mut tool_calls, &frame);
+        if let Some(reason) = frame.pointer("/choices/0/finish_reason").and_then(Value::as_str) {
+            if !reason.is_empty() {
+                finish_reason = reason.to_string();
+            }
         }
         frames += 1;
         if let Some(err) = frame.get("error") {
@@ -833,11 +899,15 @@ pub fn chat_completions_stream(
             }
         }
     }
+    let mut message = json!({"role": "assistant", "content": full});
+    if !tool_calls.is_empty() {
+        message["tool_calls"] = json!(tool_calls);
+    }
     let mut response = json!({
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": full},
-            "finish_reason": "stop"
+            "message": message,
+            "finish_reason": finish_reason
         }],
         "usage": usage,
     });
@@ -890,5 +960,54 @@ pub fn discover_local_magpie() -> (bool, Option<String>) {
             _ => (false, None),
         },
         Err(_) => (false, None),
+    }
+}
+
+#[cfg(test)]
+mod stream_tool_call_tests {
+    use super::*;
+
+    #[test]
+    fn merge_stream_tool_calls_ignores_absurd_index_and_caps_arguments() {
+        let mut acc: Vec<Value> = Vec::new();
+        // A hostile `index` must not allocate a huge vector.
+        merge_stream_tool_calls(&mut acc, &json!({"choices": [{"delta": {"tool_calls": [{
+            "index": 100000, "id": "bad", "function": {"name": "x", "arguments": "{}"}
+        }]}}]}));
+        assert!(acc.is_empty(), "out-of-range index must be ignored");
+
+        // Arguments are capped so one call cannot grow without bound.
+        let chunk = "a".repeat(4096);
+        for _ in 0..40 {
+            merge_stream_tool_calls(&mut acc, &json!({"choices": [{"delta": {"tool_calls": [{
+                "index": 0, "function": {"arguments": chunk}
+            }]}}]}));
+        }
+        let len = acc[0]["function"]["arguments"].as_str().unwrap().len();
+        assert!(len <= MAX_TOOL_CALL_ARGS_CHARS, "arguments must stay capped: {len}");
+        assert!(len > 0);
+    }
+
+    #[test]
+    fn merge_stream_tool_calls_keeps_split_arguments_and_indices() {
+        let mut acc: Vec<Value> = Vec::new();
+        for frame in [
+            json!({"choices": [{"delta": {"tool_calls": [{
+                "index": 0, "id": "call_1", "type": "function",
+                "function": {"name": "web_fetch", "arguments": "{\"url\":"}
+            }]}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{
+                "index": 0, "function": {"arguments": "\"https://example.com\"}"}
+            }]}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{
+                "index": 1, "id": "call_2", "function": {"name": "ls", "arguments": "{}"}
+            }]}}]}),
+        ] {
+            merge_stream_tool_calls(&mut acc, &frame);
+        }
+        assert_eq!(acc.len(), 2);
+        assert_eq!(acc[0]["function"]["name"], "web_fetch");
+        assert_eq!(acc[0]["function"]["arguments"], "{\"url\":\"https://example.com\"}");
+        assert_eq!(acc[1]["id"], "call_2");
     }
 }

@@ -69,6 +69,7 @@ pub mod personal_workspace;
 pub mod personal_integrations;
 pub mod personal_tasks;
 pub mod personal_tool_catalog;
+pub mod personal_tool_exec;
 pub mod providers;
 pub mod pyjson;
 pub mod secrets;

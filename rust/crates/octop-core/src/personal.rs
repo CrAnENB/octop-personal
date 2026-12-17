@@ -587,6 +587,8 @@ fn parse_sse(text: &str) -> Result<Value, String> {
     let mut reasoning = String::new();
     let mut usage = Value::Null;
     let mut events: i64 = 0;
+    let mut tool_calls: Vec<Value> = Vec::new();
+    let mut finish_reason = "stop".to_string();
     for line in text.lines() {
         let Some(raw) = line.strip_prefix("data:") else {
             continue;
@@ -601,6 +603,12 @@ fn parse_sse(text: &str) -> Result<Value, String> {
         events += 1;
         if let Some(u) = frame.get("usage").filter(|v| !v.is_null()) {
             usage = u.clone();
+        }
+        merge_tool_call_deltas(&mut tool_calls, &frame);
+        if let Some(reason) = frame.pointer("/choices/0/finish_reason").and_then(Value::as_str) {
+            if !reason.is_empty() {
+                finish_reason = reason.to_string();
+            }
         }
         if let Some(choices) = frame.get("choices").and_then(Value::as_array) {
             for choice in choices {
@@ -635,8 +643,12 @@ fn parse_sse(text: &str) -> Result<Value, String> {
             content.push_str(s);
         }
     }
+    let mut message = json!({"role": "assistant", "content": content});
+    if !tool_calls.is_empty() {
+        message["tool_calls"] = json!(tool_calls);
+    }
     Ok(json!({
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
         "reasoning_content": reasoning,
         "usage": usage,
         "events": events,
@@ -1465,6 +1477,12 @@ fn frame_deltas(frame: &Value) -> (String, String) {
     (content, reasoning)
 }
 
+/// Upper bound on streamed tool-call slots (`index`), so a malformed stream
+/// cannot force unbounded allocation. Also caps the total size of the
+/// accumulated arguments per call.
+const MAX_TOOL_CALL_SLOTS: usize = 64;
+const MAX_TOOL_CALL_ARGS_CHARS: usize = 64 * 1024;
+
 /// Accumulate OpenAI-style streamed `tool_calls` fragments into whole calls.
 ///
 /// Upstream sends a tool call in pieces: `id`/`function.name` arrive once and
@@ -1485,6 +1503,11 @@ fn merge_tool_call_deltas(acc: &mut Vec<Value>, frame: &Value) {
             .and_then(Value::as_i64)
             .unwrap_or(0)
             .max(0) as usize;
+        // A malformed or hostile stream must not be able to allocate an
+        // arbitrary number of slots: ignore fragments past a sane ceiling.
+        if idx >= MAX_TOOL_CALL_SLOTS {
+            continue;
+        }
         while acc.len() <= idx {
             acc.push(json!({
                 "id": "",
@@ -1507,12 +1530,11 @@ fn merge_tool_call_deltas(acc: &mut Vec<Value>, frame: &Value) {
                 }
             }
             if let Some(args) = function.get("arguments").and_then(Value::as_str) {
-                let joined = format!(
-                    "{}{}",
-                    slot["function"]["arguments"].as_str().unwrap_or(""),
-                    args
-                );
-                slot["function"]["arguments"] = json!(joined);
+                let prev = slot["function"]["arguments"].as_str().unwrap_or("");
+                if prev.len() + args.len() <= MAX_TOOL_CALL_ARGS_CHARS {
+                    let joined = format!("{prev}{args}");
+                    slot["function"]["arguments"] = json!(joined);
+                }
             }
         }
     }
@@ -2058,6 +2080,27 @@ mod stream_tool_call_tests {
             }}]
         })]);
         assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn streamed_tool_calls_ignore_absurd_index_and_cap_arguments() {
+        // Hostile `index` must not allocate an unbounded number of slots.
+        let calls = calls_from(&[json!({"choices": [{"delta": {"tool_calls": [{
+            "index": 100000, "id": "bad", "function": {"name": "x", "arguments": "{}"}
+        }]}}]})]);
+        assert!(calls.is_empty(), "index past the cap must be ignored");
+
+        // Arguments concatenation is capped per call.
+        let mut acc: Vec<Value> = Vec::new();
+        let chunk = "a".repeat(4096);
+        for _ in 0..40 {
+            merge_tool_call_deltas(&mut acc, &json!({"choices": [{"delta": {"tool_calls": [{
+                "index": 0, "function": {"arguments": chunk}
+            }]}}]}));
+        }
+        let len = acc[0]["function"]["arguments"].as_str().unwrap().len();
+        assert!(len <= MAX_TOOL_CALL_ARGS_CHARS, "arguments must stay capped: {len}");
+        assert!(len > 0);
     }
 
     #[test]

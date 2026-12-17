@@ -13,7 +13,7 @@
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: data:; connect-src 'self'; object-src 'none'; frame-src 'self'; base-uri 'self'; form-action 'self'" />
     <title>FerriOcto</title>
     <link rel="icon" type="image/svg+xml" href="/assets/img/favico.svg" />
-    <link rel="stylesheet" href="/assets/app.css?v=1.19.0-ui6" />
+    <link rel="stylesheet" href="/assets/app.css?v=1.19.0-ui7" />
   </head>
   <body>
     <!-- 图标库（线性风格，沿用 FerriOcto 的图标气质） -->
@@ -1390,6 +1390,12 @@
             <pre id="sec-cmd-out" class="hint"></pre>
           </div>
           <div class="af-section">
+            <div class="setting-title">待处理审批</div>
+            <p class="hint">模型在「默认权限」下调用需审批的工具（如删除文件）时会在此生成一条请求；批准后让模型重试该调用即可执行，审批一次性生效。</p>
+            <div class="ca-toolbar"><button class="btn ghost small" id="sec-approvals-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>刷新审批</button></div>
+            <div id="sec-approvals-list" class="sa-list"></div>
+          </div>
+          <div class="af-section">
             <div class="setting-title">工具权限</div>
             <p class="hint">各类内置工具的启停与可用性在「智能体设置 → 智能体工具管控」与「专家文件与工具 → 内置工具开关」中配置，两处为同一份配置。</p>
           </div>
@@ -1689,6 +1695,6 @@
     </div>
 
     <div id="toast" class="toast"></div>
-    <script src="/assets/app.js?v=1.19.0-ui6"></script>
+    <script src="/assets/app.js?v=1.19.0-ui7"></script>
   </body>
 </html>

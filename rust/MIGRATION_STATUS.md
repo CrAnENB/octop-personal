@@ -741,3 +741,14 @@ Dashboard `/` 与 SPA 路由返回 index.html，`/assets/app-entry.*.js` 按 `Ac
 - **烟测**：隔离 HOME 启动 1.19.0 后端，health OK；`/api/personal/channels/status` 返回 5 渠道 `registered:true, running:false`（无凭证诚实态）；无凭证 start 返回精确缺字段提示。烟测进程已清理，未触碰桌面正式应用。
 - **Release**：v1.19.0 已建（id 484400271），安装包上传中；`update.json` 已写 1.19.0（size/sha256/url 对齐），待 asset 确认后推送 personal 分支。
 - **待办**：asset 上传确认 → 推送 update.json → 静默安装桌面端 → 桌面烟测 → git commit/push。
+
+## 个人版工具执行链路（浏览器 / 任务 / 记忆 / 生图 / 移动端 / 定时任务）
+
+- **工具目录**：`octop-core::personal_tool_catalog` 共 47 个内置工具，A 类可执行 29 个（`available=true`，含 code/browser/media/memory/cron/mobile 等），B 类仅展示 18 个（`available=false`：桌面截图、发送文件、环境变量读写、提问、各搜索、视频/3D 生成、acp_runner、octop_api、agent 列表/询问）。`CRITICAL` 名单 `ls/read_file/glob/grep/write_todos/task` 不受禁用开关影响。
+- **执行内核**：`octop-core::personal_tool_exec` 按工具名分发，统一返回带 `ok` 的 JSON；`ToolContext { agent_id, default_model, todos, tz_offset }`。浏览器用本机 headless Chrome（`--dump-dom`/`--screenshot`，`OCTOP_BROWSER_EXE` 可覆盖），移动端用 adb（无 adb 返回 `ADB_UNAVAILABLE` 不伪造成功），生图走 `integrations` 的 media 域 `POST {base}/images/generations` 后存 `personal_uploads`，记忆走 `personal_memory`，定时任务走 `personal_tasks`。
+- **工具调用循环**（`octop-api::routes_personal`）：`/api/personal/chat` 与 `/chat/stream` 均接入；上限 6 轮（`task` 嵌套 3 轮、禁止再嵌套）、单条工具结果 12000 字截断；SSE 事件 `tool_call` / `tool_result` 后附 `delta` / `done`。`chat_only` 档位只展示不执行；`disabled_builtin` 名单在注入前过滤；官方与第三方 provider 均支持（流式分片 tool_calls 按 `index` 合并）。
+- **安全与审批**：`personal_ops::decide_tool` 用规范化匹配（去分隔符、忽略大小写，`delete` 可命中 `file_delete`）。默认档位下需审批的工具先生成 `APPROVAL_REQUIRED`（带 `apr-N` 与待处理记录），用户在安全设置「待处理审批」面板批准后，重试同一调用一次性放行（`consume_approval` 将记录标为 `consumed`，不重复使用）；`full_access` 跳过审批。
+- **前端**：工具卡片实时重绘（已调用 / 已完成 / 失败 三态，参数与结果可折叠查看）；安全设置新增「待处理审批」列表（批准 / 拒绝 / 刷新）。
+- **时区**：`daily:HH:MM` 采用 JS `getTimezoneOffset()` 约定（东八区 `-480`）；请求体新增内部字段 `client_tz_offset`，API 层读取后即从转发体剥离，模型未显式给 `tz_offset` 时作为默认值，自然语言「每天早上8点」同样按客户端时区落点。
+- **验证**：`cargo test --offline -p octop-core --lib` 220 passed；`-p octop-api --lib` 56 passed；`-p octop-api --test personal` 20 passed（含工具循环 6 条、审批全链路、时区透传与字段剥离）；真实 sidecar E2E（`node e2e-tools.mjs`）24 项全过：真实 Chrome 打开 example.com、mock 生图落盘、记忆保存/检索、定时任务创建/列表/更新/立即执行/删除、无 adb 诚实报错、待办写入、网页抓取与内网拦截、删除审批全链路。
+- **限制（如实说明）**：定时任务调度器（`spawn_task_scheduler`）触发执行仍为纯文本调用，不携带工具循环；移动端工具依赖外部 adb 与已连接设备；浏览器仅支持 navigate / screenshot / text / status 等无交互动作（不含表单填写与 JS 执行）；生成视频、3D 与联网搜索仍属 B 类不可用。

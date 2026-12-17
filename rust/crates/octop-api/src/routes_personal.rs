@@ -24,6 +24,8 @@ use octop_core::personal_memory as memory;
 use octop_core::personal_skills as skills;
 use octop_core::personal_slash as slash;
 use octop_core::personal_tasks as tasks;
+use octop_core::personal_tool_catalog as tool_catalog;
+use octop_core::personal_tool_exec as tool_exec;
 use octop_core::personal_connectors as connectors;
 use octop_core::personal_credit_accounts as credit_accounts;
 use octop_core::personal_market as market;
@@ -59,13 +61,21 @@ fn spawn_err(e: impl std::fmt::Display) -> ApiError {
     }
 }
 
-/// Shape an SSE `error` event: quota exhaustion carries a stable code so the
-/// client can offer "continue with credits" instead of a plain toast.
+/// Shape an SSE `error` event for the official channel: quota exhaustion
+/// carries a stable code so the client can offer "continue with credits"
+/// instead of a plain toast.
 fn stream_error_event(err: &str) -> Value {
     match wb::quota_fault(err) {
         Some(message) => json!({"type": "error", "code": "QUOTA_EXHAUSTED", "message": message}),
-        None => json!({"type": "error", "message": err}),
+        None => plain_error_event(err),
     }
+}
+
+/// Plain SSE `error` event for failures that have no "continue with credits"
+/// path. Third-party providers use this so their own quota/rate-limit wording
+/// is never misreported as official free-tier exhaustion.
+fn plain_error_event(err: &str) -> Value {
+    json!({"type": "error", "message": err})
 }
 
 fn upload_err(err: uploads::UploadError) -> ApiError {
@@ -844,12 +854,34 @@ fn augment_chat_tools(body: &mut Value, image_report: &Value) {
         return;
     }
 
+    let disabled = disabled_builtin_for(body);
+    let enabled = tool_catalog::enabled_tools(&disabled);
+    let tools = tool_catalog::openai_tools(&enabled);
+    if let Some(map) = body.as_object_mut() {
+        map.insert("tools".to_string(), tools);
+    }
+}
+
+/// The agent id that scopes tool settings / workspace / todos for this body.
+fn body_agent_id(body: &Value) -> String {
+    body.get("expert_id")
+        .and_then(Value::as_str)
+        .or_else(|| body.get("agent_id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string()
+}
+
+/// `disabled_builtin` denylist from the agent's `tools.json` (empty when the
+/// request has no agent or the file is unreadable).
+fn disabled_builtin_for(body: &Value) -> Vec<String> {
     let agent_id = body
         .get("expert_id")
         .and_then(Value::as_str)
         .or_else(|| body.get("agent_id").and_then(Value::as_str))
         .filter(|s| !s.is_empty());
-    let disabled: Vec<String> = agent_id
+    agent_id
         .and_then(|id| {
             agent_files::get_tool_settings(id)
                 .get("settings")
@@ -862,12 +894,504 @@ fn augment_chat_tools(body: &mut Value, image_report: &Value) {
                         .collect()
                 })
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
 
-    let enabled = tool_catalog::enabled_tools(&disabled);
-    let tools = tool_catalog::openai_tools(&enabled);
-    if let Some(map) = body.as_object_mut() {
-        map.insert("tools".to_string(), tools);
+// ───────────────────────── agent tool-call loop (施工单 2) ─────────────────────────
+
+const MAX_TOOL_ROUNDS: usize = 6;
+const NESTED_TOOL_ROUNDS: usize = 3;
+const MAX_TOOL_RESULT_CHARS: usize = 12000;
+
+/// Per-request state for the agent tool loop: which A-class tools the model
+/// was given, the active security level, the workspace scope, the default
+/// model for new cron jobs and the conversation-scoped todo list.
+struct ToolLoopSettings {
+    security_level: String,
+    enabled: Vec<String>,
+    agent_id: String,
+    default_model: String,
+    todos: std::sync::Mutex<Vec<Value>>,
+    /// Client timezone offset (JS `getTimezoneOffset()`, UTC - local).
+    tz_offset: i64,
+}
+
+/// Pull the client timezone offset (JS `getTimezoneOffset()` convention, so
+/// UTC+8 is `-480`) out of the chat body and strip it before forwarding the
+/// request upstream.
+fn take_client_tz(body: &mut Value) -> i64 {
+    let raw = body
+        .as_object_mut()
+        .and_then(|m| m.remove("client_tz_offset"))
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+        .unwrap_or(0);
+    raw.clamp(-840, 840)
+}
+
+fn tool_loop_settings(body: &Value, model: &str, tz_offset: i64) -> ToolLoopSettings {
+    use octop_core::personal_integrations as integrations;
+    let disabled = disabled_builtin_for(body);
+    let enabled: Vec<String> = tool_catalog::enabled_tools(&disabled)
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    ToolLoopSettings {
+        security_level: integrations::guardrails_security_level(),
+        enabled,
+        agent_id: body_agent_id(body),
+        default_model: model.to_string(),
+        todos: std::sync::Mutex::new(Vec::new()),
+        tz_offset,
+    }
+}
+
+struct LoopOutcome {
+    text: String,
+    reasoning: String,
+    usage: Value,
+}
+
+struct TurnView {
+    text: String,
+    reasoning: String,
+    usage: Value,
+    tool_calls: Vec<Value>,
+}
+
+/// Pull text / reasoning / usage / tool_calls out of one model response.
+fn extract_turn(response: &Value, official: bool, protocol: &str) -> TurnView {
+    let text = if official {
+        response
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    } else {
+        probe::response_text(response, protocol)
+    };
+    let reasoning = if official {
+        response
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    } else {
+        probe::response_reasoning(response, protocol)
+    };
+    let tool_calls = response
+        .pointer("/choices/0/message/tool_calls")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let usage = response.get("usage").cloned().unwrap_or(Value::Null);
+    TurnView { text, reasoning, usage, tool_calls }
+}
+
+fn append_piece(acc: &mut String, piece: &str) {
+    if piece.is_empty() {
+        return;
+    }
+    if !acc.is_empty() {
+        acc.push_str("\n\n");
+    }
+    acc.push_str(piece);
+}
+
+/// Sum token counters across tool-loop rounds so the whole turn is billed and
+/// reported as one usage object.
+fn merge_usage(acc: Value, next: Value) -> Value {
+    if next.is_null() {
+        return acc;
+    }
+    if acc.is_null() {
+        return next;
+    }
+    let (Some(a), Some(b)) = (acc.as_object(), next.as_object()) else {
+        return next;
+    };
+    let mut out = a.clone();
+    for (key, value) in b {
+        if matches!(
+            key.as_str(),
+            "prompt_tokens" | "completion_tokens" | "total_tokens" | "input_tokens" | "output_tokens"
+        ) {
+            if let (Some(prev), Some(cur)) = (
+                out.get(key).and_then(Value::as_f64),
+                value.as_f64(),
+            ) {
+                let sum = prev + cur;
+                let rounded = sum.round();
+                out.insert(
+                    key.clone(),
+                    if (sum - rounded).abs() < f64::EPSILON {
+                        json!(rounded as i64)
+                    } else {
+                        json!(sum)
+                    },
+                );
+                continue;
+            }
+        }
+        if !out.contains_key(key) {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+fn truncate_text(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push_str("…(已截断)");
+    out
+}
+
+/// Run one model turn and, when it asks for tools, execute them and feed the
+/// results back as `role: "tool"` messages until the model answers without
+/// tool calls (or `max_rounds` is reached).
+///
+/// * `call` performs a single model call with the given body and forwards
+///   stream deltas through the supplied callback.
+/// * `emit` receives SSE-ready events (`delta` / `thinking` / `tool_call` /
+///   `tool_result`); returning `false` means the client disconnected.
+#[allow(clippy::too_many_arguments)]
+fn run_agent_loop(
+    base_body: &Value,
+    call: &mut dyn FnMut(
+        &Value,
+        &mut dyn FnMut(wb::StreamDelta<'_>) -> bool,
+    ) -> std::result::Result<Value, String>,
+    emit: &mut dyn FnMut(Value) -> bool,
+    settings: &ToolLoopSettings,
+    state: &AppState,
+    depth: usize,
+    official: bool,
+    protocol: &str,
+) -> std::result::Result<LoopOutcome, String> {
+    let mut messages: Vec<Value> = base_body
+        .get("messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let tools_sent = base_body
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    let can_execute = settings.security_level != "chat_only"
+        && tools_sent
+        && !settings.enabled.is_empty();
+    let max_rounds = if depth == 0 { MAX_TOOL_ROUNDS } else { NESTED_TOOL_ROUNDS };
+    let mut all_text = String::new();
+    let mut all_reasoning = String::new();
+    let mut usage_acc = Value::Null;
+
+    for round in 0..max_rounds {
+        let mut round_body = base_body.clone();
+        if let Some(map) = round_body.as_object_mut() {
+            map.insert("messages".into(), Value::Array(messages.clone()));
+        }
+        let mut alive = true;
+        let response = {
+            let mut on_delta = |piece: wb::StreamDelta<'_>| {
+                let ev = match piece {
+                    wb::StreamDelta::Content(t) => json!({"type": "delta", "text": t}),
+                    wb::StreamDelta::Reasoning(t) => json!({"type": "thinking", "text": t}),
+                };
+                alive = emit(ev);
+                alive
+            };
+            call(&round_body, &mut on_delta)?
+        };
+        if !alive {
+            return Err("客户端已断开连接".into());
+        }
+        let turn = extract_turn(&response, official, protocol);
+        append_piece(&mut all_text, &turn.text);
+        append_piece(&mut all_reasoning, &turn.reasoning);
+        usage_acc = merge_usage(usage_acc, turn.usage);
+
+        if turn.tool_calls.is_empty() {
+            return Ok(LoopOutcome {
+                text: all_text,
+                reasoning: all_reasoning,
+                usage: usage_acc,
+            });
+        }
+
+        // Normalise call ids so the assistant `tool_calls` message and the
+        // following `role: "tool"` messages correlate even when the provider
+        // omitted an id.
+        let calls: Vec<Value> = turn
+            .tool_calls
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| {
+                let function = c.get("function").cloned().unwrap_or_else(|| json!({}));
+                let id = c
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("call_{round}_{idx}"));
+                let name = function.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                let arguments = match function.get("arguments") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(v) if !v.is_null() => v.to_string(),
+                    _ => String::new(),
+                };
+                json!({
+                    "id": id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments},
+                })
+            })
+            .collect();
+
+        // Display-only mode (chat_only, or tools stripped for a guarded image
+        // round): keep the historical behaviour of reporting the calls without
+        // executing anything, then finish the turn.
+        if !can_execute {
+            for c in &calls {
+                let _ = emit(json!({
+                    "type": "tool_call",
+                    "id": c["id"],
+                    "name": c["function"]["name"],
+                    "arguments": c["function"]["arguments"],
+                }));
+            }
+            return Ok(LoopOutcome {
+                text: all_text,
+                reasoning: all_reasoning,
+                usage: usage_acc,
+            });
+        }
+
+        // Build the assistant message with the full assistant text so far in
+        // this round, then emit and run every requested tool.
+        let mut assistant_msg = json!({
+            "role": "assistant",
+            "content": turn.text,
+            "tool_calls": calls,
+        });
+        if turn.text.is_empty() {
+            assistant_msg["content"] = json!("");
+        }
+        messages.push(assistant_msg);
+
+        for c in &calls {
+            let id = c["id"].as_str().unwrap_or("").to_string();
+            let name = c["function"]["name"].as_str().unwrap_or("").to_string();
+            let arguments = c["function"]["arguments"].as_str().unwrap_or("").to_string();
+            if !emit(json!({
+                "type": "tool_call",
+                "id": id,
+                "name": name,
+                "arguments": arguments,
+            })) {
+                return Err("客户端已断开连接".into());
+            }
+            let result = execute_tool_call(
+                &name,
+                &arguments,
+                settings,
+                state,
+                base_body,
+                call,
+                depth,
+                official,
+                protocol,
+            );
+            let result_text = truncate_text(&result.to_string(), MAX_TOOL_RESULT_CHARS);
+            if !emit(json!({"type": "tool_result", "id": id, "text": result_text})) {
+                return Err("客户端已断开连接".into());
+            }
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": id,
+                "content": result_text,
+            }));
+        }
+    }
+
+    Ok(LoopOutcome {
+        text: all_text,
+        reasoning: all_reasoning,
+        usage: usage_acc,
+    })
+}
+
+/// Gate and execute one tool call requested by the model.
+#[allow(clippy::too_many_arguments)]
+fn execute_tool_call(
+    name: &str,
+    args_str: &str,
+    settings: &ToolLoopSettings,
+    state: &AppState,
+    base_body: &Value,
+    call: &mut dyn FnMut(
+        &Value,
+        &mut dyn FnMut(wb::StreamDelta<'_>) -> bool,
+    ) -> std::result::Result<Value, String>,
+    depth: usize,
+    official: bool,
+    protocol: &str,
+) -> Value {
+    if !settings.enabled.iter().any(|n| n == name) {
+        return json!({
+            "ok": false,
+            "error": "TOOL_NOT_ENABLED",
+            "message": format!("工具 {name} 未启用或不存在，已拒绝执行。"),
+        });
+    }
+    let decision = ops::check_tool(name, args_str);
+    match decision.get("decision").and_then(Value::as_str) {
+        Some("denied") => {
+            return json!({
+                "ok": false,
+                "error": "TOOL_DENIED",
+                "message": decision
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("该工具操作命中拒绝策略，已拦截。"),
+                "decision": decision,
+            });
+        }
+        Some("require_approval") if settings.security_level != "full_access" => {
+            // Single atomic check-and-consume: the approval record is moved to
+            // `consumed` in the same critical section, so a parallel retry (or
+            // a crashed run) cannot reuse one consent twice, and a later
+            // `denied` decision supersedes an older approval.
+            if !ops::consume_approval(name, args_str) {
+                let summary = format!("模型请求调用工具 {name}");
+                let approval = ops::request_approval(name, args_str, &summary)
+                    .unwrap_or_else(|e| json!({"ok": false, "error": e.code, "message": e.message}));
+                let approval_id = approval
+                    .pointer("/request/id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                return json!({
+                    "ok": false,
+                    "error": "APPROVAL_REQUIRED",
+                    "message": format!(
+                        "该工具操作需要用户审批。已创建审批请求（{approval_id}），请提示用户到「安全设置 → 待处理审批」确认后重试。"
+                    ),
+                    "approval": approval,
+                });
+            }
+        }
+        _ => {}
+    }
+
+    let args: Value = if args_str.trim().is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_str::<Value>(args_str) {
+            Ok(v) if v.is_object() => v,
+            Ok(_) => json!({}),
+            Err(e) => {
+                return json!({
+                    "ok": false,
+                    "error": "TOOL_ARGS_INVALID",
+                    "message": format!("工具参数不是有效 JSON：{e}"),
+                });
+            }
+        }
+    };
+
+    match name {
+        "task" => {
+            if depth >= 1 {
+                return json!({
+                    "ok": false,
+                    "error": "TASK_DEPTH_EXCEEDED",
+                    "message": "子任务嵌套层级过深，已拒绝执行。",
+                });
+            }
+            let prompt = args
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if prompt.is_empty() {
+                return json!({"ok": false, "error": "TASK_PROMPT_REQUIRED", "message": "prompt 不能为空"});
+            }
+            let description = args
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("子任务")
+                .to_string();
+            let mut sub_body = base_body.clone();
+            if let Some(map) = sub_body.as_object_mut() {
+                map.insert(
+                    "messages".into(),
+                    json!([
+                        {"role": "system", "content": "你是一个子智能体，独立完成主智能体委派的子任务。直接给出结果，不要客套；若无需使用工具，直接回答。"},
+                        {"role": "user", "content": prompt},
+                    ]),
+                );
+            }
+            let mut sub_emit = |_ev: Value| true;
+            match run_agent_loop(
+                &sub_body,
+                call,
+                &mut sub_emit,
+                settings,
+                state,
+                depth + 1,
+                official,
+                protocol,
+            ) {
+                Ok(out) => json!({
+                    "ok": true,
+                    "description": description,
+                    "result": out.text,
+                }),
+                Err(e) => json!({"ok": false, "error": "TASK_FAILED", "message": e}),
+            }
+        }
+        "cronjob_run_now" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if id.is_empty() {
+                return json!({"ok": false, "error": "TASK_ID_REQUIRED", "message": "id 不能为空"});
+            }
+            match tasks::get(&id) {
+                Ok(task) => {
+                    let (ok, payload) = match run_task_blocking(state, &task) {
+                        Ok(text) => (true, text),
+                        Err(err) => (false, err),
+                    };
+                    let now = tasks::now_ms();
+                    let updated = tasks::record_run(&id, now, ok, &payload).ok();
+                    json!({
+                        "ok": ok,
+                        "task": updated,
+                        "result": if ok { json!(payload) } else { json!("") },
+                        "error": if ok { json!("") } else { json!(payload) },
+                    })
+                }
+                Err(e) => json!({"ok": false, "error": e.code, "message": e.message}),
+            }
+        }
+        other => {
+            let ctx = tool_exec::ToolContext {
+                agent_id: &settings.agent_id,
+                default_model: &settings.default_model,
+                todos: &settings.todos,
+                tz_offset: settings.tz_offset,
+            };
+            tool_exec::execute(other, &args, &ctx)
+        }
     }
 }
 
@@ -928,6 +1452,8 @@ pub async fn chat(
     }
     let request_id = chat_request_id(&body);
     let debit_model = model.clone();
+    let client_tz = take_client_tz(&mut body);
+    let settings = tool_loop_settings(&body, &model, client_tz);
     match provider_name {
         None => {
             let acc = account_for(&body)?;
@@ -937,8 +1463,36 @@ pub async fn chat(
                 reasoning_mode.as_deref(),
                 reasoning_effort.as_deref(),
             );
-            let result = blocking(move || wb::official_chat(&acc, &model_id, &forward)).await?;
-            Ok(Json(attach_chat_credit(result.map_err(spawn_err)?, &debit_model, &request_id)))
+            let st = state.clone();
+            let out = blocking(move || {
+                let mut emit = |_ev: Value| true;
+                let mut call = |round_body: &Value,
+                                _on_delta: &mut dyn FnMut(wb::StreamDelta<'_>) -> bool|
+                 -> std::result::Result<Value, String> {
+                    let r = wb::official_chat(&acc, &model_id, round_body)?;
+                    Ok(r.get("response").cloned().unwrap_or(Value::Null))
+                };
+                run_agent_loop(
+                    &forward, &mut call, &mut emit, &settings, st.as_ref(), 0, true, "openai",
+                )
+            })
+            .await?;
+            let out = out.map_err(spawn_err)?;
+            let result = json!({
+                "ok": true,
+                "source": "official",
+                "model": debit_model,
+                "response": {
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": out.text},
+                        "finish_reason": "stop"
+                    }],
+                    "reasoning_content": out.reasoning,
+                    "usage": out.usage,
+                },
+            });
+            Ok(Json(attach_chat_credit(result, &debit_model, &request_id)))
         }
         Some(name) => {
             let row = store::get_by_name(&state.db, &name)
@@ -948,26 +1502,61 @@ pub async fn chat(
                 return Err(bad("PROVIDER_DISABLED", format!("provider {name} is disabled")));
             }
             let mut forward = body;
+            let protocol = probe::kind_to_protocol(&row.kind).to_string();
             probe::apply_reasoning_payload(
                 &mut forward,
-                probe::kind_to_protocol(&row.kind),
+                &protocol,
                 row.base_url.as_deref().unwrap_or(""),
                 &model_id,
                 reasoning_mode.as_deref(),
                 reasoning_effort.as_deref(),
             );
-            let result = blocking(move || probe::chat_completions(&row, &model_id, &forward)).await?;
-            if result.get("ok").and_then(Value::as_bool) == Some(true) {
-                Ok(Json(attach_chat_credit(result, &debit_model, &request_id)))
-            } else {
-                Err(fail(
-                    502,
-                    "UPSTREAM_ERROR",
-                    result
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .unwrap_or("upstream call failed"),
-                ))
+            let st = state.clone();
+            let call_model = model_id.clone();
+            let out = blocking(move || {
+                let mut emit = |_ev: Value| true;
+                let mut call = |round_body: &Value,
+                                _on_delta: &mut dyn FnMut(wb::StreamDelta<'_>) -> bool|
+                 -> std::result::Result<Value, String> {
+                    let res = probe::chat_completions(&row, &call_model, round_body);
+                    if res.get("ok").and_then(Value::as_bool) == Some(true) {
+                        Ok(res.get("response").cloned().unwrap_or(Value::Null))
+                    } else {
+                        Err(res
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("upstream call failed")
+                            .to_string())
+                    }
+                };
+                run_agent_loop(
+                    &forward, &mut call, &mut emit, &settings, st.as_ref(), 0, false, &protocol,
+                )
+            })
+            .await?;
+            match out {
+                Ok(out) => {
+                    let result = json!({
+                        "ok": true,
+                        "source": "third-party",
+                        "provider": name,
+                        "model": model_id,
+                        "response": {
+                            "choices": [{
+                                "index": 0,
+                                "message": {"role": "assistant", "content": out.text},
+                                "finish_reason": "stop"
+                            }],
+                            "reasoning_content": out.reasoning,
+                            "usage": out.usage,
+                        },
+                    });
+                    Ok(Json(attach_chat_credit(result, &debit_model, &request_id)))
+                }
+                Err(err) => Err(match wb::quota_fault(&err) {
+                    Some(message) => fail(402, "QUOTA_EXHAUSTED", message),
+                    None => fail(502, "UPSTREAM_ERROR", err),
+                }),
             }
         }
     }
@@ -1023,11 +1612,6 @@ pub async fn chat_stream(
     let send_event = |tx: &tokio::sync::mpsc::Sender<Event>, payload: Value| {
         let _ = tx.blocking_send(Event::default().data(payload.to_string()));
     };
-    // Map a core stream piece to the SSE event the dashboard consumes.
-    let event_of = |piece: wb::StreamDelta<'_>| match piece {
-        wb::StreamDelta::Content(t) => json!({"type": "delta", "text": t}),
-        wb::StreamDelta::Reasoning(t) => json!({"type": "thinking", "text": t}),
-    };
     // A non-capturing (Copy) closure so both match arms can move it.
     let done_event = |text: String, reasoning: String, usage: Value, credit: Value| {
         let mut ev = json!({"type": "done", "text": text, "reasoning": reasoning, "usage": usage});
@@ -1040,13 +1624,10 @@ pub async fn chat_stream(
         if usage.is_null() { return Value::Null; }
         credit_accounts::apply_chat_debit(model, usage, rid).unwrap_or(Value::Null)
     };
-    // 4.2: surface upstream tool_calls as SSE events for the client tool cards.
-    // No tool calls → no events, so tool-free behaviour is byte-for-byte unchanged.
-    let emit_tool_calls = |tx: &tokio::sync::mpsc::Sender<Event>, response: &Value| {
-        for ev in agent_mcp::tool_call_events(response) {
-            let _ = tx.blocking_send(Event::default().data(ev.to_string()));
-        }
-    };
+    // The agent loop emits `tool_call` / `tool_result` events itself, so
+    // tool-free turns stay byte-for-byte unchanged (no tool_calls → no events).
+    let client_tz = take_client_tz(&mut body);
+    let settings = tool_loop_settings(&body, &model, client_tz);
     match provider_name {
         None => {
             let acc = account_for(&body)?;
@@ -1056,28 +1637,26 @@ pub async fn chat_stream(
                 reasoning_mode.as_deref(),
                 reasoning_effort.as_deref(),
             );
+            let st = state.clone();
             tokio::task::spawn_blocking(move || {
-                let mut on_delta = |piece: wb::StreamDelta<'_>| {
-                    tx.blocking_send(Event::default().data(event_of(piece).to_string()))
-                        .is_ok()
+                let mut call = |round_body: &Value,
+                                on_delta: &mut dyn FnMut(wb::StreamDelta<'_>) -> bool|
+                 -> std::result::Result<Value, String> {
+                    let r = wb::official_chat_stream(&acc, &model_id, round_body, on_delta)?;
+                    Ok(r.get("response").cloned().unwrap_or(Value::Null))
                 };
-                match wb::official_chat_stream(&acc, &model_id, &forward, &mut on_delta) {
-                    Ok(full) => {
-                        let response = full.get("response").cloned().unwrap_or(Value::Null);
-                        let text = response
-                            .pointer("/choices/0/message/content")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let reasoning = response
-                            .get("reasoning_content")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let usage = response.get("usage").cloned().unwrap_or(Value::Null);
-                        let credit = debit_for(&usage, &debit_model, &request_id);
-                        emit_tool_calls(&tx, &response);
-                        send_event(&tx, done_event(text, reasoning, usage, credit));
+                let mut emit = |ev: Value| {
+                    tx.blocking_send(Event::default().data(ev.to_string())).is_ok()
+                };
+                match run_agent_loop(
+                    &forward, &mut call, &mut emit, &settings, st.as_ref(), 0, true, "openai",
+                ) {
+                    Ok(out) => {
+                        let credit = debit_for(&out.usage, &debit_model, &request_id);
+                        send_event(
+                            &tx,
+                            done_event(out.text, out.reasoning, out.usage, credit),
+                        );
                     }
                     Err(err) => send_event(&tx, stream_error_event(&err)),
                 }
@@ -1096,61 +1675,70 @@ pub async fn chat_stream(
                 ));
             }
             let mut forward = body;
+            let protocol = probe::kind_to_protocol(&row.kind).to_string();
             probe::apply_reasoning_payload(
                 &mut forward,
-                probe::kind_to_protocol(&row.kind),
+                &protocol,
                 row.base_url.as_deref().unwrap_or(""),
                 &model_id,
                 reasoning_mode.as_deref(),
                 reasoning_effort.as_deref(),
             );
+            let st = state.clone();
             tokio::task::spawn_blocking(move || {
-                let mut sent_any = false;
-                let mut on_delta = |piece: wb::StreamDelta<'_>| {
-                    sent_any = true;
-                    tx.blocking_send(Event::default().data(event_of(piece).to_string()))
-                        .is_ok()
-                };
-                let mut result = probe::chat_completions_stream(
-                    &row,
-                    &model_id,
-                    &forward,
-                    &mut on_delta,
-                );
-                let protocol = probe::kind_to_protocol(&row.kind);
-                if result.get("ok").and_then(Value::as_bool) != Some(true) && !sent_any {
-                    // Streaming was rejected before any text arrived: fall
-                    // back to the non-streaming call and emit it in one piece.
-                    result = probe::chat_completions(&row, &model_id, &forward);
-                    if result.get("ok").and_then(Value::as_bool) == Some(true) {
-                        let response = result.get("response").cloned().unwrap_or(Value::Null);
-                        let text = probe::response_text(&response, protocol);
-                        let reasoning = probe::response_reasoning(&response, protocol);
-                        let usage = response.get("usage").cloned().unwrap_or(Value::Null);
-                        if !text.is_empty() {
-                            send_event(&tx, json!({"type": "delta", "text": text}));
+                let mut call = |round_body: &Value,
+                                on_delta: &mut dyn FnMut(wb::StreamDelta<'_>) -> bool|
+                 -> std::result::Result<Value, String> {
+                    let mut sent_any = false;
+                    let mut streamed = {
+                        let mut track = |piece: wb::StreamDelta<'_>| {
+                            sent_any = true;
+                            on_delta(piece)
+                        };
+                        probe::chat_completions_stream(&row, &model_id, round_body, &mut track)
+                    };
+                    if streamed.get("ok").and_then(Value::as_bool) != Some(true) && !sent_any {
+                        // Streaming was rejected before any text arrived: fall
+                        // back to the non-streaming call and emit it in one piece.
+                        streamed = probe::chat_completions(&row, &model_id, round_body);
+                        if streamed.get("ok").and_then(Value::as_bool) == Some(true) {
+                            let response = streamed.get("response").cloned().unwrap_or(Value::Null);
+                            let text = probe::response_text(&response, &protocol);
+                            if !text.is_empty() {
+                                let _ = on_delta(wb::StreamDelta::Content(&text));
+                            }
+                            return Ok(response);
                         }
-                        let credit = debit_for(&usage, &debit_model, &request_id);
-                        emit_tool_calls(&tx, &response);
-                        send_event(&tx, done_event(text, reasoning, usage, credit));
-                        return;
                     }
-                }
-                if result.get("ok").and_then(Value::as_bool) == Some(true) {
-                    let response = result.get("response").cloned().unwrap_or(Value::Null);
-                    let text = probe::response_text(&response, protocol);
-                    let reasoning = probe::response_reasoning(&response, protocol);
-                    let usage = response.get("usage").cloned().unwrap_or(Value::Null);
-                    let credit = debit_for(&usage, &debit_model, &request_id);
-                    emit_tool_calls(&tx, &response);
-                    send_event(&tx, done_event(text, reasoning, usage, credit));
-                } else {
-                    let err = result
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .unwrap_or("upstream call failed")
-                        .to_string();
-                    send_event(&tx, stream_error_event(&err));
+                    if streamed.get("ok").and_then(Value::as_bool) == Some(true) {
+                        Ok(streamed.get("response").cloned().unwrap_or(Value::Null))
+                    } else {
+                        Err(streamed
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("upstream call failed")
+                            .to_string())
+                    }
+                };
+                let mut emit = |ev: Value| {
+                    tx.blocking_send(Event::default().data(ev.to_string())).is_ok()
+                };
+                match run_agent_loop(
+                    &forward, &mut call, &mut emit, &settings, st.as_ref(), 0, false, &protocol,
+                ) {
+                    Ok(out) => {
+                        let credit = debit_for(&out.usage, &debit_model, &request_id);
+                        send_event(
+                            &tx,
+                            done_event(out.text, out.reasoning, out.usage, credit),
+                        );
+                    }
+                    Err(err) => {
+                        // Third-party providers have no official free/paid model
+                        // variant: never map their errors to QUOTA_EXHAUSTED, or
+                        // the UI shows a misleading "free quota used up" prompt.
+                        send_event(&tx, plain_error_event(&err));
+                    }
                 }
             });
         }
@@ -2860,4 +3448,41 @@ pub async fn integ_probe(Json(body): Json<Value>) -> Result<Json<Value>> {
 pub async fn integ_check_command(Json(body): Json<Value>) -> Result<Json<Value>> {
     let command = body.get("command").and_then(Value::as_str).unwrap_or("");
     Ok(Json(integrations::check_command(command)))
+}
+
+#[cfg(test)]
+mod quota_event_tests {
+    use super::*;
+
+    #[test]
+    fn official_stream_error_event_tags_quota_exhaustion() {
+        let ev = stream_error_event("upstream 6004: 您的使用量已超出频率限制");
+        assert_eq!(ev["type"], "error");
+        assert_eq!(ev["code"], "QUOTA_EXHAUSTED");
+        assert!(ev["message"].as_str().unwrap().contains("超出频率限制"));
+    }
+
+    #[test]
+    fn official_stream_error_event_keeps_plain_errors_untagged() {
+        let ev = stream_error_event("upstream 20000: 服务内部错误");
+        assert_eq!(ev["type"], "error");
+        assert!(ev.get("code").is_none(), "plain errors must not carry QUOTA_EXHAUSTED: {ev}");
+    }
+
+    #[test]
+    fn third_party_stream_error_never_claims_official_quota_exhaustion() {
+        // A third-party provider may return its own 429/quota wording; that
+        // must stay a plain error so the UI does not offer "continue with
+        // credits" (there is no paid variant for third-party models).
+        for text in [
+            "HTTP 429 POST http://example/v1/chat/completions: insufficient_quota",
+            "HTTP 429 POST http://example/v1/chat/completions: rate limit exceeded",
+            "HTTP 402 POST http://example/v1/chat/completions: 额度已用完",
+        ] {
+            let ev = plain_error_event(text);
+            assert_eq!(ev["type"], "error");
+            assert!(ev.get("code").is_none(), "must not be QUOTA_EXHAUSTED: {ev}");
+            assert_eq!(ev["message"], text);
+        }
+    }
 }

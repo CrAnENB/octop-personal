@@ -151,6 +151,29 @@ fn tokens_contain(haystack: &[String], needle: &[String]) -> bool {
         .any(|i| haystack[i..i + needle.len()].iter().eq(needle.iter()))
 }
 
+/// Whether a `require_approval` entry applies to a tool name.
+///
+/// Rules are matched loose enough to survive naming drift between the
+/// upstream catalog (`shell`, `execute`) and the personal edition (`delete`):
+/// both sides are lowercased with `_` / `-` / spaces removed, then either
+/// contains the other. A short alias (`delete` ⊂ `filedelete`) still matches
+/// because the tool name is at least 4 characters, so `require_approval:
+/// ["file_delete"]` (the default) really does gate `delete`.
+fn rule_matches_tool(rule: &str, tool: &str) -> bool {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let r = norm(rule);
+    let t = norm(tool);
+    if r.is_empty() || t.is_empty() {
+        return false;
+    }
+    t.contains(&r) || (t.len() >= 4 && r.contains(&t))
+}
+
 /// Decide whether a planned tool action is allowed, denied, or needs approval.
 ///
 /// This is the real decision logic (not a stub): a command matching the
@@ -191,7 +214,7 @@ pub fn decide_tool(tool: &str, command: &str, cfg: &Value) -> Value {
                 .collect()
         })
         .unwrap_or_default();
-    if require.iter().any(|r| !r.is_empty() && tool.contains(r)) {
+    if require.iter().any(|r| rule_matches_tool(r, tool)) {
         return json!({
             "ok": true,
             "decision": "require_approval",
@@ -283,6 +306,30 @@ pub fn request_approval(tool: &str, command: &str, summary: &str) -> OpsResult<V
         _ => {}
     }
     let mut root = load()?;
+    // Idempotent for an already-pending identical request: re-asking the user
+    // for the same (tool, command) pair would only clutter the approval panel
+    // (repeated model retries must not spawn duplicate pending records).
+    if let Some(existing) = root
+        .get("approvals")
+        .and_then(Value::as_array)
+        .and_then(|list| {
+            list.iter().find(|r| {
+                r.get("status").and_then(Value::as_str) == Some("pending")
+                    && r.get("tool").and_then(Value::as_str) == Some(tool)
+                    && r.get("command").and_then(Value::as_str) == Some(command)
+            })
+        })
+        .cloned()
+    {
+        return Ok(json!({
+            "ok": true,
+            "decision": "require_approval",
+            "reason": "policy",
+            "tool": tool,
+            "request": existing,
+            "message": "已存在待处理的审批请求，请用户在本地确认。",
+        }));
+    }
     let next_id = root.get("next_id").and_then(Value::as_u64).unwrap_or(1);
     let request = approval_request(next_id, tool, command, summary);
     root["next_id"] = json!(next_id + 1);
@@ -307,6 +354,36 @@ pub fn request_approval(tool: &str, command: &str, summary: &str) -> OpsResult<V
         "request": request,
         "message": "已创建审批请求，待用户在本地确认。",
     }))
+}
+
+/// Atomically check and consume the user's approval for this exact
+/// (tool, command) pair: the user's approval unblocks one retry, so the
+/// matching record is moved from `approved` to `consumed` (it stays in history,
+/// never reused as consent). Only the *newest* record for the pair counts, so a
+/// later `denied` decision overrides an older approval. Returns true when a
+/// record was consumed and the caller may proceed.
+pub fn consume_approval(tool: &str, command: &str) -> bool {
+    let _g = OPS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut root) = load() else {
+        return false;
+    };
+    let Some(records) = root.get_mut("approvals").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let idx = records.iter().rposition(|r| {
+        r.get("tool").and_then(Value::as_str) == Some(tool)
+            && r.get("command").and_then(Value::as_str) == Some(command)
+    });
+    let Some(idx) = idx else {
+        return false;
+    };
+    if records[idx].get("status").and_then(Value::as_str) != Some("approved") {
+        return false;
+    }
+    if let Some(map) = records[idx].as_object_mut() {
+        map.insert("status".into(), json!("consumed"));
+    }
+    save(&root).is_ok()
 }
 
 /// List persisted approval requests, newest first.
@@ -482,6 +559,22 @@ mod tests {
     }
 
     #[test]
+    fn decide_tool_gates_personal_delete_alias() {
+        // Default guardrails list "file_delete"; the personal edition's file
+        // removal tool is named `delete`, which must still be gated.
+        let d = decide_tool("delete", r#"{"path":"a.txt"}"#, &gcfg());
+        assert_eq!(d["decision"].as_str(), Some("require_approval"));
+        // `require_approval` aliases normalize both sides.
+        let cfg = json!({"require_approval": ["file-delete"], "command_denylist": []});
+        assert_eq!(decide_tool("delete", "x", &cfg)["decision"].as_str(), Some("require_approval"));
+        // Short unrelated names never match a longer rule by accident.
+        let cfg = json!({"require_approval": ["shell"], "command_denylist": []});
+        assert_eq!(decide_tool("ls", "x", &cfg)["decision"].as_str(), Some("allowed"));
+        let cfg = json!({"require_approval": ["delete"], "command_denylist": []});
+        assert_eq!(decide_tool("ls", "x", &cfg)["decision"].as_str(), Some("allowed"));
+    }
+
+    #[test]
     fn decide_tool_denies_denylisted_command() {
         let d = decide_tool("shell", "echo rm -rf / ok", &gcfg());
         assert_eq!(d["decision"].as_str(), Some("denied"));
@@ -519,6 +612,73 @@ mod tests {
         // A non-contiguous / partial token must not be denied.
         let ok = decide_tool("read_file", "echo remove -rf", &cfg);
         assert_eq!(ok["decision"].as_str(), Some("allowed"));
+    }
+
+    #[test]
+    fn consume_approval_is_single_use_and_respects_latest_decision() {
+        // NOTE: do not take `OPS_LOCK` here — the functions under test lock it
+        // internally (std::sync::Mutex is not re-entrant). Serialize on the
+        // shared test-home lock instead.
+        let _g = crate::personal::TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var("OCTOP_HOME").ok();
+        let root = std::env::temp_dir().join(format!("octop-ops-consume-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::env::set_var("OCTOP_HOME", &root);
+
+        let args = r#"{"path":"a.txt"}"#;
+        // A pending request alone is never consent.
+        request_approval("delete", args, "s").expect("request");
+        assert!(!consume_approval("delete", args), "pending must not pass");
+        let pending_id = list_approvals()["approvals"][0]["id"].as_str().unwrap().to_string();
+        // Repeated identical requests are idempotent (no duplicate pending rows).
+        let again = request_approval("delete", args, "s").expect("request again");
+        assert_eq!(again["request"]["id"], pending_id.as_str());
+        let pending_count = list_approvals()["approvals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["status"] == "pending")
+            .count();
+        assert_eq!(pending_count, 1, "must not duplicate pending requests");
+
+        decide_approval(&pending_id, true, "ok").expect("approve");
+        assert!(consume_approval("delete", args), "approved record must pass once");
+        assert!(!consume_approval("delete", args), "consumed approval must not be reusable");
+        let status = list_approvals()["approvals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == pending_id.as_str())
+            .map(|a| a["status"].as_str().unwrap_or("").to_string())
+            .unwrap_or_default();
+        assert_eq!(status, "consumed");
+        // A different argument string never rides on that approval.
+        assert!(!consume_approval("delete", r#"{"path":"b.txt"}"#), "args must match exactly");
+
+        // A newer `denied` decision supersedes an older approval for the pair.
+        request_approval("delete", args, "s").expect("request 2");
+        let items = list_approvals()["approvals"].clone();
+        let id2 = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["status"] == "pending")
+            .expect("new pending")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        decide_approval(&id2, true, "first").expect("approve 2");
+        request_approval("delete", args, "s").expect("request 3");
+        let id3 = list_approvals()["approvals"][0]["id"].as_str().unwrap().to_string();
+        decide_approval(&id3, false, "changed my mind").expect("deny 2");
+        assert!(
+            !consume_approval("delete", args),
+            "latest record is denied, so the older approval must not pass"
+        );
+
+        if let Some(v) = saved { std::env::set_var("OCTOP_HOME", v); } else { std::env::remove_var("OCTOP_HOME"); }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

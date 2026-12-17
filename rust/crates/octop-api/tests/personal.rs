@@ -546,8 +546,8 @@ async fn preview_provider_models_does_not_persist() {
 fn tool_catalog_shape_and_a_b_split() {
     use octop_core::personal_tool_catalog as cat;
     assert_eq!(cat::catalog().len(), 47);
-    assert_eq!(cat::available_tools().len(), 10);
-    assert_eq!(cat::unavailable_tool_names().len(), 37);
+    assert_eq!(cat::available_tools().len(), 29);
+    assert_eq!(cat::unavailable_tool_names().len(), 18);
     assert_eq!(
         cat::critical_tools(),
         &["ls", "read_file", "glob", "grep", "write_todos", "task"]
@@ -556,6 +556,12 @@ fn tool_catalog_shape_and_a_b_split() {
     for n in [
         "ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep",
         "current_time", "web_fetch", "search_knowledge",
+        "write_todos", "task", "browser_use", "generate_image",
+        "memory_search", "memory_get", "memory_save",
+        "cronjob_list", "cronjob_get", "cronjob_create", "cronjob_update",
+        "cronjob_delete", "cronjob_run_now",
+        "mobile_screenshot", "mobile_tap", "mobile_swipe", "mobile_launch_app",
+        "mobile_ui_dump", "mobile_handoff_to_user",
     ] {
         assert!(a_names.contains(&n), "missing A-class tool {n}");
     }
@@ -565,7 +571,7 @@ fn tool_catalog_shape_and_a_b_split() {
         assert!(t.input_schema.get("required").is_some(), "{}", t.name);
     }
     let wire = cat::openai_tools(&cat::available_tools());
-    assert_eq!(wire.as_array().unwrap().len(), 10);
+    assert_eq!(wire.as_array().unwrap().len(), 29);
     assert_eq!(wire[0]["type"], "function");
     assert_eq!(
         wire[0]["function"]["name"],
@@ -643,14 +649,19 @@ async fn chat_injects_a_class_tools_by_default() {
         .find(|v| v.get("messages").is_some())
         .expect("captured chat body");
     let tools = forwarded.get("tools").and_then(Value::as_array).expect("tools present");
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 29);
     assert_eq!(tools[0]["type"], "function");
     let names: Vec<&str> = tools
         .iter()
         .map(|t| t["function"]["name"].as_str().unwrap())
         .collect();
     assert!(names.contains(&"ls") && names.contains(&"search_knowledge"));
-    assert!(!names.iter().any(|n| *n == "task"), "B-class task must not be injected");
+    for n in [
+        "write_todos", "task", "browser_use", "generate_image",
+        "memory_search", "memory_save", "cronjob_create", "mobile_tap",
+    ] {
+        assert!(names.contains(&n), "upgraded tool {n} must be injected: {names:?}");
+    }
 }
 
 #[tokio::test]
@@ -768,7 +779,7 @@ async fn disabled_builtin_filters_a_class_tools() {
         .iter()
         .map(|t| t["function"]["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools.len(), 9, "{names:?}");
+    assert_eq!(tools.len(), 28, "{names:?}");
     assert!(!names.contains(&"web_fetch"), "disabled tool must be filtered: {names:?}");
     assert!(names.contains(&"ls"), "critical tool must survive: {names:?}");
 }
@@ -795,7 +806,7 @@ async fn tools_catalog_endpoint_matches_frontend_contract() {
         .filter(|t| t["critical"] == true)
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(available, 10, "A-class count");
+    assert_eq!(available, 29, "A-class count");
     assert_eq!(critical.len(), 6, "critical count");
     assert!(critical.contains(&"ls") && critical.contains(&"task"));
 }
@@ -1001,4 +1012,647 @@ async fn image_guard_sanitizes_real_jpeg_and_keeps_tools() {
         !clean.windows(5).any(|w| w == b"TRAIL"),
         "trailing payload must be stripped from the forwarded image"
     );
+}
+
+// ───────── agent tool loop (施工单 2) ─────────
+
+/// Mock OpenAI endpoint that scripts two turns: the first responds with the
+/// given `tool_call` (function name + arguments JSON), the second with `pong`.
+fn mock_tool_call_server(
+    _stream: bool,
+    tool_name: &'static str,
+    tool_args: &'static str,
+) -> (
+    String,
+    Arc<std::sync::Mutex<Vec<Value>>>,
+    std::thread::JoinHandle<()>,
+) {
+    let captured: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured_srv = captured.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("mock bind");
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        for stream_conn in listener.incoming() {
+            let Ok(mut s) = stream_conn else { continue };
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                raw.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&raw);
+                if let Some(pos) = text.find("\r\n\r\n") {
+                    let header = &text[..pos];
+                    let len = header
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            (k.eq_ignore_ascii_case("content-length"))
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= pos + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&raw);
+            let body: Value = text
+                .find("\r\n\r\n")
+                .and_then(|p| serde_json::from_str(text[p + 4..].trim()).ok())
+                .unwrap_or(Value::Null);
+            if body.get("messages").is_some() {
+                if let Ok(mut guard) = captured_srv.lock() {
+                    guard.push(body.clone());
+                }
+            }
+            let has_tool_result = body
+                .get("messages")
+                .and_then(Value::as_array)
+                .map(|m| m.iter().any(|x| x["role"] == "tool"))
+                .unwrap_or(false);
+            let wants_stream = body.get("stream").and_then(Value::as_bool) == Some(true);
+            let response = if wants_stream {
+                let frames = if has_tool_result {
+                    vec![
+                        json!({"choices":[{"index":0,"delta":{"content":"pong"},"finish_reason":null}]}).to_string(),
+                        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}).to_string(),
+                        "[DONE]".to_string(),
+                    ]
+                } else {
+                    vec![
+                        json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                            "index":0,"id":"call_1","type":"function",
+                            "function":{"name":tool_name,"arguments":tool_args}
+                        }]},"finish_reason":null}]}).to_string(),
+                        json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+                        "[DONE]".to_string(),
+                    ]
+                };
+                let mut sse = String::new();
+                for f in frames {
+                    sse.push_str(&format!("data: {f}\n\n"));
+                }
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{sse}"
+                )
+            } else {
+                let payload = if has_tool_result {
+                    json!({"id":"chatcmpl-mock","choices":[{"index":0,"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}]})
+                } else {
+                    json!({"id":"chatcmpl-mock","choices":[{"index":0,"message":{
+                        "role":"assistant","content":"","tool_calls":[{
+                            "id":"call_1","type":"function",
+                            "function":{"name":tool_name,"arguments":tool_args}
+                        }]
+                    },"finish_reason":"tool_calls"}]})
+                };
+                let payload = payload.to_string();
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                )
+            };
+            let _ = s.write_all(response.as_bytes());
+            let _ = s.flush();
+        }
+    });
+    (format!("http://127.0.0.1:{port}/v1"), captured, handle)
+}
+
+async fn register_mock_provider(app: &Router, base: &str) {
+    let (st, body) = send(
+        app,
+        req(
+            "POST",
+            "/api/personal/providers",
+            Some(json!({
+                "name": "mock", "kind": "openai", "base_url": base,
+                "api_key": "sk-mock", "models": ["mock-model"],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+}
+
+async fn send_raw_text(app: &Router, req: Request<Body>) -> (StatusCode, String) {
+    let resp = app.clone().oneshot(req).await.expect("response");
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+#[tokio::test]
+async fn tool_call_is_executed_and_fed_back_as_tool_message() {
+    let _home = home_lock();
+    let root = temp_root("tool-loop");
+    std::env::set_var("OCTOP_HOME", &root);
+    let app = tool_injection_app(&root);
+    let (base, captured, _mock) = mock_tool_call_server(
+        false,
+        "memory_save",
+        r#"{"text":"用户喜欢深色主题"}"#,
+    );
+    register_mock_provider(&app, &base).await;
+
+    let (st, resp) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/chat",
+            Some(json!({
+                "model": "mock/mock-model",
+                "messages": [{"role": "user", "content": "记住我喜欢深色主题"}],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["response"]["choices"][0]["message"]["content"], "pong", "{resp}");
+
+    // Round 2 must carry the assistant tool_call and the role:tool result.
+    let caps = captured.lock().unwrap();
+    assert_eq!(caps.len(), 2, "expected exactly two model rounds: {}", caps.len());
+    let second = &caps[1];
+    let msgs = second["messages"].as_array().unwrap();
+    let tool_msg = msgs
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("role:tool message must be sent back to the model");
+    assert_eq!(tool_msg["tool_call_id"], "call_1");
+    assert!(tool_msg["content"].as_str().unwrap().contains("saved"), "{tool_msg}");
+    let assistant = msgs
+        .iter()
+        .find(|m| m["role"] == "assistant" && m.get("tool_calls").is_some())
+        .expect("assistant tool_calls message");
+    assert_eq!(assistant["tool_calls"][0]["function"]["name"], "memory_save");
+
+    // The memory store really changed (tool actually executed).
+    let mem = octop_core::personal_memory::search("深色主题", 5);
+    assert_eq!(mem.len(), 1, "memory_save must persist: {mem:?}");
+    assert_eq!(mem[0]["text"], "用户喜欢深色主题");
+}
+
+#[tokio::test]
+async fn streaming_tool_call_executes_and_emits_events() {
+    let _home = home_lock();
+    let root = temp_root("tool-loop-stream");
+    std::env::set_var("OCTOP_HOME", &root);
+    let app = tool_injection_app(&root);
+    let (base, captured, _mock) = mock_tool_call_server(
+        true,
+        "write_todos",
+        r#"{"todos":[{"content":"写测试","status":"completed"}]}"#,
+    );
+    register_mock_provider(&app, &base).await;
+
+    let (st, text) = send_raw_text(
+        &app,
+        req(
+            "POST",
+            "/api/personal/chat/stream",
+            Some(json!({
+                "model": "mock/mock-model",
+                "messages": [{"role": "user", "content": "列个待办"}],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    assert!(text.contains("\"type\":\"tool_call\""), "tool_call event missing: {text}");
+    assert!(text.contains("\"name\":\"write_todos\""), "{text}");
+    assert!(text.contains("\"type\":\"tool_result\""), "tool_result event missing: {text}");
+    assert!(text.contains("写测试"), "tool_result payload missing: {text}");
+    assert!(text.contains("\"type\":\"done\""), "done event missing: {text}");
+    assert!(text.contains("pong"), "final answer missing: {text}");
+    // Ordering: tool_call → tool_result → done.
+    let (a, b, c) = (
+        text.find("\"type\":\"tool_call\"").unwrap(),
+        text.find("\"type\":\"tool_result\"").unwrap(),
+        text.find("\"type\":\"done\"").unwrap(),
+    );
+    assert!(a < b && b < c, "events out of order: {text}");
+    let caps = captured.lock().unwrap();
+    assert_eq!(caps.len(), 2, "two model rounds for a tool turn");
+}
+
+#[tokio::test]
+async fn delete_tool_requires_approval_under_default_level() {
+    let _home = home_lock();
+    let root = temp_root("tool-approval");
+    std::env::set_var("OCTOP_HOME", &root);
+    let app = tool_injection_app(&root);
+    let (base, captured, _mock) =
+        mock_tool_call_server(false, "delete", r#"{"path":"some-file.txt"}"#);
+    register_mock_provider(&app, &base).await;
+
+    // Default guardrails list "file_delete"; `delete` must still be gated
+    // (normalized contains matching).
+    let decision = octop_core::personal_ops::check_tool("delete", r#"{"path":"some-file.txt"}"#);
+    assert_eq!(
+        decision["decision"], "require_approval",
+        "delete must need approval under default guardrails: {decision}"
+    );
+
+    let chat_body = json!({
+        "model": "mock/mock-model",
+        "messages": [{"role": "user", "content": "删掉 some-file.txt"}],
+    });
+
+    // Round 1: gated, nothing executed, a pending approval is persisted.
+    let (st, resp) = send(&app, req("POST", "/api/personal/chat", Some(chat_body.clone()))).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    {
+        let caps = captured.lock().unwrap();
+        assert_eq!(caps.len(), 2, "tool round still completes: {resp}");
+        let content = caps[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("role:tool message")["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(content.contains("APPROVAL_REQUIRED"), "must not execute without approval: {content}");
+        assert!(content.contains("apr-"), "approval id must be reported: {content}");
+    }
+    let approvals = octop_core::personal_ops::list_approvals();
+    let pending = approvals["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["status"] == "pending" && a["tool"] == "delete")
+        .expect("pending approval must be persisted")
+        .clone();
+    let approval_id = pending["id"].as_str().unwrap().to_string();
+
+    // User approves it in the approval panel.
+    let (st, decided) = send(
+        &app,
+        req(
+            "POST",
+            &format!("/api/personal/ops/approvals/{approval_id}/decide"),
+            Some(json!({"approve": true, "reason": "允许删除测试文件"})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{decided}");
+    assert_eq!(decided["status"], "approved", "{decided}");
+
+    // Round 2: the same call passes the gate, runs, and the approval is
+    // consumed so a third call would ask again.
+    captured.lock().unwrap().clear();
+    let (st, resp) = send(&app, req("POST", "/api/personal/chat", Some(chat_body))).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    {
+        let caps = captured.lock().unwrap();
+        assert_eq!(caps.len(), 2, "approved retry must execute: {resp}");
+        let content = caps[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("role:tool message")["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(content.contains("WS_NOT_FOUND"), "approved delete should run: {content}");
+        assert!(!content.contains("APPROVAL_REQUIRED"), "approved call must not be gated again: {content}");
+    }
+    let after = octop_core::personal_ops::list_approvals();
+    let used = after["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == approval_id.as_str())
+        .expect("record kept in history")
+        .clone();
+    assert_eq!(used["status"], "consumed", "approval must be single-use: {used}");
+    let still_pending = after["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["status"] == "pending" && a["tool"] == "delete")
+        .count();
+    assert_eq!(still_pending, 0, "no new request after approved retry: {after}");
+
+    // Round 3: single-use — a fresh call is gated again.
+    let (st, resp) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/chat",
+            Some(json!({
+                "model": "mock/mock-model",
+                "messages": [{"role": "user", "content": "再删一次 some-file.txt"}],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    let gated_again = {
+        let mut caps = captured.lock().unwrap();
+        let last = caps.last_mut().unwrap();
+        let content = last["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .last()
+            .expect("role:tool message")["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        caps.clear();
+        content
+    };
+    assert!(gated_again.contains("APPROVAL_REQUIRED"), "consumed approval must not be reused: {gated_again}");
+}
+
+#[tokio::test]
+async fn full_access_skips_approval_and_chat_only_never_executes() {
+    let _home = home_lock();
+    let root = temp_root("tool-levels");
+    std::env::set_var("OCTOP_HOME", &root);
+    let app = tool_injection_app(&root);
+    let (base, captured, _mock) = mock_tool_call_server(false, "cronjob_list", r#"{}"#);
+    register_mock_provider(&app, &base).await;
+
+    // chat_only: tools are stripped → the model never gets a tools array and
+    // the loop must not execute anything or loop another round.
+    let (st, body) = send(
+        &app,
+        req(
+            "PUT",
+            "/api/personal/integrations/guardrails",
+            Some(json!({"security_level": "chat_only"})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let (st, resp) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/chat",
+            Some(json!({
+                "model": "mock/mock-model",
+                "messages": [{"role": "user", "content": "列出定时任务"}],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    {
+        let mut caps = captured.lock().unwrap();
+        assert_eq!(caps.len(), 1, "chat_only must not start a tool round: {}", caps.len());
+        assert!(caps[0].get("tools").is_none(), "chat_only must strip tools");
+        caps.clear();
+    }
+
+    // full_access: tool call executes (cronjob_list returns ok).
+    let (st, body) = send(
+        &app,
+        req(
+            "PUT",
+            "/api/personal/integrations/guardrails",
+            Some(json!({"security_level": "full_access"})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let (st, resp) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/chat",
+            Some(json!({
+                "model": "mock/mock-model",
+                "messages": [{"role": "user", "content": "列出定时任务"}],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    let caps = captured.lock().unwrap();
+    assert_eq!(caps.len(), 2, "full_access loops through the tool round: {}", caps.len());
+    let tool_msg = caps[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("role:tool message")
+        .clone();
+    let content = tool_msg["content"].as_str().unwrap();
+    assert!(content.contains("\"ok\":true"), "cronjob_list must execute: {content}");
+    assert!(content.contains("\"tasks\""), "{content}");
+}
+
+#[tokio::test]
+async fn disabled_tool_call_is_rejected_before_execution() {
+    let _home = home_lock();
+    let root = temp_root("tool-disabled-call");
+    std::env::set_var("OCTOP_HOME", &root);
+    let app = tool_injection_app(&root);
+    let (base, captured, _mock) = mock_tool_call_server(false, "web_fetch", r#"{"url": "https://example.com"}"#);
+    register_mock_provider(&app, &base).await;
+
+    let (st, body) = send(
+        &app,
+        req(
+            "PUT",
+            "/api/personal/agents/agent-1/tools",
+            Some(json!({"disabled_builtin": ["web_fetch"], "plugins": {}})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    let (st, resp) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/chat",
+            Some(json!({
+                "model": "mock/mock-model",
+                "expert_id": "agent-1",
+                "messages": [{"role": "user", "content": "抓取网页"}],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    let caps = captured.lock().unwrap();
+    assert_eq!(caps.len(), 2);
+    let tool_msg = caps[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("role:tool message")
+        .clone();
+    let content = tool_msg["content"].as_str().unwrap();
+    assert!(content.contains("TOOL_NOT_ENABLED"), "disabled tool must be rejected: {content}");
+}
+
+#[tokio::test]
+async fn task_tool_spawns_nested_loop_without_tools_recursion() {
+    let _home = home_lock();
+    let root = temp_root("tool-task");
+    std::env::set_var("OCTOP_HOME", &root);
+    let app = tool_injection_app(&root);
+    // First turn of the main loop asks for `task`; nested loop (2nd request)
+    // answers text; main loop (3rd request, sees role:tool) answers "pong".
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = captured.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("mock bind");
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut s) = conn else { continue };
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                raw.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&raw);
+                if let Some(pos) = text.find("\r\n\r\n") {
+                    let len = text[..pos]
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            (k.eq_ignore_ascii_case("content-length"))
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= pos + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&raw);
+            let body: Value = text
+                .find("\r\n\r\n")
+                .and_then(|p| serde_json::from_str(text[p + 4..].trim()).ok())
+                .unwrap_or(Value::Null);
+            if body.get("messages").is_some() {
+                if let Ok(mut g) = captured_srv.lock() {
+                    g.push(body.clone());
+                }
+            }
+            let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+            let is_sub = msgs.iter().any(|m| m["role"] == "system"
+                && m["content"].as_str().map(|s| s.contains("子智能体")).unwrap_or(false));
+            let has_tool = msgs.iter().any(|m| m["role"] == "tool");
+            let payload = if has_tool {
+                json!({"choices":[{"index":0,"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}]})
+            } else if is_sub {
+                json!({"choices":[{"index":0,"message":{"role":"assistant","content":"子任务结果"},"finish_reason":"stop"}]})
+            } else {
+                json!({"choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{
+                    "id":"call_task","type":"function",
+                    "function":{"name":"task","arguments":"{\"description\":\"子任务\",\"prompt\":\"查一下\"}"}
+                }]},"finish_reason":"tool_calls"}]})
+            };
+            let payload = payload.to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            let _ = s.write_all(response.as_bytes());
+        }
+    });
+    let base = format!("http://127.0.0.1:{port}/v1");
+    register_mock_provider(&app, &base).await;
+
+    let (st, resp) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/chat",
+            Some(json!({
+                "model": "mock/mock-model",
+                "messages": [{"role": "user", "content": "帮我查"}],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["response"]["choices"][0]["message"]["content"], "pong", "{resp}");
+    let caps = captured.lock().unwrap();
+    assert_eq!(caps.len(), 3, "main turn + nested task turn + main follow-up");
+    let tool_msg = caps[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("role:tool")
+        .clone();
+    let content = tool_msg["content"].as_str().unwrap();
+    assert!(content.contains("子任务结果"), "task result must be returned: {content}");
+    drop(handle);
+}
+
+#[tokio::test]
+async fn cronjob_daily_uses_client_tz_and_request_field_is_stripped() {
+    let _home = home_lock();
+    let root = temp_root("tool-cron-tz");
+    std::env::set_var("OCTOP_HOME", &root);
+    let app = tool_injection_app(&root);
+    let (base, captured, _mock) = mock_tool_call_server(
+        false,
+        "cronjob_create",
+        r#"{"name":"喝水提醒","prompt":"提醒我喝水","trigger":"daily:09:00"}"#,
+    );
+    register_mock_provider(&app, &base).await;
+
+    let (st, resp) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/chat",
+            Some(json!({
+                "model": "mock/mock-model",
+                "messages": [{"role": "user", "content": "每天早上九点提醒我喝水"}],
+                "client_tz_offset": -480,
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    // What the model was actually told: the daily task must carry UTC+8.
+    let caps = captured.lock().unwrap();
+    assert_eq!(caps.len(), 2, "tool round must complete: {resp}");
+    let tool_msg = caps[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("role:tool message")
+        .clone();
+    let content = tool_msg["content"].as_str().unwrap_or("");
+    assert!(content.contains("\"tz_offset\":-480"), "daily must use client tz: {content}");
+    assert!(content.contains("\"time\":\"09:00\""), "time must be kept: {content}");
+    // The internal client_tz_offset field must never leak upstream.
+    for cap in caps.iter() {
+        assert!(cap.get("client_tz_offset").is_none(), "client_tz_offset leaked: {cap}");
+    }
+    // Stored task agrees.
+    let listed = octop_core::personal_tasks::list();
+    let tasks = listed["tasks"].as_array().cloned().unwrap_or_default();
+    assert_eq!(tasks.len(), 1, "{listed}");
+    assert_eq!(tasks[0]["schedule"]["tz_offset"], -480, "{listed}");
 }
