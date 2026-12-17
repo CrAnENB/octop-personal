@@ -185,6 +185,13 @@ fn tool_office_write(args: &Value, ctx: &ToolContext<'_>) -> Value {
 /// most recent error / output usually survives).
 const MAX_SHELL_OUTPUT_CHARS: usize = 6000;
 
+/// Hard cap on bytes *collected* from each pipe. `MAX_SHELL_OUTPUT_CHARS`
+/// bounds only what is returned, so without this a command such as `yes` could
+/// fill memory unbounded inside the 600 s timeout window. Capping the reader
+/// makes an over-producer hit EPIPE once the read end is dropped, which also
+/// stops the command without relying solely on the timeout.
+const MAX_SHELL_CAPTURE_BYTES: u64 = 2 * 1024 * 1024;
+
 fn shell_timeout_ceiling() -> u64 {
     let cfg = integrations::get("guardrails");
     cfg.pointer("/settings/max_shell_timeout_sec")
@@ -307,14 +314,17 @@ fn tool_shell(args: &Value, ctx: &ToolContext<'_>) -> Value {
     let out_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(p) = stdout_pipe.as_mut() {
-            let _ = p.read_to_end(&mut buf);
+            // Bound collection: never let an over-producing command exhaust
+            // memory. Once the cap is hit this reader stops; the dropped pipe
+            // end then signals EPIPE to the child on its next write.
+            let _ = p.take(MAX_SHELL_CAPTURE_BYTES).read_to_end(&mut buf);
         }
         buf
     });
     let err_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(p) = stderr_pipe.as_mut() {
-            let _ = p.read_to_end(&mut buf);
+            let _ = p.take(MAX_SHELL_CAPTURE_BYTES).read_to_end(&mut buf);
         }
         buf
     });
@@ -2099,6 +2109,37 @@ mod tests {
                 elapsed < std::time::Duration::from_secs(3),
                 "timeout did not cut the process tree: elapsed {elapsed:?}"
             );
+        });
+    }
+
+    #[test]
+    fn shell_caps_unbounded_output() {
+        with_home("shell-cap", || {
+            let todos = Mutex::new(Vec::new());
+            let c = ctx(&todos);
+            // A few KB of command text producing several MB of output. Without
+            // the read cap the collector would grow unbounded inside the
+            // timeout window; the stream readers must stop at the byte cap and
+            // the returned text must stay within the tail character limit.
+            let loud = if cfg!(windows) {
+                "for /L %i in (1,1,200000) do @echo ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+            } else {
+                "yes ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 | head -c 5000000"
+            };
+            let r = execute("shell", &json!({"command": loud, "timeout_sec": 8}), &c);
+            let out = r["stdout"].as_str().unwrap_or("");
+            let err = r["stderr"].as_str().unwrap_or("");
+            assert!(
+                out.chars().count() <= MAX_SHELL_OUTPUT_CHARS + 20,
+                "stdout not capped: {} chars",
+                out.chars().count()
+            );
+            assert!(
+                err.chars().count() <= MAX_SHELL_OUTPUT_CHARS + 20,
+                "stderr not capped: {} chars",
+                err.chars().count()
+            );
+            assert_eq!(r["truncated"], true, "expected truncated output: {r}");
         });
     }
 

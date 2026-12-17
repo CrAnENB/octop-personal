@@ -19,6 +19,19 @@ const MAX_READ_BYTES: usize = 50 * 1024 * 1024;
 const MAX_READ_CHARS: usize = 20000;
 const MAX_SLIDES_OR_SHEETS: usize = 200;
 const MAX_CELLS: usize = 200_000;
+/// A decompressed zip entry is untrusted: a few KB of compressed input can
+/// expand to gigabytes. Bound how many bytes we actually pull per entry.
+const MAX_UNCOMPRESSED_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum number of structured items (paragraphs / slide texts / cells per
+/// row) kept in the JSON result. `text` is separately capped by
+/// `MAX_READ_CHARS`; without these caps an attacker-controlled document can
+/// inflate the response far beyond that limit.
+const MAX_PARAGRAPHS: usize = 20_000;
+const MAX_TEXTS: usize = 20_000;
+/// Excel's largest valid column is XFD = 16384. Anything beyond that is
+/// malformed; capping prevents `vec![String; max_col + 1]` from allocating an
+/// unbounded buffer for a bogus cell reference such as `ZZZZZZZ1`.
+const MAX_COLUMN_INDEX: usize = 16_384;
 
 fn err(code: &str, message: impl Into<String>) -> Value {
     json!({"ok": false, "error": code, "message": message.into()})
@@ -125,9 +138,15 @@ fn attr<'a>(attrs: &'a [(String, String)], key: &str) -> &'a str {
 
 fn zip_read(bytes: &[u8], name: &str) -> Option<Vec<u8>> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
-    let mut file = archive.by_name(name).ok()?;
+    let file = archive.by_name(name).ok()?;
     let mut out = Vec::new();
-    file.read_to_end(&mut out).ok()?;
+    // Bound decompression: `read_to_end` on a hostile entry is a zip bomb.
+    // Read one byte past the cap so callers can still detect truncation via
+    // the XML parser without ever materializing an unbounded buffer.
+    let _ = file
+        .take(MAX_UNCOMPRESSED_ENTRY_BYTES)
+        .read_to_end(&mut out)
+        .ok()?;
     Some(out)
 }
 
@@ -202,7 +221,11 @@ fn read_docx(bytes: &[u8]) -> Result<Value, Value> {
                         if in_p > 0 {
                             in_p -= 1;
                             if in_p == 0 {
-                                paragraphs.push(std::mem::take(&mut cur));
+                                if paragraphs.len() < MAX_PARAGRAPHS {
+                                    paragraphs.push(std::mem::take(&mut cur));
+                                } else {
+                                    cur.clear();
+                                }
                             }
                         }
                     }
@@ -369,6 +392,7 @@ fn read_sheet_cells(xml: &str, shared: &[String]) -> (Vec<Vec<String>>, bool) {
     let mut in_t = false;
     let mut val = String::new();
     let mut truncated = false;
+    let mut cell_budget: usize = MAX_CELLS;
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
@@ -409,17 +433,23 @@ fn read_sheet_cells(xml: &str, shared: &[String]) -> (Vec<Vec<String>>, bool) {
                             rows.push(Vec::new());
                         } else {
                             let max_col = cur_row.iter().map(|(c, _)| *c).max().unwrap_or(0);
-                            let mut row = vec![String::new(); max_col + 1];
+                            let width = max_col.saturating_add(1);
+                            // Budget on total cells, not just row count: a single
+                            // row with 16384 columns must not be multiplied by
+                            // 200000 rows into an unbounded allocation.
+                            if width > cell_budget {
+                                truncated = true;
+                                cur_row.clear();
+                                continue;
+                            }
+                            cell_budget -= width;
+                            let mut row = vec![String::new(); width];
                             for (c, v) in cur_row.drain(..) {
                                 if c < row.len() {
                                     row[c] = v;
                                 }
                             }
-                            if rows.len() < MAX_CELLS {
-                                rows.push(row);
-                            } else {
-                                truncated = true;
-                            }
+                            rows.push(row);
                         }
                     }
                     "c" => {
@@ -465,7 +495,14 @@ fn column_index(cell_ref: &str) -> usize {
     let mut idx = 0usize;
     for ch in cell_ref.chars() {
         if ch.is_ascii_alphabetic() {
-            idx = idx * 26 + (ch.to_ascii_uppercase() as u8 - b'A' + 1) as usize;
+            // Saturating math + cap: a bogus reference like `ZZZZZZZ1` must not
+            // produce a column index large enough to blow up `vec!` below.
+            idx = idx
+                .saturating_mul(26)
+                .saturating_add((ch.to_ascii_uppercase() as u8 - b'A' + 1) as usize);
+            if idx > MAX_COLUMN_INDEX {
+                return MAX_COLUMN_INDEX;
+            }
         } else {
             break;
         }
@@ -481,6 +518,9 @@ fn read_xlsx(bytes: &[u8], sheet_filter: &str) -> Result<Value, Value> {
     let sheets = workbook_sheets(bytes);
     let mut out_sheets = Vec::new();
     let mut all_text = String::new();
+    // Global across-sheet budget so 200 sheets cannot each contribute a full
+    // MAX_CELLS worth of rows to the returned JSON.
+    let mut sheet_row_budget: usize = MAX_CELLS;
     for s in sheets.into_iter().take(MAX_SLIDES_OR_SHEETS) {
         if !sheet_filter.is_empty() && s.name != sheet_filter {
             continue;
@@ -488,7 +528,12 @@ fn read_xlsx(bytes: &[u8], sheet_filter: &str) -> Result<Value, Value> {
         let Some(xml) = zip_read_str(bytes, &s.target) else {
             continue;
         };
-        let (rows, truncated) = read_sheet_cells(&xml, &shared);
+        let (mut rows, mut truncated) = read_sheet_cells(&xml, &shared);
+        if rows.len() > sheet_row_budget {
+            rows.truncate(sheet_row_budget);
+            truncated = true;
+        }
+        sheet_row_budget = sheet_row_budget.saturating_sub(rows.len());
         let mut text = String::new();
         for row in &rows {
             text.push_str(&row.join("\t"));
@@ -544,7 +589,10 @@ fn read_pptx(bytes: &[u8], slide_filter: Option<i64>) -> Result<Value, Value> {
         let Some(xml) = zip_read_str(bytes, name) else {
             continue;
         };
-        let texts = collect_text(&xml, "t");
+        let mut texts = collect_text(&xml, "t");
+        if texts.len() > MAX_TEXTS {
+            texts.truncate(MAX_TEXTS);
+        }
         let text = texts.join("\n");
         all_text.push_str(&format!("--- 第 {page} 页 ---\n{text}\n"));
         slides.push(json!({
@@ -1096,5 +1144,41 @@ mod tests {
         assert_eq!(r["sheets"][0]["rows"][1][0], "张三");
         let missing = read_document("s.xlsx", &bytes, "不存在", None);
         assert_eq!(missing["error"], "SHEET_NOT_FOUND");
+    }
+
+    #[test]
+    fn malicious_column_reference_does_not_allocate_unbounded() {
+        // A bogus cell reference `ZZZZZZZ1` used to drive
+        // `vec![String::new(); max_col + 1]` into a multi-GB allocation. The
+        // column index is now capped at Excel's XFD (16384).
+        let files = vec![
+            ("xl/workbook.xml".to_string(), r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>"#.to_string()),
+            ("xl/_rels/workbook.xml.rels".to_string(), r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#.to_string()),
+            ("xl/worksheets/sheet1.xml".to_string(), r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="ZZZZZZZ1"><v>1</v></c></row></sheetData></worksheet>"#.to_string()),
+        ];
+        let bytes = zip_write(&files).unwrap();
+        let r = read_document("evil.xlsx", &bytes, "", None);
+        assert_eq!(r["ok"], true, "{r}");
+        // Row width is bounded by the XFD cap, not by the bogus reference.
+        let width = r["sheets"][0]["rows"][0].as_array().unwrap().len();
+        assert!(width <= MAX_COLUMN_INDEX + 1, "row width {width} exceeds cap");
+    }
+
+    #[test]
+    fn decompressed_entry_is_bounded() {
+        // A small compressed entry that expands well past the cap must be
+        // truncated by zip_read rather than fully materialized.
+        let huge = "A".repeat((MAX_UNCOMPRESSED_ENTRY_BYTES + 4096) as usize);
+        let files = vec![
+            ("word/document.xml".to_string(), huge),
+        ];
+        let bytes = zip_write(&files).unwrap();
+        assert!(bytes.len() < MAX_UNCOMPRESSED_ENTRY_BYTES as usize, "fixture should be highly compressible");
+        let got = zip_read(&bytes, "word/document.xml").unwrap();
+        assert!(
+            got.len() <= MAX_UNCOMPRESSED_ENTRY_BYTES as usize,
+            "decompressed entry not bounded: {}",
+            got.len()
+        );
     }
 }

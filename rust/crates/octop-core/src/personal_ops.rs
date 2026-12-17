@@ -98,13 +98,25 @@ fn guardrails_config() -> Value {
 
 // ───────────────────────── tool approval decision (pure) ─────────────────────────
 
-/// Normalize a command into comparable tokens.
+/// Normalize a command into comparable tokens for denylist matching.
 ///
-/// Whitespace (spaces / tabs / newlines) is collapsed, surrounding quotes are
-/// removed, case is folded, `--` markers are dropped, and adjacent short flags
-/// are merged into one canonical token with sorted letters. The last point
-/// makes `-rf`, `-fr` and `-r -f` all normalize to `-fr`, so splitting flags
-/// cannot bypass the denylist.
+/// The command is a shell string (`sh -c` / `cmd /C`), so a purely whitespace-
+/// based tokenization lets a dangerous command hide behind shell syntax. This
+/// normalizer deliberately errs toward *more* matches (false positives only
+/// deny a command) and handles the common obfuscations:
+///
+/// * shell control characters (`; | & ( ) < >` and newlines) act as separators,
+///   so `echo x;rm -rf /` is seen as a distinct `rm -rf /` segment;
+/// * quote characters are removed anywhere in a token, so `r"m"` becomes `rm`;
+/// * case is folded and `--` markers dropped;
+/// * adjacent short flags are merged and sorted, so `-rf`, `-fr`, `-r -f` and
+///   the Windows-style `/f /s /q` all collapse to one canonical `-fr` / `-fqs`;
+/// * a drive-attached path (`c:/y`) is split into `c:` + `/y` so `format c:/y`
+///   still matches the `format c:` denylist entry.
+///
+/// It is a best-effort lexical guard, not a shell parser: variable expansion
+/// (`%X%`, `$X`) and command substitution remain out of reach, which is why
+/// approval (not the denylist alone) is the primary control.
 fn command_tokens(s: &str) -> Vec<String> {
     fn flush(out: &mut Vec<String>, flags: &mut Vec<char>) {
         if flags.is_empty() {
@@ -117,12 +129,40 @@ fn command_tokens(s: &str) -> Vec<String> {
         flags.clear();
     }
 
+    // Pass 1: fold case, drop quote characters anywhere, and turn shell
+    // metacharacters into whitespace so they become token boundaries.
+    const META: &[char] = &[';', '|', '&', '(', ')', '<', '>', '\n', '\r', '\t'];
+    let mut cleaned = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let c = ch.to_ascii_lowercase();
+        if matches!(c, '\'' | '"' | '`') {
+            continue;
+        }
+        if META.contains(&c) {
+            cleaned.push(' ');
+        } else {
+            cleaned.push(c);
+        }
+    }
+
+    // Pass 2: split a drive-attached path (`c:/y`) into `c:` and `/y` so a
+    // trailing flag after a drive letter cannot hide the drive token.
+    let mut pieces: Vec<String> = Vec::new();
+    for raw in cleaned.split_whitespace() {
+        let b = raw.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/' {
+            pieces.push(raw[..2].to_string());
+            pieces.push(raw[2..].to_string());
+        } else {
+            pieces.push(raw.to_string());
+        }
+    }
+
+    // Pass 3: canonicalize each piece, merging short flags (both `-rf` and
+    // the single-letter Windows `/f` form) into one sorted token.
     let mut out = Vec::new();
     let mut flags: Vec<char> = Vec::new();
-    for raw in s.split_whitespace() {
-        let token = raw
-            .trim_matches(|c| c == '\'' || c == '"')
-            .to_ascii_lowercase();
+    for token in pieces {
         if token.is_empty() || token == "--" {
             continue;
         }
@@ -133,6 +173,17 @@ fn command_tokens(s: &str) -> Vec<String> {
             {
                 flags.extend(rest.chars());
                 continue;
+            }
+        }
+        // Windows switches are a single letter after '/', e.g. `/f`, `/s`,
+        // `/q`. Only fold the exact two-byte form so Unix paths like `/etc`
+        // are left intact.
+        if token.len() == 2 {
+            if let Some(rest) = token.strip_prefix('/') {
+                if rest.chars().all(|c| c.is_ascii_alphabetic()) {
+                    flags.extend(rest.chars());
+                    continue;
+                }
             }
         }
         flush(&mut out, &mut flags);
@@ -612,6 +663,32 @@ mod tests {
         // A non-contiguous / partial token must not be denied.
         let ok = decide_tool("read_file", "echo remove -rf", &cfg);
         assert_eq!(ok["decision"].as_str(), Some("allowed"));
+    }
+
+    #[test]
+    fn decide_tool_denylist_catches_shell_obfuscation() {
+        // Each of these executes an equivalent dangerous command under a real
+        // shell but would slip past a naive whitespace tokenizer.
+        let cfg = json!({
+            "require_approval": ["shell"],
+            "command_denylist": ["rm -rf /", "format c:", "del /f /s /q"],
+        });
+        for cmd in [
+            "echo x;rm -rf /",          // shell separator
+            "echo ok && rm -rf /",       // && separator
+            "r\"m\" -rf /",              // quote inside a token
+            "FORMAT C:/y",               // drive-attached trailing switch
+            "del /q /s /f",              // Windows switch reordering
+            "echo x|del /f /s /q",       // pipe separator + switches
+        ] {
+            let d = decide_tool("shell", cmd, &cfg);
+            assert_eq!(d["decision"].as_str(), Some("denied"), "not denied: {cmd:?}");
+        }
+        // Benign commands with paths/switches must not be falsely denied.
+        for cmd in ["ls /etc /var", "git status", "echo remove -rf", "dir C:\\Users"] {
+            let d = decide_tool("shell", cmd, &cfg);
+            assert_eq!(d["decision"].as_str(), Some("require_approval"), "false positive: {cmd:?}");
+        }
     }
 
     #[test]

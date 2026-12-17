@@ -347,7 +347,11 @@ pub fn parse_upstream_rules(payload: &Value) -> ReviewResult<Vec<Rule>> {
             source: "upstream".to_string(),
         });
     }
-    if !arr.is_empty() && rules.is_empty() {
+    // An empty rule set is never a valid successful fetch: accepting it would
+    // let a broken/MITM'd upstream silently wipe all safety rules while
+    // reporting a clean, non-degraded load. Treat it like any other invalid
+    // payload so `load_upstream` applies the configured failure policy.
+    if rules.is_empty() {
         return Err(err("UPSTREAM_RULES_INVALID", 502, "上游规则响应中没有有效规则"));
     }
     Ok(rules)
@@ -846,7 +850,9 @@ mod tests {
         assert!(parse_upstream_rules(&json!({"data": {"rules": [{"text": "Y"}]}})).unwrap().len() == 1);
         assert_eq!(parse_upstream_rules(&json!({"nope": []})).unwrap_err().code, "UPSTREAM_RULES_INVALID");
         assert_eq!(parse_upstream_rules(&json!([{"id": "x", "text": ""}])).unwrap_err().code, "UPSTREAM_RULES_INVALID");
-        assert!(parse_upstream_rules(&json!([])).unwrap().is_empty());
+        // An empty array is an invalid fetch, not a clean success — otherwise
+        // a broken/MITM'd upstream could silently erase every safety rule.
+        assert_eq!(parse_upstream_rules(&json!([])).unwrap_err().code, "UPSTREAM_RULES_INVALID");
 
         with_home("upstream", || {
             let cfg_cache = json!({"upstream_failure_policy": "cache"});
@@ -866,6 +872,13 @@ mod tests {
             // Invalid payload behaves like a failure.
             let cached = load_upstream(&cfg_cache, || Ok(json!({"rules": "oops"}))).unwrap();
             assert_eq!(cached.source, "cache");
+
+            // Empty rule array must NOT be a clean success; it falls back to
+            // cache and is marked degraded instead of wiping all rules.
+            let empty = load_upstream(&cfg_cache, || Ok(json!([]))).unwrap();
+            assert_eq!(empty.source, "cache", "{empty:?}");
+            assert!(empty.degraded, "{empty:?}");
+            assert!(!empty.rules.is_empty(), "empty fetch must not clear rules");
 
             // strict → explicit error.
             let strict = load_upstream(&json!({"upstream_failure_policy": "strict"}), || Err("down".to_string())).unwrap_err();
