@@ -1,0 +1,278 @@
+"""Composition root — wire OctopServer, FastAPI, and uvicorn for ``octop run``."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import signal
+import sys
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import suppress
+from typing import Any
+
+from octop.infra.desktop import desktop_shell_enabled, shell_shutdown_stdin_enabled
+from octop.infra.server import OctopServer
+from octop.infra.utils.accept_errors import coalesce_accept_errors
+
+logger = logging.getLogger(__name__)
+
+# uvicorn's default ping_timeout is 20s. A busy peer — demo.octop.chat runs
+# dozens of agents on one event loop — often reads the pong later than that
+# and then closes the socket with 1011 "keepalive ping timeout". The dialer
+# redials at once, so cloud collab looks like it is flapping. Keep sending
+# pings; do not drop the connection on a late pong. BridgeSession's
+# application heartbeat still detects a half-open link.
+_WS_PING_INTERVAL = 20.0
+_WS_PING_TIMEOUT: float | None = None
+
+# Must be strictly below launchd's default 20s ExitTimeOut so in-process
+# `launchctl kickstart -k` restarts still unwind `await srv.stop()` cleanly
+# even while chat SSE streams remain connected (#3300).
+_UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT = 10
+
+
+def _ensure_linux_bubblewrap() -> None:
+    """Best-effort startup provisioning; never fail the ``octop run`` process."""
+    try:
+        from octop.infra.utils.bwrap import ensure_bubblewrap
+
+        result = ensure_bubblewrap()
+    except Exception:
+        logger.warning("background bubblewrap provisioning failed", exc_info=True)
+        return
+    status = result.get("status")
+    detail = result.get("detail")
+    if status == "degraded":
+        logger.warning("background bubblewrap provisioning degraded: %s", detail or "unknown")
+    else:
+        logger.info("background bubblewrap provisioning status=%s", status)
+
+
+def _schedule_linux_bubblewrap_ensure() -> asyncio.Task[None] | None:
+    """Run bubblewrap provisioning once in the background on Linux."""
+    if not sys.platform.startswith("linux"):
+        return None
+    return asyncio.create_task(
+        asyncio.to_thread(_ensure_linux_bubblewrap),
+        name="ensure-linux-bubblewrap",
+    )
+
+
+async def _cancel_background_task(task: asyncio.Task[None] | None) -> None:
+    """Drop a startup background task on shutdown; never raise."""
+    if task is None or task.done():
+        return
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+
+
+async def _serve(server: Any) -> None:
+    await server.serve()
+
+
+def _build_uvicorn_server(
+    uvicorn_mod: Any,
+    config: Any,
+    on_signal: Callable[[], None] | None = None,
+) -> Any:
+    """Return a ``uvicorn.Server`` that exits cleanly without re-raising SIGTERM."""
+    base = uvicorn_mod.Server
+    if not hasattr(base, "capture_signals"):
+        return base(config)
+
+    import uvicorn.server as uvicorn_server_mod
+
+    handled_signals = getattr(
+        uvicorn_server_mod, "HANDLED_SIGNALS", (signal.SIGINT, signal.SIGTERM)
+    )
+
+    class _CleanExitServer(base):  # type: ignore[misc, valid-type]
+        @contextlib.contextmanager
+        def capture_signals(self) -> Iterator[None]:
+            # Signals can only be listened to from the main thread.
+            if threading.current_thread() is not threading.main_thread():
+                yield
+                return
+            original_handlers = {
+                sig: signal.signal(sig, self.handle_exit) for sig in handled_signals
+            }
+            try:
+                yield
+            finally:
+                for sig, handler in original_handlers.items():
+                    signal.signal(sig, handler)
+            # Do not re-raise captured signals: launch.py still needs to run
+            # ``srv.stop()`` and return exit code 0 to the desktop shell.
+
+        def handle_exit(self, sig: int, frame: Any) -> None:
+            super().handle_exit(sig, frame)
+            if on_signal is not None:
+                on_signal()
+
+    return _CleanExitServer(config)
+
+
+def _start_stdin_shutdown_watcher(
+    loop: asyncio.AbstractEventLoop,
+    on_eof: Callable[[], None],
+) -> threading.Event | None:
+    """Request graceful shutdown when the parent shell closes stdin (EOF)."""
+    if not shell_shutdown_stdin_enabled():
+        return None
+    stdin = sys.stdin
+    if stdin is None or getattr(stdin, "closed", False):
+        return None
+    buf = getattr(stdin, "buffer", None)
+    if buf is None:
+        return None
+
+    stop_event = threading.Event()
+
+    def _watch() -> None:
+        while not stop_event.is_set():
+            try:
+                chunk = buf.read(1)
+            except (OSError, ValueError):
+                break
+            if chunk == b"":
+                break
+        if not stop_event.is_set():
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(on_eof)
+
+    threading.Thread(target=_watch, name="octop-stdin-shutdown", daemon=True).start()
+    return stop_event
+
+
+async def run_foreground(
+    *,
+    host: str | None,
+    port: int | None,
+    reload: bool,
+    workers: int,
+    log_level: str | None,
+    ssl_certfile: str | None,
+    ssl_keyfile: str | None,
+) -> None:
+    """Boot the domain server, serve the HTTP API, then shut down cleanly."""
+    import uvicorn
+
+    from octop.api.app import build_app
+    from octop.infra.bridge.transport import BRIDGE_WS_MAX_BYTES
+    from octop.infra.setup.tls.http_companion import build_http_companion_app
+    from octop.infra.setup.tls.listeners import build_listen_plan
+    from octop.infra.setup.tls.store import resolve_tls_paths
+
+    srv = OctopServer()
+    await srv.start()
+    bwrap_task = _schedule_linux_bubblewrap_ensure()
+    # Greenfield deferral leaves services unset until /setup/database binds.
+    cfg = srv.services.config if srv.services is not None else srv.config
+    assert cfg is not None
+    bind_host = host or cfg.bind_host
+    bind_port = port or cfg.port
+    if desktop_shell_enabled():
+        # Desktop-hosted sidecar always serves one loopback HTTP listener; it
+        # must ignore any persisted TLS / dual-port configuration.
+        ssl_certfile = None
+        ssl_keyfile = None
+    elif ssl_certfile is None and ssl_keyfile is None:
+        ssl_certfile, ssl_keyfile = resolve_tls_paths(srv.paths.root, cfg.tls)
+
+    plan = build_listen_plan(
+        cfg,
+        bind_host=bind_host,
+        bind_port=bind_port,
+        ssl_certfile=ssl_certfile,
+        ssl_keyfile=ssl_keyfile,
+    )
+    level = (log_level or cfg.log_level).lower()
+    worker_count = 1 if plan.dual_listeners or reload else workers
+    if plan.dual_listeners and (reload or workers > 1):
+        logger.warning(
+            "TLS dual-port mode forces workers=1 and disables reload",
+        )
+        reload = False
+
+    app = build_app(srv)
+    servers: list[Any] = []
+
+    def _request_exit() -> None:
+        for server in servers:
+            server.should_exit = True
+
+    if plan.dual_listeners:
+        assert plan.https_port is not None
+        assert plan.http_port is not None
+        https_config = uvicorn.Config(
+            app,
+            host=plan.bind_host,
+            port=plan.https_port,
+            log_level=level,
+            workers=worker_count,
+            reload=False,
+            ssl_certfile=plan.ssl_certfile,
+            ssl_keyfile=plan.ssl_keyfile,
+            ws_max_size=BRIDGE_WS_MAX_BYTES,
+            ws_ping_interval=_WS_PING_INTERVAL,
+            ws_ping_timeout=_WS_PING_TIMEOUT,
+            timeout_graceful_shutdown=_UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT,
+        )
+        companion = build_http_companion_app(https_port=plan.https_port)
+        http_config = uvicorn.Config(
+            companion,
+            host=plan.bind_host,
+            port=plan.http_port,
+            log_level=level,
+            workers=1,
+            reload=False,
+            timeout_graceful_shutdown=_UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT,
+        )
+        servers.append(_build_uvicorn_server(uvicorn, https_config, on_signal=_request_exit))
+        servers.append(_build_uvicorn_server(uvicorn, http_config, on_signal=_request_exit))
+        logger.info(
+            "Listening on https://%s:%s and http://%s:%s (ACME + redirect)",
+            plan.bind_host,
+            plan.https_port,
+            plan.bind_host,
+            plan.http_port,
+        )
+    else:
+        single_config = uvicorn.Config(
+            app,
+            host=plan.bind_host,
+            port=plan.http_port or bind_port,
+            log_level=level,
+            workers=worker_count,
+            reload=reload,
+            ssl_certfile=plan.ssl_certfile,
+            ssl_keyfile=plan.ssl_keyfile,
+            ws_max_size=BRIDGE_WS_MAX_BYTES,
+            ws_ping_interval=_WS_PING_INTERVAL,
+            ws_ping_timeout=_WS_PING_TIMEOUT,
+            timeout_graceful_shutdown=_UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT,
+        )
+        servers.append(_build_uvicorn_server(uvicorn, single_config, on_signal=_request_exit))
+
+    from octop.infra.agents.memory.slim_control import MemorySlimControl
+
+    memory_control = MemorySlimControl(srv)
+    with coalesce_accept_errors(asyncio.get_running_loop()):
+        stdin_stop = _start_stdin_shutdown_watcher(asyncio.get_running_loop(), _request_exit)
+        try:
+            await memory_control.start()
+            await asyncio.gather(*(_serve(s) for s in servers))
+        finally:
+            if stdin_stop is not None:
+                stdin_stop.set()
+            await memory_control.close()
+            await _cancel_background_task(bwrap_task)
+            await srv.stop()
+
+
+def run_foreground_blocking(**kwargs: Any) -> None:
+    """Sync entry for Click commands and tests."""
+    asyncio.run(run_foreground(**kwargs))
