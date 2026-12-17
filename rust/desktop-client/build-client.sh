@@ -47,6 +47,8 @@ EOF
 
 cp "$API_EXE" "$OUT/resources/bin/octop-api.exe"
 cp -R "$DASHBOARD_DIR" "$OUT/resources/dashboard"
+# Never ship historical .bak/*.bak-* backups that live beside the dashboard sources.
+find "$OUT/resources/dashboard" -type f -name '*.bak*' -delete
 cp "$ICON" "$OUT/resources/icon.ico"
 # Local offline voice transcription helper (voice-input plugin).
 mkdir -p "$OUT/resources/voice"

@@ -104,6 +104,14 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/personal/providers/{id}/models",
             post(routes_personal::fetch_models),
         )
+        .route(
+            "/api/personal/providers/preview-models",
+            post(routes_personal::preview_provider_models),
+        )
+        .route(
+            "/api/personal/tools/catalog",
+            get(routes_personal::tools_catalog),
+        )
         .route("/api/personal/chat", post(routes_personal::chat))
         .route(
             "/api/personal/chat/stream",

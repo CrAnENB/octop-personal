@@ -14,7 +14,7 @@ const {
   shell,
 } = require("electron");
 const { spawn, spawnSync } = require("node:child_process");
-const { existsSync, mkdirSync, appendFileSync, statSync } = require("node:fs");
+const { existsSync, mkdirSync, appendFileSync, statSync, readFileSync, writeFileSync, renameSync } = require("node:fs");
 const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
@@ -124,6 +124,103 @@ function randomFreePort() {
       server.close(() => (port ? resolve(port) : reject(new Error("no free port"))));
     });
   });
+}
+
+// The dashboard origin is `http://127.0.0.1:<port>`, and Chromium scopes
+// localStorage by origin. A fresh random port on every launch therefore reads
+// an empty chat store ("conversations disappear after restart"). Keep one
+// stable port in `<home>/client-port.json`; only fall back to a temporary
+// random port when the saved one is busy (and never overwrite the saved
+// value in that case, so the next launch lands back on the chat history).
+const PORT_FILE = path.join(octopHome, "client-port.json");
+const LEGACY_LOG_PORT_RE = /backend (?:ready|recovered) at http:\/\/127\.0\.0\.1:(\d+)/g;
+// First-launch port, below the Windows ephemeral range (49152-65535) so an
+// outbound connection cannot grab it between launches.
+const DEFAULT_PORT = 39147;
+
+function validPort(port) {
+  return Number.isInteger(port) && port >= 1024 && port <= 65535;
+}
+
+function isPortFree(port) {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.unref();
+    server.once("error", () => resolve(false));
+    server.listen(port, "127.0.0.1", () => server.close(() => resolve(true)));
+  });
+}
+
+function readSavedPort() {
+  try {
+    const data = JSON.parse(readFileSync(PORT_FILE, "utf8"));
+    const port = Number(data && data.port);
+    return validPort(port) ? port : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function savePort(port) {
+  try {
+    // Never replace an existing valid port: that would move the origin a
+    // second time and strand the chats saved under it.
+    if (readSavedPort()) return;
+    mkdirSync(octopHome, { recursive: true });
+    const tmp = `${PORT_FILE}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ port }), "utf8");
+    renameSync(tmp, PORT_FILE);
+  } catch (err) {
+    log(`save client port failed: ${err && err.message ? err.message : err}`);
+  }
+}
+
+// Versions before client-port.json picked a new port on every launch, so each
+// past port is a separate browser origin. The newest "backend ready" entry in
+// the log is the origin that owns the most recently saved chats; adopt it once
+// so upgrading users get their history back.
+function legacyLogPort() {
+  try {
+    const text = readFileSync(logFile, "utf8");
+    let port = 0;
+    for (const m of text.matchAll(LEGACY_LOG_PORT_RE)) {
+      const n = Number(m[1]);
+      if (validPort(n)) port = n;
+    }
+    return port;
+  } catch {
+    return 0;
+  }
+}
+
+// After a sidecar crash the old process may take a moment to release its
+// socket. A short wait avoids a needless switch to a temporary port (which
+// would load a different origin and look like lost history for a moment).
+async function waitPortFree(port, attempts = 6, delayMs = 150) {
+  for (let i = 0; i < attempts; i += 1) {
+    if (await isPortFree(port)) return true;
+    if (i < attempts - 1) await sleep(delayMs);
+  }
+  return false;
+}
+
+async function pickPreferredPort() {
+  const saved = readSavedPort();
+  if (saved) {
+    if (await waitPortFree(saved)) return { port: saved, persist: false };
+    // Busy: run on a temporary port, but keep the saved value intact so the
+    // next launch returns to the origin that owns the chat history.
+    return { port: await randomFreePort(), persist: false };
+  }
+  const legacy = legacyLogPort();
+  if (legacy) {
+    if (await waitPortFree(legacy)) return { port: legacy, persist: true };
+    // Legacy port busy: do NOT persist the temporary fallback, otherwise the
+    // legacy origin (which holds the old chats) could never be reclaimed.
+    return { port: await randomFreePort(), persist: false };
+  }
+  if (await waitPortFree(DEFAULT_PORT, 2, 150)) return { port: DEFAULT_PORT, persist: true };
+  return { port: await randomFreePort(), persist: true };
 }
 
 function noteOutput(chunk) {
@@ -257,8 +354,11 @@ async function recoverBackend(firstDetail) {
       await sleep(RUNTIME_RESTART_DELAY_MS);
       if (quitting) return;
       let port = 0;
+      let persistPort = false;
       try {
-        port = await randomFreePort();
+        const picked = await pickPreferredPort();
+        port = picked.port;
+        persistPort = picked.persist;
       } catch (err) {
         detail = `failed to reserve loopback port: ${err}`;
         log(detail);
@@ -279,6 +379,7 @@ async function recoverBackend(firstDetail) {
       const ok = await waitForHealth(port, 30000, child);
       if (quitting) return;
       if (ok && !startupFailed && child.exitCode === null) {
+        if (persistPort) savePort(port);
         backendUrl = `http://127.0.0.1:${port}`;
         backendStartedAt = Date.now();
         log(`backend recovered at ${backendUrl}`);
@@ -565,8 +666,11 @@ async function boot() {
     backendTail = "";
     startupFailed = false;
     let port;
+    let persistPort = false;
     try {
-      port = await randomFreePort();
+      const picked = await pickPreferredPort();
+      port = picked.port;
+      persistPort = picked.persist;
     } catch (err) {
       lastDetail = `failed to reserve loopback port: ${err}`;
       log(`startup attempt ${attempt}/${STARTUP_ATTEMPTS} failed: ${lastDetail}`);
@@ -587,6 +691,7 @@ async function boot() {
     log(`startup attempt ${attempt}/${STARTUP_ATTEMPTS} port=${port}`);
     const ready = await waitForHealth(port, 45000, child);
     if (ready && !startupFailed && child.exitCode === null) {
+      if (persistPort) savePort(port);
       backendUrl = `http://127.0.0.1:${port}`;
       backendReady = true;
       backendStartedAt = Date.now();
