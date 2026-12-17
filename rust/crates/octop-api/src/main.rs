@@ -135,12 +135,6 @@ async fn run() -> Result<(), String> {
     let cfg = config::load_config(&config_path)?;
     let db_path = resolve_db_path(&cfg, &root, args.db.as_deref())?;
     let db = Database::open_sqlite(&db_path)?;
-    let mut state = AppState::with_root(db, cfg.clone(), root.clone())?;
-    if let Some(dir) = resolve_dashboard_dir(args.dashboard_dir.as_deref()) {
-        state = state.with_dashboard_dir(dir);
-    }
-    let state = Arc::new(state);
-    octop_api::routes_personal::spawn_task_scheduler(state.clone());
     let (env_host, env_port) = config::env_bind_overrides();
     let host = args
         .host
@@ -151,6 +145,14 @@ async fn run() -> Result<(), String> {
         .parse()
         .map_err(|e| format!("invalid bind address {host}:{port}: {e}"))?;
     octop_api::validate_bind_addr(addr, args.allow_lan)?;
+
+    let mut state = AppState::with_root(db, cfg.clone(), root.clone())?
+        .with_lan_exposed(!addr.ip().is_loopback());
+    if let Some(dir) = resolve_dashboard_dir(args.dashboard_dir.as_deref()) {
+        state = state.with_dashboard_dir(dir);
+    }
+    let state = Arc::new(state);
+    octop_api::routes_personal::spawn_task_scheduler(state.clone());
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("cannot bind {addr}: {e}"))?;

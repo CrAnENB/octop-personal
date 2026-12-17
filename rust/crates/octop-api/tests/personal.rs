@@ -608,6 +608,16 @@ fn tool_injection_app(root: &PathBuf) -> Router {
     router(state)
 }
 
+fn lan_exposed_app(root: &PathBuf) -> Router {
+    let db = Database::open_in_memory().expect("memory db");
+    let state = Arc::new(
+        AppState::with_root(db, OctopConfig::default(), root.clone())
+            .expect("state")
+            .with_lan_exposed(true),
+    );
+    router(state)
+}
+
 #[tokio::test]
 async fn chat_injects_a_class_tools_by_default() {
     let _home = home_lock();
@@ -2172,6 +2182,48 @@ async fn provider_base_url_rejects_dangerous_schemes_on_all_entries() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "preview accepted dangerous scheme: {body}");
     assert_eq!(body["error"]["code"], "BASE_URL_INVALID_SCHEME", "{body}");
+
+    std::env::remove_var("OCTOP_HOME");
+}
+
+#[tokio::test]
+async fn credential_endpoints_blocked_when_lan_exposed() {
+    let _home = home_lock();
+    let root = temp_root("lan-credentials");
+    std::env::set_var("OCTOP_HOME", &root);
+
+    // loopback (default): credential endpoints are NOT blocked by the LAN guard.
+    // 401 = ACCOUNT_REQUIRED (no account selected), which is fine; what matters
+    // is that it is not the 403 LAN_CREDENTIAL_ACCESS_DENIED guard.
+    let local = tool_injection_app(&root);
+    let (st, body) = send(&local, req("GET", "/api/personal/accounts/export", None)).await;
+    assert_ne!(st, StatusCode::FORBIDDEN, "loopback export must not hit LAN guard: {body}");
+
+    // LAN exposed: export + import + provider writes must be blocked
+    let lan = lan_exposed_app(&root);
+    let (st, body) = send(&lan, req("GET", "/api/personal/accounts/export", None)).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "LAN export must be blocked: {body}");
+    assert_eq!(body["error"]["code"], "LAN_CREDENTIAL_ACCESS_DENIED", "{body}");
+
+    let (st, body) = send(
+        &lan,
+        req("POST", "/api/personal/accounts/import", Some(json!({"file_text": "[]"}))),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "LAN import must be blocked: {body}");
+    assert_eq!(body["error"]["code"], "LAN_CREDENTIAL_ACCESS_DENIED", "{body}");
+
+    let (st, body) = send(
+        &lan,
+        req("POST", "/api/personal/providers", Some(json!({"name": "x", "base_url": "https://x"}))),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "LAN provider create must be blocked: {body}");
+    assert_eq!(body["error"]["code"], "LAN_CREDENTIAL_ACCESS_DENIED", "{body}");
+
+    // non-credential reads stay available on LAN (status/health)
+    let (st, _) = send(&lan, req("GET", "/api/personal/status", None)).await;
+    assert_eq!(st, StatusCode::OK, "LAN status should still work");
 
     std::env::remove_var("OCTOP_HOME");
 }

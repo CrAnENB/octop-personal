@@ -51,6 +51,22 @@ fn bad(code: &str, message: impl Into<String>) -> ApiError {
     fail(400, code, message)
 }
 
+/// Credential-bearing endpoints (account export/import, provider writes) are
+/// refused when the sidecar is bound to a non-loopback address. The personal
+/// API has no authentication of its own; on LAN these endpoints would hand out
+/// or accept full account tokens to/from anyone on the segment.
+fn reject_if_lan_exposed(state: &AppState) -> Result<()> {
+    if state.lan_exposed {
+        Err(fail(
+            403,
+            "LAN_CREDENTIAL_ACCESS_DENIED",
+            "credential endpoints are disabled when the sidecar is exposed to a network",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn spawn_err(e: impl std::fmt::Display) -> ApiError {
     let text = e.to_string();
     match wb::quota_fault(&text) {
@@ -287,7 +303,10 @@ pub async fn accounts() -> Result<Json<Value>> {
 
 /// Export all local WorkBuddy accounts as a backup file (tokens included).
 /// Guests cannot export: the file contains another account's credentials.
-pub async fn export_accounts_file() -> Result<Json<Value>> {
+pub async fn export_accounts_file(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>> {
+    reject_if_lan_exposed(&state)?;
     let _ = require_account()?;
     let accounts = blocking(|| wb::export_account_file())
         .await?
@@ -297,7 +316,11 @@ pub async fn export_accounts_file() -> Result<Json<Value>> {
 
 /// Import accounts from a backup file and merge them into the local store.
 /// Guests cannot import: imported accounts must be selected via a real login.
-pub async fn import_accounts_file(Json(body): Json<Value>) -> Result<Json<Value>> {
+pub async fn import_accounts_file(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    reject_if_lan_exposed(&state)?;
     let _ = require_account()?;
     let file_text = body
         .get("file_text")
@@ -671,6 +694,7 @@ pub async fn create_provider(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
+    reject_if_lan_exposed(&state)?;
     let name = str_field(&body, "name")
         .ok_or_else(|| bad("NAME_REQUIRED", "name is required"))?;
     if store::get_by_name(&state.db, &name)
@@ -717,6 +741,7 @@ pub async fn patch_provider(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
+    reject_if_lan_exposed(&state)?;
     let pid = parse_id(&id)?;
     let existing = store::get(&state.db, pid)
         .map_err(|e| fail(500, "INTERNAL_ERROR", e.to_string()))?

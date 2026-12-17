@@ -17,6 +17,10 @@ pub struct AppState {
     pub started_at: i64,
     /// Whether the local database is bound.
     pub db_bound: bool,
+    /// True when the sidecar is bound to a non-loopback address (only possible
+    /// via the explicit --allow-lan opt-in). Credential-bearing endpoints
+    /// (account export/import, provider writes) are refused in this mode.
+    pub lan_exposed: bool,
 }
 
 fn default_root() -> PathBuf {
@@ -47,7 +51,14 @@ impl AppState {
             dashboard_dir: None,
             started_at: now_secs(),
             db_bound: true,
+            lan_exposed: false,
         })
+    }
+
+    /// Mark the sidecar as network-exposed (non-loopback bind).
+    pub fn with_lan_exposed(mut self, exposed: bool) -> Self {
+        self.lan_exposed = exposed;
+        self
     }
 
     /// Point the SPA handler at an explicit dashboard directory.
