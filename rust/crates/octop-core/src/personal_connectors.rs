@@ -1282,7 +1282,7 @@ pub fn test_custom(id: &str) -> ConnResult<Value> {
         "params": {
             "protocolVersion": "2025-03-26",
             "capabilities": {},
-            "clientInfo": {"name": "Octop Personal", "version": "1.19.0"},
+            "clientInfo": {"name": "Octop Personal", "version": "1.20.0"},
         }
     });
     let agent = no_redirect_agent();

@@ -5,7 +5,7 @@
 ; and is kept across upgrades/uninstalls.
 
 #define AppName "Octop Desktop"
-#define AppVersion "1.19.0"
+#define AppVersion "1.20.0"
 #define AppPublisher "octop contributors"
 #define AppExeName "Octop.exe"
 #define LauncherName "start-octop.cmd"

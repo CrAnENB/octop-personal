@@ -92,6 +92,9 @@ pub fn execute(name: &str, args: &Value, ctx: &ToolContext<'_>) -> Value {
         "glob" => fs_glob(&args, ctx.agent_id),
         "grep" => fs_grep(&args, ctx.agent_id),
         "delete" => workspace::delete(ctx.agent_id, str_arg(&args, "path")),
+        "shell" => tool_shell(&args, ctx),
+        "office_read" => tool_office_read(&args, ctx),
+        "office_write" => tool_office_write(&args, ctx),
         // ── misc / web / knowledge ───────────────────────────────────
         "current_time" => tool_current_time(&args),
         "web_fetch" => tool_web_fetch(&args),
@@ -129,6 +132,209 @@ pub fn execute(name: &str, args: &Value, ctx: &ToolContext<'_>) -> Value {
         }),
         other => err("TOOL_UNKNOWN", format!("未知工具：{other}")),
     }
+}
+
+// ───────────────────────────── office documents ─────────────────────────────
+
+/// Read a workspace office document's text. Uses [`workspace::read_bytes`] so
+/// binary OOXML parts bypass the 5 MB text cap; the format is inferred from
+/// the file extension.
+fn tool_office_read(args: &Value, ctx: &ToolContext<'_>) -> Value {
+    let path = str_arg(args, "path");
+    if path.is_empty() {
+        return err("PATH_REQUIRED", "path 不能为空");
+    }
+    // Resolve inside the workspace first so the error message is specific.
+    let bytes = match workspace::read_bytes(ctx.agent_id, path) {
+        Ok(b) => b,
+        Err(e) => return json!({"ok": false, "error": e.code, "message": e.message}),
+    };
+    let sheet = str_arg(args, "sheet");
+    let slide = args.get("slide").and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
+    let result = crate::personal_office::read_document(path, &bytes, sheet, slide);
+    result
+}
+
+/// Build an office document from structured args and write it into the
+/// workspace. The destination extension selects the format.
+fn tool_office_write(args: &Value, ctx: &ToolContext<'_>) -> Value {
+    let path = str_arg(args, "path");
+    if path.is_empty() {
+        return err("PATH_REQUIRED", "path 不能为空");
+    }
+    match crate::personal_office::build_document(path, args) {
+        Ok((format, bytes)) => {
+            let written = workspace::write_bytes(ctx.agent_id, path, &bytes);
+            if written.get("ok").and_then(Value::as_bool) != Some(true) {
+                return written;
+            }
+            json!({
+                "ok": true,
+                "path": path,
+                "format": format,
+                "size": bytes.len(),
+                "message": format!("已生成 {format} 文件：{path}"),
+            })
+        }
+        Err(e) => e,
+    }
+}
+
+// ───────────────────────────── shell ─────────────────────────────
+
+/// Maximum characters returned per stdout/stderr stream (tail is kept so the
+/// most recent error / output usually survives).
+const MAX_SHELL_OUTPUT_CHARS: usize = 6000;
+
+fn shell_timeout_ceiling() -> u64 {
+    let cfg = integrations::get("guardrails");
+    cfg.pointer("/settings/max_shell_timeout_sec")
+        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok())))
+        .map(|n| n.clamp(1, 600) as u64)
+        .unwrap_or(120)
+}
+
+fn tail_chars(s: &str, max: usize) -> String {
+    let total = s.chars().count();
+    if total <= max {
+        return s.to_string();
+    }
+    let skip = total - max;
+    let mut out = String::from("…(早期输出已截断)");
+    out.extend(s.chars().skip(skip));
+    out
+}
+
+fn tool_shell(args: &Value, ctx: &ToolContext<'_>) -> Value {
+    let command = args.get("command").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    if command.is_empty() {
+        return err("COMMAND_REQUIRED", "command 不能为空");
+    }
+    let root = workspace::workspace_dir(ctx.agent_id);
+    let Some(root) = root else {
+        return err("WORKSPACE_UNAVAILABLE", "无法初始化智能体工作区");
+    };
+    let cwd_rel = str_arg(args, "cwd");
+    let cwd = if cwd_rel.is_empty() {
+        root.clone()
+    } else {
+        match workspace::dir_in_workspace(ctx.agent_id, cwd_rel) {
+            Some(p) => p,
+            None => return err("CWD_INVALID", format!("工作目录不存在或超出工作区：{cwd_rel}")),
+        }
+    };
+
+    // Guardrails: denylist / policy are enforced by the route layer before the
+    // kernel is reached, but the kernel re-checks the persisted guardrails so a
+    // direct caller can never bypass the denylist.
+    let decision = crate::personal_ops::check_tool("shell", command);
+    match decision.get("decision").and_then(Value::as_str) {
+        Some("denied") => {
+            return json!({
+                "ok": false,
+                "error": "TOOL_DENIED",
+                "message": decision.get("message").and_then(Value::as_str).unwrap_or("命令命中本机拒绝清单，已拦截。"),
+                "decision": decision,
+            });
+        }
+        _ => {}
+    }
+
+    let ceiling = shell_timeout_ceiling();
+    let requested = int_arg(args, "timeout_sec", ceiling as i64);
+    let timeout_sec = requested.clamp(1, ceiling as i64) as u64;
+
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(command);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(command);
+        c
+    };
+    cmd.current_dir(&cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // No console window flash when the sidecar spawns cmd on Windows.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+
+    let started = std::time::Instant::now();
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return err("SHELL_SPAWN_FAILED", format!("无法启动命令解释器：{e}")),
+    };
+
+    // Drain both pipes on helper threads so a chatty child can never deadlock on
+    // a full pipe buffer while we wait for it to exit.
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = stdout_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = stderr_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Duration::from_secs(timeout_sec);
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if started.elapsed() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return err("SHELL_WAIT_FAILED", format!("等待命令结束失败：{e}"));
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    let out_text = String::from_utf8_lossy(&stdout).to_string();
+    let err_text = String::from_utf8_lossy(&stderr).to_string();
+    let exit_code = status.as_ref().and_then(|s| s.code()).unwrap_or(-1);
+    let ok = !timed_out && status.as_ref().map(|s| s.success()).unwrap_or(false);
+
+    json!({
+        "ok": ok,
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "timeout_sec": timeout_sec,
+        "cwd": cwd_rel,
+        "command": command,
+        "stdout": tail_chars(&out_text, MAX_SHELL_OUTPUT_CHARS),
+        "stderr": tail_chars(&err_text, MAX_SHELL_OUTPUT_CHARS),
+        "truncated": out_text.chars().count() > MAX_SHELL_OUTPUT_CHARS || err_text.chars().count() > MAX_SHELL_OUTPUT_CHARS,
+        "message": if timed_out {
+            format!("命令执行超过 {timeout_sec} 秒，已终止。")
+        } else if exit_code != 0 {
+            format!("命令退出码：{exit_code}")
+        } else {
+            "命令执行完成。".to_string()
+        },
+    })
 }
 
 // ───────────────────────────── filesystem ─────────────────────────────
@@ -1786,6 +1992,132 @@ mod tests {
         let r = execute("browser_use", &json!({"action": "screenshot", "url": "https://example.com", "window_size": "1,2 --x"}), &c);
         assert_eq!(r["ok"], false);
         assert_eq!(r["error"], "WINDOW_SIZE_INVALID", "{r}");
+    }
+
+    #[test]
+    fn shell_runs_in_workspace_and_reports_exit_code() {
+        with_home("shell", || {
+            let todos = Mutex::new(Vec::new());
+            let c = ctx(&todos);
+            let cmd = if cfg!(windows) { "echo hello-shell" } else { "echo hello-shell" };
+            let r = execute("shell", &json!({"command": cmd}), &c);
+            assert_eq!(r["ok"], true, "{r}");
+            assert_eq!(r["exit_code"], 0);
+            assert!(r["stdout"].as_str().unwrap().contains("hello-shell"), "{r}");
+            assert_eq!(r["timed_out"], false);
+
+            // Non-zero exit must be reported honestly (ok=false + exit_code).
+            let bad = execute("shell", &json!({"command": "exit 7"}), &c);
+            assert_eq!(bad["ok"], false, "{bad}");
+            assert_eq!(bad["exit_code"], 7, "{bad}");
+
+            // The working directory defaults to the workspace root: writing a
+            // relative file lands inside <OCTOP_HOME>/workspace/default.
+            let w = if cfg!(windows) {
+                "echo relative > shell-out.txt"
+            } else {
+                "echo relative > shell-out.txt"
+            };
+            let r = execute("shell", &json!({"command": w}), &c);
+            assert_eq!(r["ok"], true, "{r}");
+            let read = execute("read_file", &json!({"path": "shell-out.txt"}), &c);
+            assert_eq!(read["ok"], true, "{read}");
+            assert!(read["content"].as_str().unwrap().contains("relative"), "{read}");
+        });
+    }
+
+    #[test]
+    fn shell_rejects_bad_cwd_and_empty_command() {
+        with_home("shell-args", || {
+            let todos = Mutex::new(Vec::new());
+            let c = ctx(&todos);
+            let e = execute("shell", &json!({"command": " "}), &c);
+            assert_eq!(e["error"], "COMMAND_REQUIRED", "{e}");
+            let e = execute("shell", &json!({"command": "echo hi", "cwd": "../outside"}), &c);
+            assert_eq!(e["ok"], false, "{e}");
+            assert_eq!(e["error"], "CWD_INVALID", "{e}");
+            let e = execute("shell", &json!({"command": "echo hi", "cwd": "nope"}), &c);
+            assert_eq!(e["error"], "CWD_INVALID", "{e}");
+        });
+    }
+
+    #[test]
+    fn shell_enforces_guardrails_denylist_and_timeout() {
+        with_home("shell-guard", || {
+            let todos = Mutex::new(Vec::new());
+            let c = ctx(&todos);
+            // Denylist entry from default guardrails ("rm -rf /").
+            let denied = execute("shell", &json!({"command": "rm -rf /"}), &c);
+            assert_eq!(denied["ok"], false, "{denied}");
+            assert_eq!(denied["error"], "TOOL_DENIED", "{denied}");
+
+            // Timeout: request the minimum, then force a sleep past it.
+            let slow = if cfg!(windows) {
+                "ping -n 6 127.0.0.1 > nul"
+            } else {
+                "sleep 5"
+            };
+            let r = execute("shell", &json!({"command": slow, "timeout_sec": 1}), &c);
+            assert_eq!(r["ok"], false, "{r}");
+            assert_eq!(r["timed_out"], true, "{r}");
+            assert_eq!(r["timeout_sec"], 1, "{r}");
+        });
+    }
+
+    #[test]
+    fn office_tools_roundtrip_in_workspace() {
+        with_home("office", || {
+            let todos = Mutex::new(Vec::new());
+            let c = ctx(&todos);
+
+            let w = execute("office_write", &json!({
+                "path": "docs/report.docx",
+                "title": "季度报告",
+                "paragraphs": ["第一段内容", "第二段"]
+            }), &c);
+            assert_eq!(w["ok"], true, "{w}");
+            assert_eq!(w["format"], "docx");
+            let r = execute("office_read", &json!({"path": "docs/report.docx"}), &c);
+            assert_eq!(r["ok"], true, "{r}");
+            assert_eq!(r["format"], "docx");
+            assert_eq!(r["paragraphs"][0], "季度报告");
+            assert_eq!(r["paragraphs"][1], "第一段内容");
+
+            let w = execute("office_write", &json!({
+                "path": "data/book.xlsx",
+                "sheets": [{"name": "销售", "rows": [["月份", "销量"], ["一月", 120], ["二月", 98.5]]}]
+            }), &c);
+            assert_eq!(w["ok"], true, "{w}");
+            let r = execute("office_read", &json!({"path": "data/book.xlsx", "sheet": "销售"}), &c);
+            assert_eq!(r["ok"], true, "{r}");
+            assert_eq!(r["sheets"][0]["rows"][1][0], "一月");
+            assert_eq!(r["sheets"][0]["rows"][1][1], "120");
+
+            let w = execute("office_write", &json!({
+                "path": "slides/deck.pptx",
+                "slides": [
+                    {"title": "项目进展", "bullets": ["里程碑一", "里程碑二"]},
+                    {"title": "下一步", "bullets": ["上线"]}
+                ]
+            }), &c);
+            assert_eq!(w["ok"], true, "{w}");
+            let r = execute("office_read", &json!({"path": "slides/deck.pptx", "slide": 2}), &c);
+            assert_eq!(r["ok"], true, "{r}");
+            assert_eq!(r["slides"].as_array().unwrap().len(), 1);
+            assert_eq!(r["slides"][0]["texts"], json!(["下一步", "上线"]));
+
+            // Escapes are rejected by the workspace guard.
+            let e = execute("office_read", &json!({"path": "../secret.docx"}), &c);
+            assert_eq!(e["ok"], false, "{e}");
+            let e = execute("office_write", &json!({"path": "../evil.docx", "title": "x"}), &c);
+            assert_eq!(e["ok"], false, "{e}");
+
+            // Missing content / unsupported format.
+            let e = execute("office_write", &json!({"path": "x.docx"}), &c);
+            assert_eq!(e["error"], "OFFICE_CONTENT_REQUIRED", "{e}");
+            let e = execute("office_write", &json!({"path": "x.pdf", "title": "x"}), &c);
+            assert_eq!(e["error"], "OFFICE_FORMAT_UNSUPPORTED", "{e}");
+        });
     }
 
     #[test]

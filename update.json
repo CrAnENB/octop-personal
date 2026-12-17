@@ -1,10 +1,10 @@
 {
-  "version": "1.19.0",
-  "notes": "新增 IM 渠道接入（QQ/微信/企业微信/飞书/钉钉官方 Bot，纯 Rust 常驻引擎）；修复第二轮安全审查发现的 CORS/CSRF、密钥明文回显、SSRF 等问题；设置精简与主题黑白收口。",
-  "released_at": "2026-12-16",
+  "version": "1.20.0",
+  "notes": "内置工具新增 shell（工作区命令执行，默认需审批 + 拒绝清单 + 超时护栏）与 office_read / office_write（docx/xlsx/pptx 文本提取与生成，无需 Office 或 Python）；审批与拒绝清单改为按真实命令文本判定；含 1.19.0 之后的安全修复。",
+  "released_at": "2026-12-17",
   "channel": "stable",
-  "name": "OctopDesktop-Personal-Setup-1.19.0-win64.exe",
-  "size": 140060571,
-  "sha256": "17cee24bd26f3fa78170f2263d01d4ad62a5298f711cab0d2f595f1eedaca3f0",
-  "url": "https://github.com/CrAnENB/octop-personal/releases/download/v1.19.0/OctopDesktop-Personal-Setup-1.19.0-win64.exe"
+  "name": "OctopDesktop-Personal-Setup-1.20.0-win64.exe",
+  "size": 140832809,
+  "sha256": "281a4c25a2e09f1c982c52f281c7d9281529159cf5f68ad6b14a6283f73826d9",
+  "url": "https://github.com/CrAnENB/octop-personal/releases/download/v1.20.0/OctopDesktop-Personal-Setup-1.20.0-win64.exe"
 }

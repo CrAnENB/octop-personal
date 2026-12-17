@@ -545,8 +545,8 @@ async fn preview_provider_models_does_not_persist() {
 #[test]
 fn tool_catalog_shape_and_a_b_split() {
     use octop_core::personal_tool_catalog as cat;
-    assert_eq!(cat::catalog().len(), 47);
-    assert_eq!(cat::available_tools().len(), 29);
+    assert_eq!(cat::catalog().len(), 50);
+    assert_eq!(cat::available_tools().len(), 32);
     assert_eq!(cat::unavailable_tool_names().len(), 18);
     assert_eq!(
         cat::critical_tools(),
@@ -562,6 +562,7 @@ fn tool_catalog_shape_and_a_b_split() {
         "cronjob_delete", "cronjob_run_now",
         "mobile_screenshot", "mobile_tap", "mobile_swipe", "mobile_launch_app",
         "mobile_ui_dump", "mobile_handoff_to_user",
+        "shell", "office_read", "office_write",
     ] {
         assert!(a_names.contains(&n), "missing A-class tool {n}");
     }
@@ -571,7 +572,7 @@ fn tool_catalog_shape_and_a_b_split() {
         assert!(t.input_schema.get("required").is_some(), "{}", t.name);
     }
     let wire = cat::openai_tools(&cat::available_tools());
-    assert_eq!(wire.as_array().unwrap().len(), 29);
+    assert_eq!(wire.as_array().unwrap().len(), 32);
     assert_eq!(wire[0]["type"], "function");
     assert_eq!(
         wire[0]["function"]["name"],
@@ -649,7 +650,7 @@ async fn chat_injects_a_class_tools_by_default() {
         .find(|v| v.get("messages").is_some())
         .expect("captured chat body");
     let tools = forwarded.get("tools").and_then(Value::as_array).expect("tools present");
-    assert_eq!(tools.len(), 29);
+    assert_eq!(tools.len(), 32);
     assert_eq!(tools[0]["type"], "function");
     let names: Vec<&str> = tools
         .iter()
@@ -779,7 +780,7 @@ async fn disabled_builtin_filters_a_class_tools() {
         .iter()
         .map(|t| t["function"]["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools.len(), 28, "{names:?}");
+    assert_eq!(tools.len(), 31, "{names:?}");
     assert!(!names.contains(&"web_fetch"), "disabled tool must be filtered: {names:?}");
     assert!(names.contains(&"ls"), "critical tool must survive: {names:?}");
 }
@@ -791,7 +792,7 @@ async fn tools_catalog_endpoint_matches_frontend_contract() {
     let (st, body) = send(&app, req("GET", "/api/personal/tools/catalog", None)).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     let tools = body["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 47);
+    assert_eq!(tools.len(), 50);
     // Frontend contract: name/category/description/available/critical.
     for t in tools {
         assert!(t["name"].is_string(), "{t}");
@@ -806,7 +807,7 @@ async fn tools_catalog_endpoint_matches_frontend_contract() {
         .filter(|t| t["critical"] == true)
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(available, 29, "A-class count");
+    assert_eq!(available, 32, "A-class count");
     assert_eq!(critical.len(), 6, "critical count");
     assert!(critical.contains(&"ls") && critical.contains(&"task"));
 }
@@ -1374,6 +1375,108 @@ async fn delete_tool_requires_approval_under_default_level() {
         content
     };
     assert!(gated_again.contains("APPROVAL_REQUIRED"), "consumed approval must not be reused: {gated_again}");
+}
+
+#[tokio::test]
+async fn shell_tool_gates_on_real_command_text_and_blocks_denylist() {
+    let _home = home_lock();
+    let root = temp_root("shell-approval");
+    std::env::set_var("OCTOP_HOME", &root);
+    let app = tool_injection_app(&root);
+    let (base, captured, _mock) = mock_tool_call_server(
+        false,
+        "shell",
+        r#"{"command":"echo approval-probe","cwd":""}"#,
+    );
+    register_mock_provider(&app, &base).await;
+
+    // Default guardrails list "shell" in require_approval, and the approval key
+    // is the real command text (not the whole JSON argument blob).
+    let decision = octop_core::personal_ops::check_tool("shell", "echo approval-probe");
+    assert_eq!(
+        decision["decision"], "require_approval",
+        "shell must need approval under default guardrails: {decision}"
+    );
+    let denied = octop_core::personal_ops::check_tool("shell", "rm -rf / --no-preserve-root");
+    assert_eq!(denied["decision"], "denied", "denylist must match real command: {denied}");
+
+    let chat_body = json!({
+        "model": "mock/mock-model",
+        "messages": [{"role": "user", "content": "运行 echo approval-probe"}],
+    });
+
+    // Round 1: gated, nothing executed, pending approval keyed by the command text.
+    let (st, resp) = send(&app, req("POST", "/api/personal/chat", Some(chat_body.clone()))).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    {
+        let caps = captured.lock().unwrap();
+        assert_eq!(caps.len(), 2, "tool round still completes: {resp}");
+        let content = caps[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("role:tool message")["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(content.contains("APPROVAL_REQUIRED"), "must not execute without approval: {content}");
+    }
+    let approvals = octop_core::personal_ops::list_approvals();
+    let pending = approvals["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["status"] == "pending" && a["tool"] == "shell")
+        .expect("pending shell approval must be persisted")
+        .clone();
+    assert_eq!(pending["command"], "echo approval-probe", "approval key is the command text: {pending}");
+    assert!(pending["summary"].as_str().unwrap().contains("echo approval-probe"), "{pending}");
+    let approval_id = pending["id"].as_str().unwrap().to_string();
+
+    // User approves it in the approval panel.
+    let (st, decided) = send(
+        &app,
+        req(
+            "POST",
+            &format!("/api/personal/ops/approvals/{approval_id}/decide"),
+            Some(json!({"approve": true, "reason": "允许执行探针命令"})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{decided}");
+    assert_eq!(decided["status"], "approved", "{decided}");
+
+    // Round 2: the same command passes the gate, actually runs, and the
+    // approval is consumed (single-use).
+    captured.lock().unwrap().clear();
+    let (st, resp) = send(&app, req("POST", "/api/personal/chat", Some(chat_body))).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    {
+        let caps = captured.lock().unwrap();
+        let content = caps.last().unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .last()
+            .expect("role:tool message")["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!content.contains("APPROVAL_REQUIRED"), "approved call must not be gated again: {content}");
+        assert!(content.contains("approval-probe"), "approved shell call should run: {content}");
+        assert!(content.contains("\"exit_code\":0"), "exit code reported: {content}");
+    }
+    let after = octop_core::personal_ops::list_approvals();
+    let used = after["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == approval_id.as_str())
+        .expect("record kept in history")
+        .clone();
+    assert_eq!(used["status"], "consumed", "approval must be single-use: {used}");
 }
 
 #[tokio::test]

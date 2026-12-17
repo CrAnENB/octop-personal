@@ -1247,7 +1247,36 @@ fn execute_tool_call(
             "message": format!("工具 {name} 未启用或不存在，已拒绝执行。"),
         });
     }
-    let decision = ops::check_tool(name, args_str);
+    let args: Value = if args_str.trim().is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_str::<Value>(args_str) {
+            Ok(v) if v.is_object() => v,
+            Ok(_) => json!({}),
+            Err(e) => {
+                return json!({
+                    "ok": false,
+                    "error": "TOOL_ARGS_INVALID",
+                    "message": format!("工具参数不是有效 JSON：{e}"),
+                });
+            }
+        }
+    };
+
+    // The guardrails (denylist + approval key) always judge the *action*, not
+    // the raw JSON blob. For `shell` that is the command text itself, so the
+    // user approves "dir" rather than the whole argument object and the
+    // denylist (`rm -rf /`, `del /f /s /q`, …) actually matches commands.
+    let command_text = if name == "shell" {
+        args.get("command")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| args_str.to_string())
+    } else {
+        args_str.to_string()
+    };
+
+    let decision = ops::check_tool(name, &command_text);
     match decision.get("decision").and_then(Value::as_str) {
         Some("denied") => {
             return json!({
@@ -1265,9 +1294,13 @@ fn execute_tool_call(
             // `consumed` in the same critical section, so a parallel retry (or
             // a crashed run) cannot reuse one consent twice, and a later
             // `denied` decision supersedes an older approval.
-            if !ops::consume_approval(name, args_str) {
-                let summary = format!("模型请求调用工具 {name}");
-                let approval = ops::request_approval(name, args_str, &summary)
+            if !ops::consume_approval(name, &command_text) {
+                let summary = if name == "shell" {
+                    format!("模型请求执行命令：{}", truncate_text(&command_text, 200))
+                } else {
+                    format!("模型请求调用工具 {name}")
+                };
+                let approval = ops::request_approval(name, &command_text, &summary)
                     .unwrap_or_else(|e| json!({"ok": false, "error": e.code, "message": e.message}));
                 let approval_id = approval
                     .pointer("/request/id")
@@ -1286,22 +1319,6 @@ fn execute_tool_call(
         }
         _ => {}
     }
-
-    let args: Value = if args_str.trim().is_empty() {
-        json!({})
-    } else {
-        match serde_json::from_str::<Value>(args_str) {
-            Ok(v) if v.is_object() => v,
-            Ok(_) => json!({}),
-            Err(e) => {
-                return json!({
-                    "ok": false,
-                    "error": "TOOL_ARGS_INVALID",
-                    "message": format!("工具参数不是有效 JSON：{e}"),
-                });
-            }
-        }
-    };
 
     match name {
         "task" => {

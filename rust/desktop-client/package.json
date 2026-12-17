@@ -1,7 +1,7 @@
 {
   "name": "octop-desktop",
   "productName": "Octop",
-  "version": "1.19.0",
+  "version": "1.20.0",
   "private": true,
   "description": "Octop personal desktop client (Rust sidecar)",
   "author": "octop contributors",

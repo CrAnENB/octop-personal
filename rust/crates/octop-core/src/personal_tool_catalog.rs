@@ -1,11 +1,11 @@
 //! Built-in agent tool catalog for the personal edition (Rust port).
 //!
 //! Mirrors upstream `src/octop/infra/agents/settings/tool_catalog.py`:
-//! [`BUILTIN_TOOL_CATALOG`] (47 entries, grouped by category), critical tools
+//! [`BUILTIN_TOOL_CATALOG`] (50 entries, grouped by category), critical tools
 //! that can never be disabled, and the A/B capability split used to decide
 //! what is actually sent to the model.
 //!
-//! * **A class** (`available = true`, 29 entries) has a real execution kernel
+//! * **A class** (`available = true`, 32 entries) has a real execution kernel
 //!   in the personal edition (`personal_tool_exec`). These are injected into
 //!   `body["tools"]` in OpenAI function-calling format and are executed by the
 //!   agent loop in `routes_personal`.
@@ -14,10 +14,13 @@
 //!   note is appended to the system message so the model does not attempt
 //!   to call them.
 //!
-//! The personal edition represents the upstream `execute` (shell) slot as
-//! `delete` (scoped file deletion), which is the A-class tool with a kernel
-//! and is listed in `guardrails.require_approval`. Every other name/category
-//! pair matches upstream one-for-one.
+//! Three personal-edition additions sit alongside the upstream catalog:
+//! `shell` (real command execution in the agent workspace, gated by
+//! `guardrails.require_approval`), `office_read` and `office_write` (docx /
+//! xlsx / pptx text extraction and generation). `delete` (scoped file
+//! deletion) remains the kernel that `guardrails.require_approval`
+//! `"file_delete"` matches. Every other name/category pair matches upstream
+//! one-for-one.
 
 use serde_json::{json, Value};
 
@@ -58,7 +61,8 @@ pub fn is_critical(name: &str) -> bool {
     CRITICAL.contains(&name)
 }
 
-/// The full 47-entry catalog, aligned with upstream BUILTIN_TOOL_CATALOG.
+/// The full 50-entry catalog, aligned with upstream BUILTIN_TOOL_CATALOG
+/// plus `shell`, `office_read` and `office_write`.
 pub fn catalog() -> Vec<ToolDef> {
     vec![
         // ── filesystem / orchestration ──────────────────────────────────
@@ -120,6 +124,65 @@ pub fn catalog() -> Vec<ToolDef> {
             description: "删除指定的文件或目录（受安全档位审批约束）。",
             input_schema: obj(json!({
                 "path": str_prop("要删除的文件或目录路径"),
+            }), &["path"]),
+            available: true,
+        },
+        ToolDef {
+            name: "shell", category: "filesystem",
+            description: "在智能体工作区目录内执行一条系统命令（Windows 用 cmd /C，macOS/Linux 用 sh -c），返回退出码与标准输出/错误输出。受安全档位约束：默认需用户审批，命中拒绝清单的命令会被拦截，单次超时受 guardrails.max_shell_timeout_sec 限制。",
+            input_schema: obj(json!({
+                "command": str_prop("要执行的命令文本，例如 dir 或 python -V"),
+                "cwd": str_prop("可选，工作区内的相对子目录，默认为工作区根目录"),
+                "timeout_sec": json!({"type": "integer", "description": "可选超时秒数，不超过 guardrails.max_shell_timeout_sec，默认取该配置值"}),
+            }), &["command"]),
+            available: true,
+        },
+        // ── office documents ────────────────────────────────────────────
+        ToolDef {
+            name: "office_read", category: "filesystem",
+            description: "读取工作区内的办公文档并提取文本：支持 .docx（段落文本）、.xlsx（各工作表逐行单元格）、.pptx（按页提取文本），以及 .txt/.md/.csv/.json 等纯文本文件。",
+            input_schema: obj(json!({
+                "path": str_prop("工作区内的文件路径，例如 reports/季度报告.docx"),
+                "sheet": str_prop("可选，仅读取指定名称的工作表（xlsx 有效）"),
+                "slide": json!({"type": "integer", "description": "可选，仅读取指定页码（pptx，从 1 开始）"}),
+            }), &["path"]),
+            available: true,
+        },
+        ToolDef {
+            name: "office_write", category: "filesystem",
+            description: "在工作区内生成办公文档：根据标题与段落生成 .docx；根据工作表数据生成 .xlsx；根据每页标题与要点生成 .pptx。",
+            input_schema: obj(json!({
+                "path": str_prop("要写入的文件路径（扩展名 .docx/.xlsx/.pptx 决定格式）"),
+                "title": str_prop("文档标题（docx 或 pptx 首页标题）"),
+                "paragraphs": json!({
+                    "type": "array",
+                    "description": "docx 的正文段落列表（每项一段）",
+                    "items": {"type": "string"},
+                }),
+                "sheets": json!({
+                    "type": "array",
+                    "description": "xlsx 的工作表列表：每项 {name, rows}，rows 为二维数组（行 → 单元格，字符串或数字）",
+                    "items": json!({
+                        "type": "object",
+                        "properties": {
+                            "name": str_prop("工作表名称"),
+                            "rows": json!({"type": "array", "items": json!({"type": "array"})}),
+                        },
+                        "required": ["name", "rows"],
+                    }),
+                }),
+                "slides": json!({
+                    "type": "array",
+                    "description": "pptx 的幻灯片列表：每项 {title, bullets}，bullets 为要点字符串数组",
+                    "items": json!({
+                        "type": "object",
+                        "properties": {
+                            "title": str_prop("本页标题"),
+                            "bullets": json!({"type": "array", "items": {"type": "string"}}),
+                        },
+                        "required": ["title"],
+                    }),
+                }),
             }), &["path"]),
             available: true,
         },
@@ -395,7 +458,7 @@ pub fn catalog() -> Vec<ToolDef> {
     ]
 }
 
-/// A-class tools only (29 entries): the ones with a real execution kernel.
+/// A-class tools only (32 entries): the ones with a real execution kernel.
 pub fn available_tools() -> Vec<ToolDef> {
     catalog().into_iter().filter(|t| t.available).collect()
 }
@@ -441,8 +504,8 @@ mod tests {
 
     #[test]
     fn catalog_shape() {
-        assert_eq!(catalog().len(), 47);
-        assert_eq!(available_tools().len(), 29);
+        assert_eq!(catalog().len(), 50);
+        assert_eq!(available_tools().len(), 32);
         assert_eq!(unavailable_tool_names().len(), 18);
         assert_eq!(critical_tools(), &["ls", "read_file", "glob", "grep", "write_todos", "task"]);
     }

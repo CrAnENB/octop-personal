@@ -1,4 +1,4 @@
-/* FerriOcto 个人版 1.19.0 — 经典风格 UI 与功能移植
+/* FerriOcto 个人版 1.20.0 — 经典风格 UI 与功能移植
    对话（流式 / 思考过程 / 用量 / 附件 / 重新生成 / 编辑重发）、会话管理、
    账号管理、头像区积分弹层、第三方模型、设置面板、主题切换、快捷键、
    模型图标 / 倍率 / 右键简介 / 思考强度档位 / 出厂上下文占用 / AI 润色提示词、
@@ -10,7 +10,7 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const APP_VERSION = "1.19.0";
+const APP_VERSION = "1.20.0";
 
 /* Many render functions rebuild an entire list on every refresh. When the
    generated markup is unchanged, skip the innerHTML write (and the handler

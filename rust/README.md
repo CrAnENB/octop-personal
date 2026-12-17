@@ -4,8 +4,8 @@
 用户业务层与鉴权/用户管理 HTTP API。Python 源码未改动；Rust 侧通过 `octop-core` 库、
 `octop-rs` CLI 与 `octop-api` 服务暴露能力，并用 Python 原模块做行为对照。
 
-> **当前交付：个人版桌面客户端（1.19.0）**
-> `dist/OctopDesktop-Personal-Setup-1.19.0-win64.exe`。`octop-api` 已改为仅供本机个人使用的
+> **当前交付：个人版桌面客户端（1.20.0）**
+> `dist/OctopDesktop-Personal-Setup-1.20.0-win64.exe`。`octop-api` 已改为仅供本机个人使用的
 > 回环 sidecar：无管理员登录/JWT/权限判断/管理页面；`/api/setup/*`、`/api/auth/*`、
 > `/api/admin/*`、`/api/users/*`、`/api/user-groups/*`、`/api/providers/presets` 等路由与对应
 > 源码、测试、界面元素已删除。个人版能力集中在 `/api/personal/*`：

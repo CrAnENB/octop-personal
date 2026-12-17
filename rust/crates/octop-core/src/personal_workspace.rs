@@ -12,6 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_BINARY_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_TREE_NODES: usize = 2000;
 
 #[derive(Debug, Clone)]
@@ -130,6 +131,54 @@ pub fn write_file(agent_id: &str, rel: &str, content: &str) -> Value {
         fs::write(&tmp, content).map_err(|e| err("WS_IO", 500, e.to_string()))?;
         fs::rename(&tmp, &path).map_err(|e| err("WS_IO", 500, e.to_string()))?;
         Ok(json!({"ok": true, "path": rel, "size": content.len()}))
+    })())
+}
+
+/// Absolute path of the agent workspace directory (created on demand).
+/// Used as the working directory for `shell` and by the office tools.
+pub fn workspace_dir(agent_id: &str) -> Option<PathBuf> {
+    workspace_root(agent_id).ok()
+}
+
+/// Resolve a directory inside the workspace (rejects traversal / non-dirs).
+/// Used as the working directory for `shell`.
+pub fn dir_in_workspace(agent_id: &str, rel: &str) -> Option<PathBuf> {
+    let root = workspace_root(agent_id).ok()?;
+    let path = safe_path(&root, rel).ok()?;
+    if path.is_dir() { Some(path) } else { None }
+}
+
+/// Read a file under the workspace as raw bytes, bypassing the text-only
+/// `MAX_FILE_BYTES` guard but keeping its own binary cap (50 MB).
+pub fn read_bytes(agent_id: &str, rel: &str) -> Result<Vec<u8>, WsError> {
+    let root = workspace_root(agent_id)?;
+    let path = safe_path(&root, rel)?;
+    let meta = fs::metadata(&path).map_err(|_| err("WS_NOT_FOUND", 404, "文件不存在"))?;
+    if !meta.is_file() {
+        return Err(err("WS_NOT_A_FILE", 400, "路径不是文件"));
+    }
+    if meta.len() > MAX_BINARY_BYTES {
+        return Err(err("WS_FILE_TOO_LARGE", 400, "文件超过 50MB，无法读取"));
+    }
+    fs::read(&path).map_err(|e| err("WS_IO", 500, e.to_string()))
+}
+
+/// Write raw bytes to a file under the workspace (binary-safe, 50 MB cap).
+pub fn write_bytes(agent_id: &str, rel: &str, data: &[u8]) -> Value {
+    to_result((|| -> WResult<Value> {
+        let root = workspace_root(agent_id)?;
+        let path = safe_path(&root, rel)?;
+        if data.len() as u64 > MAX_BINARY_BYTES {
+            return Err(err("WS_FILE_TOO_LARGE", 400, "文件超过 50MB"));
+        }
+        if rel.is_empty() || path == root {
+            return Err(err("WS_PATH_INVALID", 400, "缺少文件名"));
+        }
+        if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|e| err("WS_IO", 500, e.to_string()))?; }
+        let tmp = path.with_extension("__tmp");
+        fs::write(&tmp, data).map_err(|e| err("WS_IO", 500, e.to_string()))?;
+        fs::rename(&tmp, &path).map_err(|e| err("WS_IO", 500, e.to_string()))?;
+        Ok(json!({"ok": true, "path": rel, "size": data.len()}))
     })())
 }
 
