@@ -50,6 +50,7 @@ const state = {
   guest: false,
   providers: [],
   officialModels: [],
+  paidSwitches: [],
   model: "",
   sessions: [],
   sessionId: "",
@@ -2102,7 +2103,7 @@ async function sendUserMessage(text, files) {
 async function requestAssistant() {
   if (sending) return;
   const session = currentSession();
-  const model = state.model || session.model;
+  let model = state.model || session.model;
   if (!model) { toast("请先选择模型"); openModelPopover(); return; }
   if (!state.messages.some((m) => m.role === "user")) return;
   if (!state.model) { state.model = model; updateModelUI(); }
@@ -2194,10 +2195,20 @@ async function requestAssistant() {
       onToolResult: () => { pending._toolDirty = true; },
       onHitl: () => { awaitingUser = true; schedulePaint(); },
     };
-    // 额度耗尽时，官方会问"是否用积分继续"。我们复刻这个交互：把上游原文
-    // 弹给用户，确认后用同一请求体重发一次（上游按该账号的真实积分结算）。
-    // 只重试一次，避免账号积分真的不足时反复弹窗。
+    // 额度耗尽时，官方会问"是否用积分继续"。上游没有"用积分继续"的请求字段：
+    // 官方客户端是把模型从免费变体（如 hy4flash-free）切到付费变体（hy4flash）
+    // 重发——这组映射来自 /v3/config 的 ModelRateLimitCap.lines（后端放在
+    // official/models 的 paid_switches 里）。若当前模型没有付费变体，退回原请求
+    // 重发一次（上游按账号积分规则处理）；只重试一次。
     let retriedQuota = false;
+    const paidModelFor = (modelValue) => {
+      const m = /^official\/(.+)$/.exec(String(modelValue || ""));
+      if (!m) return "";
+      const id = m[1];
+      const list = state.paidSwitches || [];
+      const hit = list.find((x) => x && x.free_id === id && x.paid_id);
+      return hit ? "official/" + hit.paid_id : "";
+    };
     for (;;) {
       try {
         result = await streamAnswer(model, body, handlers, streamController.signal);
@@ -2205,13 +2216,26 @@ async function requestAssistant() {
       } catch (e) {
         if (e.name === "AbortError") throw e;
         if (e.code === "QUOTA_EXHAUSTED" && !retriedQuota) {
+          const paid = paidModelFor(model);
+          const hint = paid
+            ? `\n\n是否消耗积分使用付费版「${modelLabel(paid) || paid.split("/").pop()}」继续本次调用？积分由当前账号承担。`
+            : "\n\n是否使用当前账号的积分继续完成本次调用？积分由该账号承担。";
           const ok = await askConfirm(
-            "额度已用完",
-            (e.message || "该模型的免费额度已用完。") + "\n\n是否使用当前账号的积分继续完成本次调用？积分由该账号承担。",
-            "用积分继续"
+            "免费额度已用完",
+            (e.message || "该模型的免费额度已用完。") + hint,
+            paid ? "消耗积分继续" : "用积分继续"
           );
           if (!ok) throw e;
           retriedQuota = true;
+          if (paid) {
+            // 切到付费变体：与官方客户端点「消耗积分使用该模型」一致。
+            model = paid;
+            body.model = paid;
+            pending.model = paid;
+            state.model = paid;
+            session.model = paid;
+            updateModelUI();
+          }
           // 丢弃失败前可能已产出的零星内容，从干净状态重发。
           full = ""; thinking = "";
           pending.content = ""; pending.reasoning = "";
@@ -2232,15 +2256,27 @@ async function requestAssistant() {
             if (thinking) { pending.reasoning = thinking; paintThinking(); }
             paintBubble();
           } catch (de) {
-            // 非流式回退同样可能报额度耗尽，走同一个确认逻辑。
+            // 非流式回退同样可能报额度耗尽，走同一个确认逻辑（含付费变体切换）。
             if (de.code === "QUOTA_EXHAUSTED" && !retriedQuota) {
+              const paid = paidModelFor(model);
+              const hint = paid
+                ? `\n\n是否消耗积分使用付费版「${modelLabel(paid) || paid.split("/").pop()}」继续本次调用？积分由当前账号承担。`
+                : "\n\n是否使用当前账号的积分继续完成本次调用？积分由该账号承担。";
               const ok = await askConfirm(
-                "额度已用完",
-                (de.message || "该模型的免费额度已用完。") + "\n\n是否使用当前账号的积分继续完成本次调用？积分由该账号承担。",
-                "用积分继续"
+                "免费额度已用完",
+                (de.message || "该模型的免费额度已用完。") + hint,
+                paid ? "消耗积分继续" : "用积分继续"
               );
               if (!ok) throw de;
               retriedQuota = true;
+              if (paid) {
+                model = paid;
+                body.model = paid;
+                pending.model = paid;
+                state.model = paid;
+                session.model = paid;
+                updateModelUI();
+              }
               const d = await api("/api/personal/chat", "POST", body);
               const text = answerOf(d);
               const think = reasoningOf(d);
@@ -3022,6 +3058,7 @@ async function fetchOfficialModels() {
     const list = Array.isArray(d.models) ? d.models : [];
     if (list.length) {
       state.officialModels = list;
+      state.paidSwitches = Array.isArray(d.paid_switches) ? d.paid_switches : [];
       state.officialModelError = "";
     } else {
       // Keep the last successful list; surface why it is empty instead of

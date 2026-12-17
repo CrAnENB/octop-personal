@@ -667,6 +667,7 @@ pub fn official_models(acc: &Value) -> Result<Value, String> {
     let mut models: Vec<Value> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut source = "empty";
+    let mut paid_switches: Vec<Value> = Vec::new();
     match http_json(
         "GET",
         &format!("{endpoint}/v3/config"),
@@ -679,6 +680,12 @@ pub fn official_models(acc: &Value) -> Result<Value, String> {
                 source = src;
                 models.extend(found);
             }
+            // 「免费变体被频控 → 消耗积分继续」的官方映射：productFeaturesConfig.
+            // ModelRateLimitCap.lines[] = {freeId, paidId, allowPaidSwitch, ...}。
+            // 上游没有请求字段可表达「用积分继续」，官方客户端的做法就是把
+            // model 从 freeId 换成 paidId 重发；不带这份映射前端只能原样重发，
+            // 每次都被同一个 6004 拒掉。
+            paid_switches = extract_paid_switches(&payload);
         }
         Err(e) => errors.push(e),
     }
@@ -718,8 +725,40 @@ pub fn official_models(acc: &Value) -> Result<Value, String> {
         "endpoint": endpoint,
         "source": source,
         "models": models,
+        "paid_switches": paid_switches,
         "errors": errors,
     }))
+}
+
+/// Extract the free→paid model pairs the upstream publishes under
+/// `productFeaturesConfig.ModelRateLimitCap.lines`. Only lines that actually
+/// allow the paid switch and carry a non-empty `paidId` are returned.
+fn extract_paid_switches(payload: &Value) -> Vec<Value> {
+    let lines = payload
+        .pointer("/data/productFeaturesConfig/ModelRateLimitCap/lines")
+        .and_then(Value::as_array);
+    let Some(lines) = lines else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in lines {
+        let free = line.get("freeId").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let paid = line.get("paidId").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if free.is_empty() || paid.is_empty() || free == paid {
+            continue;
+        }
+        if line.get("allowPaidSwitch").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let mut item = Map::new();
+        item.insert("free_id".into(), json!(free));
+        item.insert("paid_id".into(), json!(paid));
+        if let Some(name) = line.get("displayName").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            item.insert("display_name".into(), json!(name));
+        }
+        out.push(Value::Object(item));
+    }
+    out
 }
 
 fn positive_u64(value: Option<&Value>) -> Option<u64> {
@@ -1506,17 +1545,35 @@ fn frame_error(frame: &Value) -> Option<String> {
 /// returns `None` and is reported as a generic upstream error (no behaviour
 /// change for ordinary failures).
 pub fn quota_fault(err: &str) -> Option<String> {
+    // 上游 5.x 对免费模型频控返回 HTTP 429 + `{"code":6004,"msg":...}`（四位
+    // 业务码，官方客户端按 6004 识别「消耗积分使用该模型」）；旧版返回 60004。
+    // 只匹配完整的数字 token，避免 "160042" 之类误命中。
     let lower = err.to_ascii_lowercase();
-    let hit = lower.contains("60004")
+    let code_hit = lower
+        .split(|c: char| !c.is_ascii_digit())
+        .any(|n| n == "6004" || n == "60004");
+    let hit = code_hit
         || lower.contains("upstream http 402")
         || lower.contains("insufficient_balance")
         || lower.contains("insufficient_credit")
+        || lower.contains("insufficient_quota")
         || lower.contains("quota_exceeded")
         || lower.contains("quota exhausted")
+        || lower.contains("usage limit")
+        || lower.contains("rate limit exceeded")
+        || lower.contains("free trial")
+        || lower.contains("trial expired")
+        || lower.contains("credits exhausted")
+        || lower.contains("out of credits")
         || err.contains("余额不足")
         || err.contains("额度已用")
+        || err.contains("额度用完")
         || err.contains("免费额度")
         || err.contains("积分不足")
+        || err.contains("积分已用完")
+        || err.contains("已用完")
+        || err.contains("超出频率限制")
+        || err.contains("token 不足")
         || err.contains("账户欠费")
         || err.contains("欠费");
     if !hit {
@@ -1524,7 +1581,29 @@ pub fn quota_fault(err: &str) -> Option<String> {
     }
     // Errors arrive as "upstream <code>: <message>"; keep only the human text.
     let message = err.split_once(": ").map(|(_, m)| m).unwrap_or(err);
-    Some(message.trim().to_string())
+    Some(human_upstream_message(message.trim()))
+}
+
+/// Upstream HTTP errors often carry a JSON envelope (`{"code":6004,"msg":"..."}`)
+/// or an SSE error frame. The prompt body should be the human wording only.
+fn human_upstream_message(raw: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(raw) {
+        for key in ["msg", "message"] {
+            if let Some(m) = v.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                return m.to_string();
+            }
+        }
+        if let Some(m) = v
+            .get("error")
+            .and_then(|e| e.get("message").or_else(|| e.get("msg")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return m.to_string();
+        }
+    }
+    raw.to_string()
 }
 
 /// One incremental piece delivered while a model answer is streaming.
@@ -1629,10 +1708,12 @@ pub fn official_chat_stream(
             }
         }
         if let Some(err) = frame_error(&frame) {
-            if events == 1 {
-                return Err(err);
-            }
-            continue;
+            // 额度耗尽等错误帧常常在若干内容帧之后才到达；此前仅在首帧
+            // (events == 1) 返回、其余 continue 吞掉，导致函数最终返回 Ok，
+            // 后端发正常 done 事件，前端依赖 SSE error / QUOTA_EXHAUSTED
+            // 的"用积分继续"弹窗永远不触发。任何错误帧都必须立即上抛。
+            // 前端重试时会清空已渲染的 full/thinking，因此直接 Err 安全。
+            return Err(err);
         }
         let (delta, think) = frame_deltas(&frame);
         if !think.is_empty() {
@@ -1991,6 +2072,85 @@ mod stream_tool_call_tests {
         assert!(quota_fault("upstream insufficient_balance: 账户余额不足").is_some());
         assert!(quota_fault("upstream 20000: 服务内部错误").is_none());
         assert!(quota_fault("upstream transport error: connection reset").is_none());
+    }
+
+    #[test]
+    fn quota_fault_covers_all_exhaustion_phrases() {
+        // 每个新增关键词都必须命中；大小写不敏感由 quota_fault 内部处理，
+        // 这里用大写 "QUOTA EXHAUSTED" 直接验证这一点。
+        let samples = [
+            "upstream 10001: insufficient_quota",
+            "upstream 10001: QUOTA EXHAUSTED",
+            "upstream 10001: you reached the usage limit",
+            "upstream 10001: rate limit exceeded",
+            "upstream 10001: your free trial has ended",
+            "upstream 10001: trial expired",
+            "upstream 10001: credits exhausted",
+            "upstream 10001: out of credits",
+            "upstream 10001: 积分已用完",
+            "upstream 10001: 今日调用次数已用完",
+            "upstream 10001: 额度用完",
+            "upstream 10001: 您的使用量已超出频率限制",
+            "upstream 10001: token 不足",
+        ];
+        for s in samples {
+            assert!(quota_fault(s).is_some(), "expected quota match: {s}");
+        }
+    }
+
+    #[test]
+    fn quota_fault_ignores_ordinary_errors() {
+        // 普通错误绝不能被误判为额度耗尽，否则会错误弹出"用积分继续"。
+        for s in [
+            "upstream 401: invalid api key",
+            "upstream 404: model not found",
+            "upstream 20000: 服务内部错误",
+            "upstream transport error: connection reset",
+            "upstream 16004: some other code",
+            "upstream 60040: retired code",
+        ] {
+            assert!(quota_fault(s).is_none(), "must not be treated as quota: {s}");
+        }
+    }
+
+    #[test]
+    fn quota_fault_recognizes_upstream_6004_and_keeps_human_text() {
+        // 实测上游免费模型频控：HTTP 429 + {"code":6004,"msg":"..."}。
+        let raw = "upstream HTTP 429: {\"code\":6004,\"msg\":\"您的使用量已超出频率限制，将在 2026-12-17 11:41:29 UTC+8 重置，您也可以切换其他模型继续使用。\",\"requestId\":\"x\",\"resetAt\":1797478889}";
+        let msg = quota_fault(raw).expect("6004 must be treated as quota exhaustion");
+        assert!(msg.contains("您的使用量已超出频率限制"), "human text kept: {msg}");
+        assert!(!msg.contains("\"code\""), "JSON envelope stripped: {msg}");
+        // 裸数字 token 6004 / SSE error frame 同样要中。
+        assert!(quota_fault("upstream code 6004: rate limited").is_some());
+        assert!(quota_fault("upstream 429: {\"code\":6004}").is_some());
+    }
+
+    #[test]
+    fn extract_paid_switches_reads_rate_limit_cap_lines() {
+        let payload = json!({
+            "data": {
+                "productFeaturesConfig": {
+                    "ModelRateLimitCap": {
+                        "lines": [
+                            {"freeId": "hy4flash-free", "paidId": "hy4flash", "displayName": "Hy4 flash", "allowPaidSwitch": true},
+                            {"freeId": "a-free", "paidId": "a-paid", "allowPaidSwitch": false},
+                            {"freeId": "same", "paidId": "same"},
+                            {"freeId": "no-paid"}
+                        ]
+                    }
+                }
+            }
+        });
+        let out = extract_paid_switches(&payload);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["free_id"], "hy4flash-free");
+        assert_eq!(out[0]["paid_id"], "hy4flash");
+        assert_eq!(out[0]["display_name"], "Hy4 flash");
+    }
+
+    #[test]
+    fn extract_paid_switches_is_empty_without_feature_config() {
+        assert!(extract_paid_switches(&json!({"data": {"models": []}})).is_empty());
     }
 }
 
