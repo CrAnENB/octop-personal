@@ -748,16 +748,34 @@ pub fn official_models(acc: &Value) -> Result<Value, String> {
 /// `url_override` (from local `security-review.json` `upstream_rules_url`)
 /// replaces the URL so a user can point at an enterprise/proxy gateway.
 pub fn official_security_rules(acc: &Value, url_override: &str) -> Result<Value, String> {
-    let url = if url_override.trim().is_empty() {
+    let custom = !url_override.trim().is_empty();
+    let url = if custom {
+        url_override.trim().to_string()
+    } else {
         format!(
             "{}{}",
             edition_of(acc).api_endpoint(),
             crate::personal_security_review::UPSTREAM_RULES_PATH
         )
-    } else {
-        url_override.trim().to_string()
     };
-    http_json("GET", &url, &config_headers(acc), None)
+    http_json("GET", &url, &security_rules_headers(acc, custom), None)
+}
+
+/// Build request headers for the rules endpoint. A custom (user-supplied) URL
+/// gets neutral headers only — never this machine's WorkBuddy credentials.
+///
+/// The caller deliberately does not require an official sign-in for a custom
+/// rules URL, so sending `Authorization` / `X-User-Id` / `X-Domain` to an
+/// arbitrary host would leak the signed-in account's token. The official
+/// gateway keeps the full header set so its endpoint can authenticate.
+fn security_rules_headers(acc: &Value, custom_url: bool) -> HashMap<String, String> {
+    if !custom_url {
+        return config_headers(acc);
+    }
+    let mut h = HashMap::new();
+    h.insert("Accept".into(), "application/json, text/plain, */*".into());
+    h.insert("User-Agent".into(), format!("WorkBuddy/{DEFAULT_CLIENT_VERSION}"));
+    h
 }
 
 /// Extract the free→paid model pairs the upstream publishes under
@@ -2435,4 +2453,39 @@ pub fn detect_ollama() -> Result<Value, String> {
         "models": models,
         "count": models.len(),
     }))
+}
+
+#[cfg(test)]
+mod security_rules_header_tests {
+    use super::*;
+
+    fn signed_in_account() -> Value {
+        json!({
+            "variant": "domestic",
+            "access_token": "secret-token-do-not-leak",
+            "uid": "user-123",
+            "domain": "corp.example.com",
+        })
+    }
+
+    #[test]
+    fn custom_rules_url_never_carries_account_credentials() {
+        let h = security_rules_headers(&signed_in_account(), true);
+        // No credential-bearing header may be sent to a user-supplied host.
+        assert!(!h.contains_key("Authorization"), "{h:?}");
+        assert!(!h.contains_key("X-User-Id"), "{h:?}");
+        assert!(!h.contains_key("X-Domain"), "{h:?}");
+        assert!(!h.values().any(|v| v.contains("secret-token-do-not-leak")), "{h:?}");
+        // Neutral request headers are still present.
+        assert!(h.contains_key("Accept"));
+        assert!(h.contains_key("User-Agent"));
+    }
+
+    #[test]
+    fn official_rules_url_keeps_full_credentials() {
+        let h = security_rules_headers(&signed_in_account(), false);
+        assert_eq!(h.get("Authorization").map(String::as_str), Some("Bearer secret-token-do-not-leak"));
+        assert_eq!(h.get("X-User-Id").map(String::as_str), Some("user-123"));
+        assert_eq!(h.get("X-Domain").map(String::as_str), Some("corp.example.com"));
+    }
 }
