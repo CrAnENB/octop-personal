@@ -624,6 +624,24 @@ fn is_auth_header_name(name: &str) -> bool {
     )
 }
 
+/// Only http(s) endpoints may be configured as a provider base URL. Other
+/// schemes (file:, gopher:, ftp:, data:, ...) must never be stored or probed:
+/// they turn a model-endpoint setting into a local-file / arbitrary-protocol
+/// primitive reachable through the loopback API. Loopback http URLs stay valid
+/// so local Ollama / LM Studio setups keep working.
+fn validate_base_url(raw: &str) -> std::result::Result<(), ApiError> {
+    let trimmed = raw.trim();
+    let scheme = trimmed.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
+    if matches!(scheme.as_deref(), Some("http") | Some("https")) {
+        Ok(())
+    } else {
+        Err(bad(
+            "BASE_URL_INVALID_SCHEME",
+            "base_url must be an http:// or https:// URL",
+        ))
+    }
+}
+
 fn headers_extra(body: &Value) -> std::result::Result<Option<String>, ApiError> {
     let Some(raw) = body.get("extra_headers") else {
         return Ok(None);
@@ -663,6 +681,9 @@ pub async fn create_provider(
     }
     let kind = str_field(&body, "kind").unwrap_or_else(|| "openai".into());
     let base_url = str_field(&body, "base_url");
+    if let Some(u) = base_url.as_deref() {
+        validate_base_url(u)?;
+    }
     let api_key = str_field(&body, "api_key");
     let note = str_field(&body, "note");
     let models = models_json(&body)?;
@@ -705,6 +726,7 @@ pub async fn patch_provider(
         upd.kind = Some(Some(v));
     }
     if let Some(v) = str_field(&body, "base_url") {
+        validate_base_url(&v)?;
         upd.base_url = Some(Some(v));
     }
     if let Some(v) = str_field(&body, "api_key") {
@@ -823,6 +845,7 @@ pub async fn fetch_models(
 pub async fn preview_provider_models(Json(body): Json<Value>) -> Result<Json<Value>> {
     let base_url = str_field(&body, "base_url")
         .ok_or_else(|| bad("BASE_URL_REQUIRED", "base_url is required"))?;
+    validate_base_url(&base_url)?;
     let api_key = body
         .get("api_key")
         .and_then(Value::as_str)

@@ -2101,3 +2101,77 @@ async fn provider_extra_headers_never_echo_secret_values() {
     assert!(!echoed.contains("super-secret-value"), "secret leaked in list response: {echoed}");
     std::env::remove_var("OCTOP_HOME");
 }
+
+#[tokio::test]
+async fn provider_base_url_rejects_dangerous_schemes_on_all_entries() {
+    let _home = home_lock();
+    let root = temp_root("provider-base-scheme");
+    std::env::set_var("OCTOP_HOME", &root);
+    let app = tool_injection_app(&root);
+
+    // create: dangerous scheme must be rejected before the row is written
+    for scheme_url in ["file:///etc/passwd", "gopher://evil/1", "data:text/plain,x", "ftp://host/x"] {
+        let (st, body) = send(
+            &app,
+            req(
+                "POST",
+                "/api/personal/providers",
+                Some(json!({
+                    "name": format!("bad-{scheme_url}"),
+                    "kind": "openai",
+                    "base_url": scheme_url,
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "create accepted {scheme_url}: {body}");
+        assert_eq!(body["error"]["code"], "BASE_URL_INVALID_SCHEME", "{body}");
+    }
+
+    // loopback http must still be accepted (local Ollama / LM Studio)
+    let (st, body) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/providers",
+            Some(json!({
+                "name": "local",
+                "kind": "openai",
+                "base_url": "http://127.0.0.1:11434/v1",
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "loopback http was blocked: {body}");
+    let pid = body["id"].as_i64().unwrap();
+
+    // patch: dangerous scheme must be rejected, stored value unchanged
+    let (st, body) = send(
+        &app,
+        req(
+            "PATCH",
+            &format!("/api/personal/providers/{pid}"),
+            Some(json!({"base_url": "file:///etc/shadow"})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "patch accepted dangerous scheme: {body}");
+    let (st, list) = send(&app, req("GET", "/api/personal/providers", None)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list["providers"][0]["base_url"], "http://127.0.0.1:11434/v1", "patch mutated base_url on rejection");
+
+    // preview: dangerous scheme must be rejected before any probe request
+    let (st, body) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/providers/preview-models",
+            Some(json!({"base_url": "file:///etc/passwd", "api_key": "sk-x"})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "preview accepted dangerous scheme: {body}");
+    assert_eq!(body["error"]["code"], "BASE_URL_INVALID_SCHEME", "{body}");
+
+    std::env::remove_var("OCTOP_HOME");
+}
