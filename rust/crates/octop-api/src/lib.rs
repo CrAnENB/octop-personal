@@ -474,6 +474,16 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/personal/prompt-enhance",
             get(routes_personal::prompt_enhance_settings).put(routes_personal::prompt_enhance_save),
         )
+        // 1.20.1: security review (upstream rules + local additional prompt).
+        .route(
+            "/api/personal/security-review",
+            get(routes_personal::security_review_config_get)
+                .put(routes_personal::security_review_config_put),
+        )
+        .route(
+            "/api/personal/security-review/run",
+            post(routes_personal::security_review_run),
+        )
         // Local-only settings kept from the control-plane slice.
         .route(
             "/api/preferences",

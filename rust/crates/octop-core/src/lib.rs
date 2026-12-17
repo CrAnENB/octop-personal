@@ -58,6 +58,7 @@ pub mod personal_ops;
 pub mod personal_memory;
 pub mod personal_prompt_enhance;
 pub mod personal_retrieval;
+pub mod personal_security_review;
 pub mod personal_skills;
 pub mod personal_slash;
 pub mod personal_subagents;

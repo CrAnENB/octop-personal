@@ -2115,6 +2115,147 @@ pub async fn assist(
     Ok(Json(json!({"ok": true, "text": text})))
 }
 
+// ───────────────────────── security review (安全审查) ─────────────────────────
+
+use octop_core::personal_security_review as security_review;
+
+fn review_err(e: security_review::ReviewError) -> ApiError {
+    fail(e.status, e.code, e.message)
+}
+
+/// Local security-review configuration entry (enabled / content / priority …).
+pub async fn security_review_config_get() -> Json<Value> {
+    Json(json!({"ok": true, "settings": security_review::config()}))
+}
+
+pub async fn security_review_config_put(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let saved = security_review::save_config(&body).map_err(review_err)?;
+    Ok(Json(json!({"ok": true, "settings": saved})))
+}
+
+/// Run one security review. The review prompt merges upstream rules pushed by
+/// the upstream server with the local additional prompt; `params` adjusts this
+/// single call (strictness / language / focus / max_findings / local_override).
+pub async fn security_review_run(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    let text = body
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if text.is_empty() {
+        return Err(bad("TEXT_REQUIRED", "text is required"));
+    }
+    if text.chars().count() > security_review::MAX_REVIEW_TEXT_CHARS {
+        return Err(bad("TEXT_TOO_LONG", "text is too long to review"));
+    }
+    let params = security_review::parse_params(body.get("params")).map_err(review_err)?;
+    let cfg = security_review::config();
+
+    // Upstream rules: use a custom URL without requiring an official sign-in;
+    // the default upstream gateway needs the selected account's headers. A
+    // missing/unusable account counts as an upstream failure and is handled by
+    // `upstream_failure_policy` (strict / cache / local_only) like any other.
+    let url_override = cfg
+        .get("upstream_rules_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let acc: std::result::Result<Value, String> = if url_override.is_empty() {
+        account_for(&body).map_err(|_| "未登录或所选 WorkBuddy 账号不可用".to_string())
+    } else {
+        Ok(wb::active_account().ok().flatten().unwrap_or_else(|| json!({})))
+    };
+    let cfg_for_fetch = cfg.clone();
+    let upstream = blocking(move || {
+        security_review::load_upstream(&cfg_for_fetch, || {
+            let acc = acc.clone()?;
+            wb::official_security_rules(&acc, &url_override)
+        })
+    })
+    .await?
+    .map_err(review_err)?;
+
+    let merged = security_review::merge_rules(&upstream.rules, &cfg, &params);
+    let prompt = security_review::system_prompt(&merged, &params);
+
+    // Model selection mirrors the prompt-assist call: a dedicated prompt-enhance
+    // model wins when configured, otherwise `model` in the request body.
+    let eff = octop_core::personal_prompt_enhance::effective(body.get("model").and_then(Value::as_str));
+    let model = eff
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad("MODEL_REQUIRED", "model is required"))?
+        .to_string();
+    let payload = json!({
+        "messages": [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": format!("请审查以下内容：\n\n---\n{text}\n---")},
+        ],
+        "max_tokens": eff.get("max_tokens").and_then(Value::as_u64).unwrap_or(2048),
+    });
+    let (provider_name, model_id) = match model.split_once('/') {
+        Some(("official", id)) | Some(("workbuddy", id)) => (None, id.to_string()),
+        Some((p, id)) => (Some(p.to_string()), id.to_string()),
+        None => (None, model.clone()),
+    };
+    let review_text = match provider_name {
+        None => {
+            let acc = account_for(&body)?;
+            let payload = payload.clone();
+            let result = blocking(move || wb::official_chat(&acc, &model_id, &payload)).await?;
+            let full = result.map_err(spawn_err)?;
+            let response = full.get("response").cloned().unwrap_or(Value::Null);
+            response
+                .pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        }
+        Some(name) => {
+            let row = store::get_by_name(&state.db, &name)
+                .map_err(|e| fail(500, "INTERNAL_ERROR", e.to_string()))?
+                .ok_or_else(|| fail(404, "PROVIDER_NOT_FOUND", format!("provider {name} not found")))?;
+            if !row.enabled {
+                return Err(bad("PROVIDER_DISABLED", format!("provider {name} is disabled")));
+            }
+            let protocol = probe::kind_to_protocol(&row.kind).to_string();
+            let out = blocking(move || probe::chat_completions(&row, &model_id, &payload)).await?;
+            if out.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Err(fail(
+                    502,
+                    "UPSTREAM_ERROR",
+                    out.get("error").and_then(Value::as_str).unwrap_or("upstream call failed").to_string(),
+                ));
+            }
+            let response = out.get("response").cloned().unwrap_or(Value::Null);
+            probe::response_text(&response, &protocol)
+        }
+    };
+    let review_text = strip_thinking_tags(&review_text);
+    if review_text.is_empty() {
+        return Err(fail(502, "EMPTY_RESULT", "模型未返回审查结果"));
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "review": review_text,
+        "params": params.to_value(),
+        "rules": {
+            "source": upstream.source,
+            "degraded": upstream.degraded,
+            "error": upstream.error,
+            "effective": merged.effective.iter().map(|r| r.to_value()).collect::<Vec<_>>(),
+            "overridden": merged.overridden.iter().map(|r| r.to_value()).collect::<Vec<_>>(),
+            "local_applied": merged.local_applied,
+        },
+    })))
+}
+
 // ───────────────────────── local memory (long-term notes) ─────────────────────────
 
 fn memory_err(err: memory::MemoryError) -> ApiError {

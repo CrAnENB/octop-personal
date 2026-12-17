@@ -742,6 +742,24 @@ pub fn official_models(acc: &Value) -> Result<Value, String> {
     }))
 }
 
+/// Fetch the security-review rules pushed by the upstream server.
+///
+/// Defaults to `<gateway>/v3/security-review/rules`; a non-empty
+/// `url_override` (from local `security-review.json` `upstream_rules_url`)
+/// replaces the URL so a user can point at an enterprise/proxy gateway.
+pub fn official_security_rules(acc: &Value, url_override: &str) -> Result<Value, String> {
+    let url = if url_override.trim().is_empty() {
+        format!(
+            "{}{}",
+            edition_of(acc).api_endpoint(),
+            crate::personal_security_review::UPSTREAM_RULES_PATH
+        )
+    } else {
+        url_override.trim().to_string()
+    };
+    http_json("GET", &url, &config_headers(acc), None)
+}
+
 /// Extract the free→paid model pairs the upstream publishes under
 /// `productFeaturesConfig.ModelRateLimitCap.lines`. Only lines that actually
 /// allow the paid switch and carry a non-empty `paidId` are returned.

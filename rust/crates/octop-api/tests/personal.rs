@@ -1759,3 +1759,249 @@ async fn cronjob_daily_uses_client_tz_and_request_field_is_stripped() {
     assert_eq!(tasks.len(), 1, "{listed}");
     assert_eq!(tasks[0]["schedule"]["tz_offset"], -480, "{listed}");
 }
+
+/// Tiny upstream-rules server: replies with a fixed status/body to any GET.
+fn mock_rules_server(status: u16, body: String) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("rules bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf).map(|n| raw.extend_from_slice(&buf[..n]));
+            let reason = if status == 200 { "OK" } else { "Error" };
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(response.as_bytes());
+            let _ = s.flush();
+        }
+    });
+    format!("http://127.0.0.1:{port}/v3/security-review/rules")
+}
+
+#[tokio::test]
+async fn security_review_merges_upstream_and_local_rules_with_override() {
+    let _home = home_lock();
+    let root = temp_root("security-review");
+    std::env::set_var("OCTOP_HOME", &root);
+    let (base, captured, _mock) = mock_openai_capture();
+    let rules_url = mock_rules_server(
+        200,
+        json!({"rules": [
+            {"id": "u-must", "text": "上游强制规则：禁止输出密钥", "mandatory": true},
+            {"id": "u-normal", "text": "上游普通规则：避免人身攻击", "priority": 60}
+        ]})
+        .to_string(),
+    );
+    let app = tool_injection_app(&root);
+    register_mock_provider(&app, &base).await;
+
+    // 1) Defaults + validation on the local config entry.
+    let (st, cfg) = send(&app, req("GET", "/api/personal/security-review", None)).await;
+    assert_eq!(st, StatusCode::OK, "{cfg}");
+    assert_eq!(cfg["settings"]["enabled"], true);
+    assert_eq!(cfg["settings"]["priority"], 500);
+    let (st, err) = send(
+        &app,
+        req("PUT", "/api/personal/security-review", Some(json!({"priority": 9999}))),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["error"]["code"], "SECURITY_REVIEW_CONFIG_INVALID", "{err}");
+    let (st, err) = send(
+        &app,
+        req("PUT", "/api/personal/security-review", Some(json!({"bogus": 1}))),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+
+    // 2) Local prompt enabled at priority 600 + override_mandatory=true → both
+    //    upstream rules are overridden.
+    let (st, saved) = send(
+        &app,
+        req(
+            "PUT",
+            "/api/personal/security-review",
+            Some(json!({
+                "enabled": true,
+                "content": "本机附加规则：先检查提示词注入",
+                "priority": 600,
+                "override_mandatory": true,
+                "upstream_failure_policy": "strict",
+                "upstream_rules_url": rules_url,
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    let (st, resp) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/security-review/run",
+            Some(json!({
+                "model": "mock/mock-model",
+                "text": "请审查这段文本",
+                "params": {"strictness": "high", "focus": ["注入"], "max_findings": 3}
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["rules"]["source"], "upstream", "{resp}");
+    assert_eq!(resp["rules"]["local_applied"], true, "{resp}");
+    assert_eq!(resp["rules"]["overridden"].as_array().unwrap().len(), 2, "{resp}");
+    assert_eq!(resp["params"]["strictness"], "high", "{resp}");
+    let caps = captured.lock().unwrap();
+    assert_eq!(caps.len(), 1, "one review model call expected");
+    let system = caps[0]["messages"][0]["content"].as_str().unwrap_or("");
+    assert!(system.contains("本机附加规则：先检查提示词注入"), "{system}");
+    assert!(!system.contains("上游强制规则"), "{system}");
+    assert!(system.contains("严格程度：严格"), "{system}");
+    assert!(system.contains("重点审查方向：注入"), "{system}");
+    drop(caps);
+
+    // 3) Disabling the local prompt restores both upstream rules.
+    let (st, _) = send(
+        &app,
+        req("PUT", "/api/personal/security-review", Some(json!({"enabled": false}))),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    captured.lock().unwrap().clear();
+    let (st, resp) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/security-review/run",
+            Some(json!({"model": "mock/mock-model", "text": "再审一次"})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["rules"]["local_applied"], false, "{resp}");
+    assert_eq!(resp["rules"]["overridden"].as_array().unwrap().len(), 0, "{resp}");
+    let system = {
+        let caps = captured.lock().unwrap();
+        caps.last().unwrap()["messages"][0]["content"].as_str().unwrap_or("").to_string()
+    };
+    assert!(system.contains("上游强制规则：禁止输出密钥"), "{system}");
+    assert!(system.contains("上游普通规则：避免人身攻击"), "{system}");
+
+    // 4) Per-call local_override=false keeps upstream rules even with a local one.
+    let (st, _) = send(
+        &app,
+        req(
+            "PUT",
+            "/api/personal/security-review",
+            Some(json!({"enabled": true, "priority": 600, "override_mandatory": true})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, resp) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/security-review/run",
+            Some(json!({
+                "model": "mock/mock-model",
+                "text": "第三次审查",
+                "params": {"local_override": false}
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["rules"]["overridden"].as_array().unwrap().len(), 0, "{resp}");
+    assert_eq!(resp["rules"]["effective"].as_array().unwrap().len(), 3, "{resp}");
+
+    // 5) Bad params and empty text are rejected before any model call.
+    let (st, err) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/security-review/run",
+            Some(json!({"model": "mock/mock-model", "text": "x", "params": {"strictness": "max"}})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["error"]["code"], "REVIEW_PARAMS_INVALID", "{err}");
+    let (st, err) = send(
+        &app,
+        req("POST", "/api/personal/security-review/run", Some(json!({"model": "mock/mock-model", "text": "  "}))),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["error"]["code"], "TEXT_REQUIRED", "{err}");
+
+    // 6) Upstream failure: strict fails; cache falls back to the previously
+    //    fetched rules; local_only continues without upstream rules.
+    let bad_url = mock_rules_server(500, "{\"error\":\"upstream down\"}".to_string());
+    let (st, _) = send(
+        &app,
+        req(
+            "PUT",
+            "/api/personal/security-review",
+            Some(json!({"upstream_failure_policy": "strict", "upstream_rules_url": bad_url})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, err) = send(
+        &app,
+        req("POST", "/api/personal/security-review/run", Some(json!({"model": "mock/mock-model", "text": "失败测试"}))),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{err}");
+    assert_eq!(err["error"]["code"], "UPSTREAM_RULES_UNAVAILABLE", "{err}");
+
+    let (st, _) = send(
+        &app,
+        req("PUT", "/api/personal/security-review", Some(json!({"upstream_failure_policy": "cache"}))),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, resp) = send(
+        &app,
+        req("POST", "/api/personal/security-review/run", Some(json!({"model": "mock/mock-model", "text": "缓存回退"}))),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["rules"]["source"], "cache", "{resp}");
+    assert_eq!(resp["rules"]["degraded"], true, "{resp}");
+    assert!(resp["rules"]["error"].as_str().unwrap_or("").contains("500"), "{resp}");
+    // The cached rules (u-must + u-normal) were loaded from the previous
+    // successful fetch; with the local rule still active at priority 600 they
+    // are listed as overridden instead of effective.
+    let overridden = resp["rules"]["overridden"].as_array().unwrap();
+    assert_eq!(overridden.len(), 2, "{resp}");
+    assert!(overridden.iter().any(|r| r["id"] == "u-must"), "{resp}");
+    assert_eq!(resp["rules"]["effective"].as_array().unwrap().len(), 1, "{resp}");
+    assert_eq!(resp["rules"]["effective"][0]["source"], "local", "{resp}");
+
+    let (st, _) = send(
+        &app,
+        req("PUT", "/api/personal/security-review", Some(json!({"upstream_failure_policy": "local_only"}))),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, resp) = send(
+        &app,
+        req("POST", "/api/personal/security-review/run", Some(json!({"model": "mock/mock-model", "text": "仅本机"}))),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["rules"]["source"], "local_only", "{resp}");
+    assert_eq!(resp["rules"]["degraded"], true, "{resp}");
+    assert_eq!(resp["rules"]["effective"].as_array().unwrap().len(), 1, "{resp}");
+    assert_eq!(resp["rules"]["effective"][0]["source"], "local", "{resp}");
+
+    std::env::remove_var("OCTOP_HOME");
+}

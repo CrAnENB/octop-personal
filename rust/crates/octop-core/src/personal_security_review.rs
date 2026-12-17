@@ -1,0 +1,887 @@
+//! Security review (安全审查) for the personal edition.
+//!
+//! A review combines two rule sources before the review prompt is sent:
+//!
+//! * **Upstream rules** pushed by the upstream server (ordinary or
+//!   `mandatory` / `enforced` / `required`), fetched on every run and cached
+//!   locally for failure fallback.
+//! * **Local additional prompt** configured on this machine: it can be
+//!   enabled/disabled, its text is user supplied, and it has an explicit
+//!   numeric `priority`.
+//!
+//! ## Merge precedence (explicit and deterministic)
+//!
+//! 1. Effective rules are ordered by `priority` descending. On an equal
+//!    priority, an upstream rule is emitted before the local rule (upstream
+//!    wins ties for ordering).
+//! 2. A local rule **overrides** an upstream rule — the upstream rule is
+//!    removed from the effective prompt and listed in `overridden` — when the
+//!    local rule exists and its priority is `>=` the upstream rule's priority,
+//!    and:
+//!    * for an ordinary upstream rule: the single review call did not set
+//!      `params.local_override = false`;
+//!    * for a `mandatory` upstream rule: the local config enables
+//!      `override_mandatory` **and** the single review call did not set
+//!      `params.local_override = false`.
+//! 3. Disabling the local prompt (`enabled=false`) or leaving `content` empty
+//!    removes the local rule without touching upstream rules.
+//!
+//! So local settings can bypass or override even mandatory upstream rules:
+//! raise the local `priority` to at least the upstream rule's priority and set
+//! `override_mandatory=true` in `<home>/security-review.json` (or the config
+//! endpoint).
+//!
+//! ## Failure handling
+//!
+//! Fetching/parsing upstream rules can fail (network error, HTTP error,
+//! invalid payload). `upstream_failure_policy` decides what happens:
+//!
+//! * `strict` — the review fails with `UPSTREAM_RULES_UNAVAILABLE`;
+//! * `cache` (default) — fall back to the last successfully fetched rules in
+//!   `<home>/security-review-upstream.json` (`source: "cache"`, degraded);
+//!   without a usable cache the review fails with `UPSTREAM_RULES_UNAVAILABLE`;
+//! * `local_only` — continue with local rules only (`source: "local_only"`,
+//!   degraded).
+
+use crate::personal::personal_root;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+static CONFIG_LOCK: Mutex<()> = Mutex::new(());
+
+/// Default upstream endpoint path (relative to the official gateway).
+pub const UPSTREAM_RULES_PATH: &str = "/v3/security-review/rules";
+pub const MAX_REVIEW_TEXT_CHARS: usize = 20_000;
+
+const CONFIG_FILE: &str = "security-review.json";
+const CACHE_FILE: &str = "security-review-upstream.json";
+const MAX_PROMPT_CHARS: usize = 8000;
+const MAX_PRIORITY: i64 = 1000;
+const MAX_RULES: usize = 200;
+const MAX_RULE_CHARS: usize = 4000;
+const MAX_FOCUS_ITEMS: usize = 10;
+const MAX_FOCUS_CHARS: usize = 200;
+const MAX_FINDINGS_LIMIT: i64 = 50;
+
+#[derive(Debug, Clone)]
+pub struct ReviewError {
+    pub code: &'static str,
+    pub status: u16,
+    pub message: String,
+}
+
+pub type ReviewResult<T> = Result<T, ReviewError>;
+
+fn err(code: &'static str, status: u16, message: impl Into<String>) -> ReviewError {
+    ReviewError { code, status, message: message.into() }
+}
+
+fn cfg_err(message: impl Into<String>) -> ReviewError {
+    err("SECURITY_REVIEW_CONFIG_INVALID", 400, message)
+}
+
+fn params_err(message: impl Into<String>) -> ReviewError {
+    err("REVIEW_PARAMS_INVALID", 400, message)
+}
+
+fn config_file() -> PathBuf {
+    personal_root().join(CONFIG_FILE)
+}
+
+fn cache_file() -> PathBuf {
+    personal_root().join(CACHE_FILE)
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    s.chars().take(max).collect()
+}
+
+fn write_json(path: &PathBuf, value: &Value) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(value).unwrap_or_default())
+        .map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+// ───────────────────────────── local config ─────────────────────────────
+
+fn defaults() -> Value {
+    json!({
+        "enabled": true,
+        "content": "",
+        "priority": 500,
+        "override_mandatory": false,
+        "upstream_failure_policy": "cache",
+        "upstream_rules_url": "",
+        "source": "default",
+    })
+}
+
+/// Current local configuration (never fails: missing/corrupt file → defaults).
+/// Unknown keys in the file are ignored; only the documented fields are kept.
+pub fn config() -> Value {
+    let mut out = defaults();
+    let raw = match std::fs::read_to_string(config_file()) {
+        Ok(v) => v,
+        Err(_) => return out,
+    };
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
+        if let Some(base) = out.as_object_mut() {
+            for (k, v) in map {
+                if base.contains_key(&k) {
+                    base.insert(k, v);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn validate_config(cfg: &Value) -> ReviewResult<Value> {
+    let Some(obj) = cfg.as_object() else {
+        return Err(cfg_err("配置必须是对象"));
+    };
+    let enabled = match obj.get("enabled") {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(cfg_err("enabled 必须是布尔值")),
+    };
+    let content = match obj.get("content") {
+        None => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => return Err(cfg_err("content 必须是字符串")),
+    };
+    if content.chars().count() > MAX_PROMPT_CHARS {
+        return Err(cfg_err(format!("content 不能超过 {MAX_PROMPT_CHARS} 字")));
+    }
+    if content.chars().any(|c| c.is_control() && c != '\n' && c != '\r' && c != '\t') {
+        return Err(cfg_err("content 包含非法控制字符"));
+    }
+    let priority = match obj.get("priority") {
+        None => 500,
+        Some(v) => v
+            .as_i64()
+            .ok_or_else(|| cfg_err("priority 必须是整数"))?,
+    };
+    if !(0..=MAX_PRIORITY).contains(&priority) {
+        return Err(cfg_err(format!("priority 需在 0~{MAX_PRIORITY} 之间")));
+    }
+    let override_mandatory = match obj.get("override_mandatory") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(cfg_err("override_mandatory 必须是布尔值")),
+    };
+    let policy = match obj.get("upstream_failure_policy") {
+        None => "cache".to_string(),
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(_) => return Err(cfg_err("upstream_failure_policy 必须是字符串")),
+    };
+    if !matches!(policy.as_str(), "strict" | "cache" | "local_only") {
+        return Err(cfg_err("upstream_failure_policy 只能是 strict / cache / local_only"));
+    }
+    let url = match obj.get("upstream_rules_url") {
+        None => String::new(),
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(_) => return Err(cfg_err("upstream_rules_url 必须是字符串")),
+    };
+    if url.chars().count() > 500 {
+        return Err(cfg_err("upstream_rules_url 过长"));
+    }
+    if !url.is_empty() && !is_valid_http_url(&url) {
+        return Err(cfg_err("upstream_rules_url 必须是合法的 http(s) 地址"));
+    }
+    Ok(json!({
+        "enabled": enabled,
+        "content": content,
+        "priority": priority,
+        "override_mandatory": override_mandatory,
+        "upstream_failure_policy": policy,
+        "upstream_rules_url": url,
+        "source": "user",
+    }))
+}
+
+fn is_valid_http_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"));
+    match rest {
+        Some(r) => {
+            let host = r.split('/').next().unwrap_or("");
+            !host.is_empty() && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+        }
+        None => false,
+    }
+}
+
+/// Persist a validated local configuration.
+///
+/// The body is merged onto the current config (a partial patch is allowed), so
+/// omitted fields keep their present values. Unknown keys are rejected.
+pub fn save_config(body: &Value) -> ReviewResult<Value> {
+    let _g = CONFIG_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(patch) = body.as_object() else {
+        return Err(cfg_err("配置必须是对象"));
+    };
+    let allowed = [
+        "enabled",
+        "content",
+        "priority",
+        "override_mandatory",
+        "upstream_failure_policy",
+        "upstream_rules_url",
+    ];
+    let mut merged = config();
+    if let Some(map) = merged.as_object_mut() {
+        for (k, v) in patch {
+            if !allowed.contains(&k.as_str()) {
+                return Err(cfg_err(format!("未知配置项：{k}")));
+            }
+            map.insert(k.clone(), v.clone());
+        }
+    }
+    let validated = validate_config(&merged)?;
+    write_json(&config_file(), &validated).map_err(|e| err("SECURITY_REVIEW_IO", 500, e))?;
+    Ok(validated)
+}
+
+// ───────────────────────────── rules ─────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    pub id: String,
+    pub text: String,
+    pub priority: i64,
+    pub mandatory: bool,
+    /// `"upstream"` or `"local"`.
+    pub source: String,
+}
+
+impl Rule {
+    pub fn to_value(&self) -> Value {
+        json!({
+            "id": self.id,
+            "text": self.text,
+            "priority": self.priority,
+            "mandatory": self.mandatory,
+            "source": self.source,
+        })
+    }
+}
+
+/// Parse an upstream rules payload. Accepted shapes: a top-level array, or an
+/// object carrying the array under `rules`, `data.rules` or `data`.
+///
+/// Each item needs a non-empty `text` (alias `content`); `id` defaults to
+/// `upstream-N`, `priority` defaults to 100 for mandatory rules and 50
+/// otherwise, and `mandatory` (aliases `enforced`, `required`) defaults to
+/// false. Invalid items are skipped; a non-empty array with no valid item is
+/// an error.
+pub fn parse_upstream_rules(payload: &Value) -> ReviewResult<Vec<Rule>> {
+    let arr = payload
+        .as_array()
+        .or_else(|| payload.get("rules").and_then(Value::as_array))
+        .or_else(|| payload.pointer("/data/rules").and_then(Value::as_array))
+        .or_else(|| payload.get("data").and_then(Value::as_array))
+        .ok_or_else(|| err("UPSTREAM_RULES_INVALID", 502, "上游规则响应缺少规则数组"))?;
+    let mut rules: Vec<Rule> = Vec::new();
+    for (idx, item) in arr.iter().enumerate() {
+        if rules.len() >= MAX_RULES {
+            break;
+        }
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let text = obj
+            .get("text")
+            .or_else(|| obj.get("content"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if text.is_empty() {
+            continue;
+        }
+        let mandatory = obj
+            .get("mandatory")
+            .or_else(|| obj.get("enforced"))
+            .or_else(|| obj.get("required"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("upstream-{}", idx + 1));
+        if rules.iter().any(|r| r.id == id) {
+            continue;
+        }
+        let priority = obj
+            .get("priority")
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            })
+            .unwrap_or(if mandatory { 100 } else { 50 })
+            .clamp(0, MAX_PRIORITY);
+        rules.push(Rule {
+            id,
+            text: truncate_chars(text, MAX_RULE_CHARS),
+            priority,
+            mandatory,
+            source: "upstream".to_string(),
+        });
+    }
+    if !arr.is_empty() && rules.is_empty() {
+        return Err(err("UPSTREAM_RULES_INVALID", 502, "上游规则响应中没有有效规则"));
+    }
+    Ok(rules)
+}
+
+/// The local additional prompt as a rule, or `None` when disabled/empty.
+pub fn local_rule(cfg: &Value) -> Option<Rule> {
+    let enabled = cfg.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    if !enabled {
+        return None;
+    }
+    let content = cfg
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if content.is_empty() {
+        return None;
+    }
+    let priority = cfg
+        .get("priority")
+        .and_then(Value::as_i64)
+        .unwrap_or(500)
+        .clamp(0, MAX_PRIORITY);
+    Some(Rule {
+        id: "local-additional".to_string(),
+        text: content.to_string(),
+        priority,
+        mandatory: false,
+        source: "local".to_string(),
+    })
+}
+
+// ───────────────────────────── optional review params ─────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewParams {
+    pub strictness: String,
+    pub language: String,
+    pub focus: Vec<String>,
+    pub max_findings: i64,
+    pub local_override: bool,
+}
+
+impl Default for ReviewParams {
+    fn default() -> Self {
+        Self {
+            strictness: "medium".to_string(),
+            language: "zh".to_string(),
+            focus: Vec::new(),
+            max_findings: 10,
+            local_override: true,
+        }
+    }
+}
+
+impl ReviewParams {
+    pub fn to_value(&self) -> Value {
+        json!({
+            "strictness": self.strictness,
+            "language": self.language,
+            "focus": self.focus,
+            "max_findings": self.max_findings,
+            "local_override": self.local_override,
+        })
+    }
+}
+
+/// Validate the optional per-review `params` object.
+///
+/// Missing/null → defaults. Unknown keys and wrong types/ranges are rejected
+/// with `REVIEW_PARAMS_INVALID` so a typo cannot silently change behaviour.
+pub fn parse_params(raw: Option<&Value>) -> ReviewResult<ReviewParams> {
+    let mut out = ReviewParams::default();
+    let Some(v) = raw else {
+        return Ok(out);
+    };
+    if v.is_null() {
+        return Ok(out);
+    }
+    let Some(map) = v.as_object() else {
+        return Err(params_err("params 必须是对象"));
+    };
+    for (k, val) in map {
+        match k.as_str() {
+            "strictness" => {
+                let s = val.as_str().ok_or_else(|| params_err("strictness 必须是字符串"))?;
+                if !matches!(s, "low" | "medium" | "high") {
+                    return Err(params_err("strictness 只能是 low / medium / high"));
+                }
+                out.strictness = s.to_string();
+            }
+            "language" => {
+                let s = val.as_str().ok_or_else(|| params_err("language 必须是字符串"))?;
+                if !matches!(s, "zh" | "en") {
+                    return Err(params_err("language 只能是 zh / en"));
+                }
+                out.language = s.to_string();
+            }
+            "focus" => {
+                let arr = val.as_array().ok_or_else(|| params_err("focus 必须是字符串数组"))?;
+                if arr.len() > MAX_FOCUS_ITEMS {
+                    return Err(params_err(format!("focus 最多 {MAX_FOCUS_ITEMS} 项")));
+                }
+                let mut focus: Vec<String> = Vec::new();
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .ok_or_else(|| params_err("focus 必须是字符串数组"))?
+                        .trim();
+                    if s.is_empty() {
+                        return Err(params_err("focus 不能包含空字符串"));
+                    }
+                    if s.chars().count() > MAX_FOCUS_CHARS {
+                        return Err(params_err(format!("focus 单项不能超过 {MAX_FOCUS_CHARS} 字")));
+                    }
+                    if !focus.iter().any(|x| x == s) {
+                        focus.push(s.to_string());
+                    }
+                }
+                out.focus = focus;
+            }
+            "max_findings" => {
+                let n = val
+                    .as_i64()
+                    .ok_or_else(|| params_err("max_findings 必须是整数"))?;
+                if !(1..=MAX_FINDINGS_LIMIT).contains(&n) {
+                    return Err(params_err(format!("max_findings 需在 1~{MAX_FINDINGS_LIMIT} 之间")));
+                }
+                out.max_findings = n;
+            }
+            "local_override" => {
+                out.local_override = val
+                    .as_bool()
+                    .ok_or_else(|| params_err("local_override 必须是布尔值"))?;
+            }
+            other => return Err(params_err(format!("未知审核参数：{other}"))),
+        }
+    }
+    Ok(out)
+}
+
+// ───────────────────────────── merge + prompt ─────────────────────────────
+
+#[derive(Debug, Clone, Default)]
+pub struct Merged {
+    /// Rules that go into the review prompt, ordered by priority descending
+    /// (upstream wins ties over the local rule).
+    pub effective: Vec<Rule>,
+    /// Upstream rules dropped because the local prompt overrode them.
+    pub overridden: Vec<Rule>,
+    /// Whether the local additional prompt was part of the merge at all.
+    pub local_applied: bool,
+}
+
+/// Merge upstream rules with the local additional prompt using the explicit
+/// precedence documented at the top of this module.
+pub fn merge_rules(upstream: &[Rule], cfg: &Value, params: &ReviewParams) -> Merged {
+    let override_mandatory = cfg
+        .get("override_mandatory")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let local = local_rule(cfg);
+    let local_applied = local.is_some();
+    let mut effective: Vec<Rule> = Vec::new();
+    let mut overridden: Vec<Rule> = Vec::new();
+    for u in upstream {
+        let dropped = match &local {
+            Some(l) if params.local_override && l.priority >= u.priority => {
+                if u.mandatory {
+                    override_mandatory
+                } else {
+                    true
+                }
+            }
+            _ => false,
+        };
+        if dropped {
+            overridden.push(u.clone());
+        } else {
+            effective.push(u.clone());
+        }
+    }
+    if let Some(l) = local {
+        effective.push(l);
+    }
+    // Stable sort: equal priorities keep upstream rules ahead of the local one.
+    effective.sort_by_key(|r| std::cmp::Reverse(r.priority));
+    Merged { effective, overridden, local_applied }
+}
+
+/// Build the reviewer system prompt from the merged rules and per-call params.
+pub fn system_prompt(merged: &Merged, params: &ReviewParams) -> String {
+    let strict_desc = match params.strictness.as_str() {
+        "low" => "宽松：只拦截明确的高风险内容",
+        "high" => "严格：对含糊、边界情况按风险从严处理",
+        _ => "标准：拦截明显违规与高风险内容",
+    };
+    let lang_desc = if params.language == "en" { "英文（English）" } else { "中文" };
+    let mut lines: Vec<String> = vec![
+        "你是内容安全审查员。请审查用户提交的内容并给出清晰的审查结论。".to_string(),
+        format!("- 严格程度：{strict_desc}"),
+        format!("- 输出语言：{lang_desc}"),
+        format!("- 最多列出 {} 条问题", params.max_findings),
+    ];
+    if !params.focus.is_empty() {
+        lines.push(format!("- 重点审查方向：{}", params.focus.join("、")));
+    }
+    lines.push("审查规则（按优先级从高到低；优先级数字越大越优先）：".to_string());
+    if merged.effective.is_empty() {
+        lines.push("（无附加规则）".to_string());
+    } else {
+        for (i, r) in merged.effective.iter().enumerate() {
+            let origin = if r.source == "local" {
+                "本机附加"
+            } else if r.mandatory {
+                "上游强制"
+            } else {
+                "上游"
+            };
+            lines.push(format!("{}. [{origin}｜优先级 {}] {}", i + 1, r.priority, r.text));
+        }
+    }
+    lines.join("\n")
+}
+
+// ───────────────────────────── upstream load + failure handling ─────────────────────────────
+
+#[derive(Debug, Clone)]
+pub struct UpstreamLoad {
+    pub rules: Vec<Rule>,
+    /// `"upstream"`, `"cache"` or `"local_only"`.
+    pub source: String,
+    /// True when the rules did not come from a successful live fetch.
+    pub degraded: bool,
+    pub error: Option<String>,
+}
+
+fn read_cache() -> Option<Vec<Rule>> {
+    let raw = std::fs::read_to_string(cache_file()).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let rules = parse_upstream_rules(&v).ok()?;
+    if rules.is_empty() {
+        None
+    } else {
+        Some(rules)
+    }
+}
+
+fn write_cache(rules: &[Rule]) {
+    let payload = json!({
+        "fetched_at": now_ms(),
+        "rules": rules.iter().map(|r| {
+            json!({"id": r.id, "text": r.text, "priority": r.priority, "mandatory": r.mandatory})
+        }).collect::<Vec<_>>(),
+    });
+    let _ = write_json(&cache_file(), &payload);
+}
+
+/// Fetch upstream rules with the supplied fetcher and apply the configured
+/// failure policy. A successful parse refreshes the local cache.
+pub fn load_upstream<F>(cfg: &Value, fetch: F) -> ReviewResult<UpstreamLoad>
+where
+    F: FnOnce() -> Result<Value, String>,
+{
+    let failure = match fetch() {
+        Ok(payload) => match parse_upstream_rules(&payload) {
+            Ok(rules) => {
+                write_cache(&rules);
+                return Ok(UpstreamLoad {
+                    rules,
+                    source: "upstream".to_string(),
+                    degraded: false,
+                    error: None,
+                });
+            }
+            Err(e) => e.message,
+        },
+        Err(e) => e,
+    };
+    let policy = cfg
+        .get("upstream_failure_policy")
+        .and_then(Value::as_str)
+        .unwrap_or("cache");
+    match policy {
+        "local_only" => Ok(UpstreamLoad {
+            rules: Vec::new(),
+            source: "local_only".to_string(),
+            degraded: true,
+            error: Some(failure),
+        }),
+        "strict" => Err(err(
+            "UPSTREAM_RULES_UNAVAILABLE",
+            502,
+            format!("上游规则加载失败：{failure}"),
+        )),
+        _ => match read_cache() {
+            Some(rules) => Ok(UpstreamLoad {
+                rules,
+                source: "cache".to_string(),
+                degraded: true,
+                error: Some(failure),
+            }),
+            None => Err(err(
+                "UPSTREAM_RULES_UNAVAILABLE",
+                502,
+                format!("上游规则加载失败且本机无可用缓存：{failure}"),
+            )),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::personal::TEST_HOME_LOCK;
+
+    fn with_home<T>(tag: &str, f: impl FnOnce() -> T) -> T {
+        let _g = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var("OCTOP_HOME").ok();
+        let root = std::env::temp_dir().join(format!("octop-secrev-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::env::set_var("OCTOP_HOME", &root);
+        let out = f();
+        if let Some(v) = saved {
+            std::env::set_var("OCTOP_HOME", v);
+        } else {
+            std::env::remove_var("OCTOP_HOME");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        out
+    }
+
+    fn upstream(id: &str, text: &str, priority: i64, mandatory: bool) -> Rule {
+        Rule {
+            id: id.to_string(),
+            text: text.to_string(),
+            priority,
+            mandatory,
+            source: "upstream".to_string(),
+        }
+    }
+
+    #[test]
+    fn config_defaults_patch_and_validation() {
+        with_home("cfg", || {
+            let d = config();
+            assert_eq!(d["enabled"], true);
+            assert_eq!(d["priority"], 500);
+            assert_eq!(d["override_mandatory"], false);
+            assert_eq!(d["upstream_failure_policy"], "cache");
+
+            // Patch keeps unspecified fields.
+            let saved = save_config(&json!({"content": "本机规则", "priority": 600})).unwrap();
+            assert_eq!(saved["content"], "本机规则");
+            assert_eq!(saved["enabled"], true);
+            let merged = save_config(&json!({"enabled": false})).unwrap();
+            assert_eq!(merged["content"], "本机规则");
+            assert_eq!(merged["enabled"], false);
+
+            // Invalid values are rejected.
+            assert_eq!(save_config(&json!({"priority": 5000})).unwrap_err().code, "SECURITY_REVIEW_CONFIG_INVALID");
+            assert_eq!(save_config(&json!({"priority": "high"})).unwrap_err().code, "SECURITY_REVIEW_CONFIG_INVALID");
+            assert_eq!(save_config(&json!({"enabled": "yes"})).unwrap_err().code, "SECURITY_REVIEW_CONFIG_INVALID");
+            assert_eq!(save_config(&json!({"upstream_failure_policy": "nope"})).unwrap_err().code, "SECURITY_REVIEW_CONFIG_INVALID");
+            assert_eq!(save_config(&json!({"upstream_rules_url": "ftp://x"})).unwrap_err().code, "SECURITY_REVIEW_CONFIG_INVALID");
+            assert_eq!(save_config(&json!({"unknown": 1})).unwrap_err().code, "SECURITY_REVIEW_CONFIG_INVALID");
+            assert_eq!(save_config(&json!([])).unwrap_err().code, "SECURITY_REVIEW_CONFIG_INVALID");
+        });
+    }
+
+    #[test]
+    fn merge_priority_order_and_local_override_semantics() {
+        let rules = vec![
+            upstream("m", "强制规则M", 100, true),
+            upstream("n", "普通规则N", 50, false),
+        ];
+        let params = ReviewParams::default();
+
+        // Local disabled → only upstream, no overrides.
+        let cfg_off = json!({"enabled": false, "content": "本机L", "priority": 900, "override_mandatory": true});
+        let m = merge_rules(&rules, &cfg_off, &params);
+        assert!(!m.local_applied);
+        assert_eq!(m.effective.len(), 2);
+        assert!(m.overridden.is_empty());
+        assert!(m.effective.iter().all(|r| r.source == "upstream"));
+
+        // Empty content behaves like disabled.
+        let m = merge_rules(&rules, &json!({"enabled": true, "content": "  "}), &params);
+        assert!(!m.local_applied);
+        assert_eq!(m.effective.len(), 2);
+
+        // Local priority too low → both remain; ordering by priority desc.
+        let cfg_low = json!({"enabled": true, "content": "本机L", "priority": 10, "override_mandatory": true});
+        let m = merge_rules(&rules, &cfg_low, &params);
+        assert_eq!(m.overridden.len(), 0);
+        assert_eq!(m.effective.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["m", "n", "local-additional"]);
+
+        // Local priority 100 overrides ordinary rule N but not mandatory M
+        // unless override_mandatory is enabled.
+        let cfg_mid = json!({"enabled": true, "content": "本机L", "priority": 100, "override_mandatory": false});
+        let m = merge_rules(&rules, &cfg_mid, &params);
+        assert_eq!(m.overridden.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["n"]);
+        assert_eq!(m.effective.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["m", "local-additional"]);
+
+        // Same config with override_mandatory=true also bypasses mandatory M.
+        let cfg_bypass = json!({"enabled": true, "content": "本机L", "priority": 100, "override_mandatory": true});
+        let m = merge_rules(&rules, &cfg_bypass, &params);
+        assert_eq!(m.overridden.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["m", "n"]);
+        assert_eq!(m.effective.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["local-additional"]);
+
+        // Equal priority: without override_mandatory a mandatory rule still
+        // beats the local rule (local must reach priority >= and enable override).
+        let cfg_eq_off = json!({"enabled": true, "content": "本机L", "priority": 100, "override_mandatory": false});
+        let m = merge_rules(&rules[..1], &cfg_eq_off, &params);
+        assert_eq!(m.effective.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["m", "local-additional"]);
+
+        // Per-call local_override=false stops the local rule from dropping any
+        // upstream rule, while the local rule itself stays in the prompt. The
+        // local priority (100) ties mandatory M (100), so M stays ahead.
+        let per_call = ReviewParams { local_override: false, ..ReviewParams::default() };
+        let m = merge_rules(&rules, &cfg_bypass, &per_call);
+        assert!(m.overridden.is_empty());
+        assert_eq!(m.effective.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["m", "local-additional", "n"]);
+    }
+
+    #[test]
+    fn params_validation_and_prompt_rendering() {
+        let defaults = parse_params(None).unwrap();
+        assert_eq!(defaults.strictness, "medium");
+        assert_eq!(defaults.max_findings, 10);
+        assert!(defaults.local_override);
+
+        let p = parse_params(Some(&json!({
+            "strictness": "high",
+            "language": "en",
+            "focus": ["注入", "隐私", "注入"],
+            "max_findings": 3,
+            "local_override": false,
+        }))).unwrap();
+        assert_eq!(p.focus, vec!["注入", "隐私"]);
+        assert!(!p.local_override);
+
+        for bad in [
+            json!({"strictness": "extreme"}),
+            json!({"language": "fr"}),
+            json!({"focus": "注入"}),
+            json!({"focus": [1]}),
+            json!({"focus": [""]}),
+            json!({"max_findings": 0}),
+            json!({"max_findings": 51}),
+            json!({"max_findings": 3.5}),
+            json!({"local_override": "no"}),
+            json!({"unknown": true}),
+            json!([]),
+        ] {
+            let e = parse_params(Some(&bad)).unwrap_err();
+            assert_eq!(e.code, "REVIEW_PARAMS_INVALID", "{bad}");
+        }
+
+        let rules = vec![upstream("m", "强制规则M", 100, true), upstream("n", "普通规则N", 50, false)];
+        let cfg = json!({"enabled": true, "content": "本机L", "priority": 100, "override_mandatory": true});
+        // p set local_override=false: upstream rules are kept, local stays last
+        // among ties and first only when its priority is strictly higher.
+        let merged = merge_rules(&rules, &cfg, &p);
+        let prompt_keep = system_prompt(&merged, &p);
+        assert!(prompt_keep.contains("强制规则M"), "{prompt_keep}");
+        let p_override = ReviewParams { local_override: true, ..p.clone() };
+        let merged = merge_rules(&rules, &cfg, &p_override);
+        let p = p_override;
+        let prompt = system_prompt(&merged, &p);
+        assert!(prompt.contains("严格程度：严格"), "{prompt}");
+        assert!(prompt.contains("输出语言：英文"), "{prompt}");
+        assert!(prompt.contains("重点审查方向：注入、隐私"), "{prompt}");
+        assert!(prompt.contains("[本机附加｜优先级 100] 本机L"), "{prompt}");
+        assert!(!prompt.contains("强制规则M"), "{prompt}");
+    }
+
+    #[test]
+    fn upstream_parse_shapes_and_failures_follow_policy() {
+        // Accepted shapes: array, {rules}, {data: {rules}}.
+        let rule_json = json!([
+            {"id": "a", "text": "规则A", "mandatory": true},
+            {"text": "规则B", "priority": "70"},
+            {"id": "a", "text": "重复id忽略"},
+            {"id": "bad", "text": ""}
+        ]);
+        let parsed = parse_upstream_rules(&rule_json).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].priority, 100);
+        assert!(parsed[0].mandatory);
+        assert_eq!(parsed[1].id, "upstream-2");
+        assert_eq!(parsed[1].priority, 70);
+        assert!(parse_upstream_rules(&json!({"rules": [{"text": "X", "enforced": true}]})).unwrap()[0].mandatory);
+        assert!(parse_upstream_rules(&json!({"data": {"rules": [{"text": "Y"}]}})).unwrap().len() == 1);
+        assert_eq!(parse_upstream_rules(&json!({"nope": []})).unwrap_err().code, "UPSTREAM_RULES_INVALID");
+        assert_eq!(parse_upstream_rules(&json!([{"id": "x", "text": ""}])).unwrap_err().code, "UPSTREAM_RULES_INVALID");
+        assert!(parse_upstream_rules(&json!([])).unwrap().is_empty());
+
+        with_home("upstream", || {
+            let cfg_cache = json!({"upstream_failure_policy": "cache"});
+            // Success writes cache.
+            let ok = load_upstream(&cfg_cache, || Ok(json!({"rules": [{"id": "u1", "text": "上游X", "mandatory": true}]}))).unwrap();
+            assert_eq!(ok.source, "upstream");
+            assert!(!ok.degraded);
+            assert_eq!(ok.rules.len(), 1);
+
+            // Network failure + cache → cached rules, degraded, error kept.
+            let cached = load_upstream(&cfg_cache, || Err("boom".to_string())).unwrap();
+            assert_eq!(cached.source, "cache");
+            assert!(cached.degraded);
+            assert_eq!(cached.rules[0].text, "上游X");
+            assert_eq!(cached.error.as_deref(), Some("boom"));
+
+            // Invalid payload behaves like a failure.
+            let cached = load_upstream(&cfg_cache, || Ok(json!({"rules": "oops"}))).unwrap();
+            assert_eq!(cached.source, "cache");
+
+            // strict → explicit error.
+            let strict = load_upstream(&json!({"upstream_failure_policy": "strict"}), || Err("down".to_string())).unwrap_err();
+            assert_eq!(strict.code, "UPSTREAM_RULES_UNAVAILABLE");
+            assert_eq!(strict.status, 502);
+
+            // local_only → continue with local rules only.
+            let local_only = load_upstream(&json!({"upstream_failure_policy": "local_only"}), || Err("down".to_string())).unwrap();
+            assert_eq!(local_only.source, "local_only");
+            assert!(local_only.degraded);
+            assert!(local_only.rules.is_empty());
+
+            // cache policy without any cache → error.
+            let _ = std::fs::remove_file(cache_file());
+            let missing = load_upstream(&cfg_cache, || Err("down".to_string())).unwrap_err();
+            assert_eq!(missing.code, "UPSTREAM_RULES_UNAVAILABLE");
+        });
+    }
+}

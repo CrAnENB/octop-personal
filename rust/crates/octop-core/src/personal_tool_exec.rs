@@ -151,8 +151,7 @@ fn tool_office_read(args: &Value, ctx: &ToolContext<'_>) -> Value {
     };
     let sheet = str_arg(args, "sheet");
     let slide = args.get("slide").and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
-    let result = crate::personal_office::read_document(path, &bytes, sheet, slide);
-    result
+    crate::personal_office::read_document(path, &bytes, sheet, slide)
 }
 
 /// Build an office document from structured args and write it into the
@@ -205,6 +204,34 @@ fn tail_chars(s: &str, max: usize) -> String {
     out
 }
 
+/// Terminate a spawned command together with its descendants.
+///
+/// `Child::kill` only signals the direct interpreter process; on Windows the
+/// grandchild (`ping`, `python`, …) keeps running and holds the stdout/stderr
+/// pipe handles open, which would block our reader threads far beyond the
+/// requested timeout. `taskkill /T` walks the process tree; on Unix the child
+/// was started in its own process group (`process_group(0)`) and the whole
+/// group is signalled.
+fn terminate_tree(child: &mut std::process::Child) {
+    let pid = child.id();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut tk = Command::new("taskkill");
+        tk.args(["/F", "/T", "/PID", &pid.to_string()]);
+        tk.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let _ = tk.output();
+    }
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn tool_shell(args: &Value, ctx: &ToolContext<'_>) -> Value {
     let command = args.get("command").and_then(Value::as_str).map(str::trim).unwrap_or("");
     if command.is_empty() {
@@ -228,16 +255,13 @@ fn tool_shell(args: &Value, ctx: &ToolContext<'_>) -> Value {
     // kernel is reached, but the kernel re-checks the persisted guardrails so a
     // direct caller can never bypass the denylist.
     let decision = crate::personal_ops::check_tool("shell", command);
-    match decision.get("decision").and_then(Value::as_str) {
-        Some("denied") => {
-            return json!({
-                "ok": false,
-                "error": "TOOL_DENIED",
-                "message": decision.get("message").and_then(Value::as_str).unwrap_or("命令命中本机拒绝清单，已拦截。"),
-                "decision": decision,
-            });
-        }
-        _ => {}
+    if let Some("denied") = decision.get("decision").and_then(Value::as_str) {
+        return json!({
+            "ok": false,
+            "error": "TOOL_DENIED",
+            "message": decision.get("message").and_then(Value::as_str).unwrap_or("命令命中本机拒绝清单，已拦截。"),
+            "decision": decision,
+        });
     }
 
     let ceiling = shell_timeout_ceiling();
@@ -262,6 +286,12 @@ fn tool_shell(args: &Value, ctx: &ToolContext<'_>) -> Value {
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    // Own process group on Unix so a timeout can signal the whole tree.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
     }
 
     let started = std::time::Instant::now();
@@ -297,8 +327,7 @@ fn tool_shell(args: &Value, ctx: &ToolContext<'_>) -> Value {
             Ok(None) => {
                 if started.elapsed() >= deadline {
                     timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_tree(&mut child);
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(40));
@@ -2051,16 +2080,25 @@ mod tests {
             assert_eq!(denied["ok"], false, "{denied}");
             assert_eq!(denied["error"], "TOOL_DENIED", "{denied}");
 
-            // Timeout: request the minimum, then force a sleep past it.
+            // Timeout: request the minimum, then force a sleep past it. The
+            // command spawns a grandchild (`ping` / `sleep`), which must be
+            // terminated with the interpreter — otherwise the pipe stays open
+            // and this call would block for the full sleep duration.
             let slow = if cfg!(windows) {
                 "ping -n 6 127.0.0.1 > nul"
             } else {
                 "sleep 5"
             };
+            let started = std::time::Instant::now();
             let r = execute("shell", &json!({"command": slow, "timeout_sec": 1}), &c);
+            let elapsed = started.elapsed();
             assert_eq!(r["ok"], false, "{r}");
             assert_eq!(r["timed_out"], true, "{r}");
             assert_eq!(r["timeout_sec"], 1, "{r}");
+            assert!(
+                elapsed < std::time::Duration::from_secs(3),
+                "timeout did not cut the process tree: elapsed {elapsed:?}"
+            );
         });
     }
 
