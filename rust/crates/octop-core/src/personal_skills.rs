@@ -685,6 +685,16 @@ fn is_skipped_zip_path(rel: &str) -> bool {
     lower.contains("__macosx/") || lower.contains(".ds_store") || lower == ".ds_store"
 }
 
+/// Read at most `cap + 1` decompressed bytes from a ZIP entry. The cap is
+/// applied to the byte stream with `take`, so a forged small
+/// `uncompressed_size` header cannot bypass it. One byte past `cap` is read
+/// so callers can detect truncation with an exact comparison.
+fn read_bounded<R: Read>(entry: R, cap: u64) -> std::io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    entry.take(cap.saturating_add(1)).read_to_end(&mut data)?;
+    Ok(data)
+}
+
 fn read_zip_entries(bytes: &[u8]) -> SkillResult<Vec<ZipEntry>> {
     if bytes.is_empty() {
         return Err(SkillError::new("SKILL_ZIP_EMPTY", 400, "zip archive is empty"));
@@ -708,7 +718,7 @@ fn read_zip_entries(bytes: &[u8]) -> SkillResult<Vec<ZipEntry>> {
     let mut total: u64 = 0;
     let mut out: Vec<ZipEntry> = Vec::new();
     for idx in 0..archive.len() {
-        let mut file = archive
+        let file = archive
             .by_index(idx)
             .map_err(|e| SkillError::new("SKILL_INVALID_ZIP", 400, format!("invalid zip: {e}")))?;
         let raw_name = file.name().to_string();
@@ -721,8 +731,10 @@ fn read_zip_entries(bytes: &[u8]) -> SkillResult<Vec<ZipEntry>> {
             continue;
         }
         let size = file.size();
-        total = total.saturating_add(size);
-        if total > MAX_TOTAL_UNCOMPRESSED || size > MAX_FILE_BYTES {
+        // Declared size is a cheap fast-fail only; it is attacker-controlled
+        // and must never be the sole bound. The stream cap below is
+        // authoritative.
+        if size > MAX_FILE_BYTES || total.saturating_add(size) > MAX_TOTAL_UNCOMPRESSED {
             return Err(SkillError::new(
                 "SKILL_ZIP_TOO_LARGE",
                 413,
@@ -731,7 +743,7 @@ fn read_zip_entries(bytes: &[u8]) -> SkillResult<Vec<ZipEntry>> {
         }
         let mut data = Vec::new();
         if !is_dir {
-            file.read_to_end(&mut data)
+            data = read_bounded(file, MAX_FILE_BYTES)
                 .map_err(|e| SkillError::new("SKILL_INVALID_ZIP", 400, e.to_string()))?;
             if data.len() as u64 > MAX_FILE_BYTES {
                 return Err(SkillError::new(
@@ -740,6 +752,16 @@ fn read_zip_entries(bytes: &[u8]) -> SkillResult<Vec<ZipEntry>> {
                     "file in zip exceeds the size limit",
                 ));
             }
+        }
+        // Aggregate over *actual* decompressed bytes, not the declared header
+        // value, so a forged small size cannot smuggle past the total cap.
+        total = total.saturating_add(data.len() as u64);
+        if total > MAX_TOTAL_UNCOMPRESSED {
+            return Err(SkillError::new(
+                "SKILL_ZIP_TOO_LARGE",
+                413,
+                "zip contents exceed the size limit",
+            ));
         }
         out.push(ZipEntry { rel, is_dir, data });
     }
@@ -1707,5 +1729,32 @@ mod tests {
             let err = http_get_bytes(bad).unwrap_err();
             assert_eq!(err.code, "SKILL_IMPORT_UNSAFE_URL", "must reject {bad}");
         }
+    }
+
+    #[test]
+    fn zip_entry_bounded_by_stream_not_declared_size() {
+        // A forged ZIP header can understate `uncompressed_size`; the cap must
+        // bound the actual decompressed stream. This exercises the `take`
+        // helper with a tiny cap and a highly compressible payload.
+        let cap: u64 = 1024;
+        let payload = "A".repeat((cap + 8192) as usize);
+        let mut zipped = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(Cursor::new(&mut zipped));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            w.start_file("SKILL.md", opts).unwrap();
+            w.write_all(payload.as_bytes()).unwrap();
+            w.finish().unwrap();
+        }
+        assert!(zipped.len() < payload.len(), "fixture must be highly compressible");
+        let mut archive = zip::ZipArchive::new(Cursor::new(&zipped)).unwrap();
+        let file = archive.by_index(0).unwrap();
+        let data = read_bounded(file, cap).unwrap();
+        assert!(
+            data.len() as u64 <= cap + 1,
+            "decompressed entry not bounded: {}",
+            data.len()
+        );
     }
 }

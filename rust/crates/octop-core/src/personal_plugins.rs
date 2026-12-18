@@ -10,7 +10,7 @@
 use crate::personal::personal_root;
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
@@ -223,6 +223,18 @@ fn safe_zip_rel(raw: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// Copy at most `cap + 1` decompressed bytes from `entry` into `out`,
+/// returning the number of bytes actually written. The bound is applied to
+/// the byte stream with `take`, so a forged small `uncompressed_size` header
+/// cannot bypass it.
+fn copy_bounded<R: Read, W: std::io::Write>(
+    entry: &mut R,
+    out: &mut W,
+    cap: u64,
+) -> std::io::Result<u64> {
+    std::io::copy(&mut entry.take(cap.saturating_add(1)), out)
+}
+
 /// Validate + extract a plugin ZIP into `<OCTOP_HOME>/plugins/<slug>/`.
 /// Reuses the market's limits: 32 MiB compressed, 64 MiB uncompressed,
 /// 2000 entries, no symlinks, no path traversal.
@@ -269,8 +281,12 @@ pub fn install_zip(slug_raw: &str, bytes: &[u8]) -> PluginResult<Value> {
             return Err(PluginError::new("PLUGIN_PACKAGE_INVALID", 400, format!("不安全路径：{raw}")));
         };
         let size = entry.size();
-        total = total.saturating_add(size);
-        if total > PLUGIN_ZIP_MAX_UNCOMPRESSED {
+        // Declared size is a cheap fast-fail only; it is attacker-controlled
+        // and must never be the sole bound. Actual written bytes are capped
+        // and accounted for below.
+        if size > PLUGIN_ZIP_MAX_UNCOMPRESSED
+            || total.saturating_add(size) > PLUGIN_ZIP_MAX_UNCOMPRESSED
+        {
             let _ = fs::remove_dir_all(&tmp_target);
             return Err(PluginError::new("PLUGIN_PACKAGE_TOO_LARGE", 413, "解压后超过 64 MB 上限"));
         }
@@ -281,13 +297,21 @@ pub fn install_zip(slug_raw: &str, bytes: &[u8]) -> PluginResult<Value> {
                 PluginError::new("PLUGIN_IO", 500, e.to_string())
             })?;
         }
-        std::io::copy(&mut entry, &mut fs::File::create(&dest).map_err(|e| {
-            let _ = fs::remove_dir_all(&tmp_target);
-            PluginError::new("PLUGIN_IO", 500, e.to_string())
-        })?).map_err(|e| {
+        let mut out = fs::File::create(&dest).map_err(|e| {
             let _ = fs::remove_dir_all(&tmp_target);
             PluginError::new("PLUGIN_IO", 500, e.to_string())
         })?;
+        let n = copy_bounded(&mut entry, &mut out, PLUGIN_ZIP_MAX_UNCOMPRESSED).map_err(|e| {
+            let _ = fs::remove_dir_all(&tmp_target);
+            PluginError::new("PLUGIN_IO", 500, e.to_string())
+        })?;
+        drop(out);
+        // Bound the aggregate by *actual* written bytes, not the header value.
+        total = total.saturating_add(n);
+        if n > PLUGIN_ZIP_MAX_UNCOMPRESSED || total > PLUGIN_ZIP_MAX_UNCOMPRESSED {
+            let _ = fs::remove_dir_all(&tmp_target);
+            return Err(PluginError::new("PLUGIN_PACKAGE_TOO_LARGE", 413, "解压后超过 64 MB 上限"));
+        }
         files.push(rel);
     }
     // Commit: replace old install atomically-ish on the same volume.
@@ -546,6 +570,58 @@ mod tests {
             }
             let e = install_zip("bad-plugin", &buf).unwrap_err();
             assert_eq!(e.code, "PLUGIN_PACKAGE_INVALID");
+        });
+    }
+
+    #[test]
+    fn zip_entry_copy_bounded_by_stream() {
+        // The declared header size can be forged to a tiny value; `copy_bounded`
+        // caps the *actual* decompressed stream with `take`, so the lie in the
+        // header cannot let an oversized entry through.
+        let cap: u64 = 1024;
+        let payload = "A".repeat((cap + 8192) as usize);
+        let mut zipped = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(Cursor::new(&mut zipped));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            w.start_file("big.bin", opts).unwrap();
+            w.write_all(payload.as_bytes()).unwrap();
+            w.finish().unwrap();
+        }
+        assert!(zipped.len() < payload.len(), "fixture must be highly compressible");
+        let mut archive = zip::ZipArchive::new(Cursor::new(&zipped)).unwrap();
+        let mut entry = archive.by_index(0).unwrap();
+        let mut out = Vec::new();
+        let n = copy_bounded(&mut entry, &mut out, cap).unwrap();
+        assert!(n <= cap + 1, "bounded copy exceeded cap: {n}");
+        assert!(out.len() as u64 <= cap + 1, "bounded copy wrote too much: {}", out.len());
+    }
+
+    #[test]
+    fn zip_bomb_rejected_and_tmp_cleaned() {
+        with_tmp_home(|| {
+            // Highly compressible entry that expands past the uncompressed cap.
+            let payload = "A".repeat((PLUGIN_ZIP_MAX_UNCOMPRESSED + 4096) as usize);
+            let mut buf = Vec::new();
+            {
+                let mut w = zip::ZipWriter::new(Cursor::new(&mut buf));
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                w.start_file("big.bin", opts).unwrap();
+                w.write_all(payload.as_bytes()).unwrap();
+                w.finish().unwrap();
+            }
+            assert!(buf.len() < PLUGIN_ZIP_MAX_BYTES as usize, "fixture must be highly compressible");
+            let e = install_zip("bomb-plugin", &buf).unwrap_err();
+            assert_eq!(e.code, "PLUGIN_PACKAGE_TOO_LARGE");
+            // No leftover temporary extraction directory may remain.
+            let leftovers: Vec<_> = std::fs::read_dir(plugins_dir())
+                .unwrap()
+                .flatten()
+                .filter(|en| en.file_name().to_string_lossy().contains("bomb-plugin"))
+                .collect();
+            assert!(leftovers.is_empty(), "temporary extraction dir was not cleaned up");
         });
     }
 

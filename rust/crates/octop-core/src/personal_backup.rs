@@ -177,6 +177,17 @@ pub fn import_base64(raw: &str) -> Result<Value, String> {
     import_zip(&bytes)
 }
 
+/// Read at most `cap + 1` decompressed bytes from a ZIP entry. The bound is
+/// applied to the byte stream via `take`, never to the attacker-controlled
+/// `uncompressed_size` in the ZIP header, so a forged small header value
+/// cannot bypass it. Reading one byte past `cap` lets callers detect an
+/// overflow with an exact comparison.
+fn read_bounded<R: Read>(entry: R, cap: u64) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    entry.take(cap.saturating_add(1)).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 /// Restore a backup archive into `~/.octop`. Existing files with the same
 /// relative path are overwritten; files not present in the archive are kept.
 pub fn import_zip(bytes: &[u8]) -> Result<Value, String> {
@@ -216,8 +227,10 @@ pub fn import_zip(bytes: &[u8]) -> Result<Value, String> {
             }
             continue;
         };
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf)
+        // Bound by the remaining aggregate budget, applied to the actual
+        // decompressed stream (not the declared header size). The extra byte
+        // makes an oversized entry observable to the check below.
+        let buf = read_bounded(file, MAX_TOTAL_BYTES.saturating_sub(total))
             .map_err(|e| format!("读取 {raw_name} 失败：{e}"))?;
         total += buf.len() as u64;
         if total > MAX_TOTAL_BYTES {
@@ -271,5 +284,32 @@ mod tests {
         assert_eq!(safe_target("accounts.json"), None);
         assert_eq!(safe_target("state.json"), None);
         assert_eq!(safe_target("skills/"), None);
+    }
+
+    #[test]
+    fn decompressed_entry_is_bounded() {
+        // The ZIP header's declared size can lie while the deflate stream
+        // expands far beyond the limit. `read_bounded` caps the *actual*
+        // decompressed stream with `take`, so the forged header is irrelevant.
+        let cap: u64 = 1024;
+        let payload = "A".repeat((cap + 4096) as usize);
+        let mut zipped = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(Cursor::new(&mut zipped));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            w.start_file("skills/big.txt", opts).unwrap();
+            w.write_all(payload.as_bytes()).unwrap();
+            w.finish().unwrap();
+        }
+        assert!(zipped.len() < payload.len(), "fixture must be highly compressible");
+        let mut archive = zip::ZipArchive::new(Cursor::new(&zipped)).unwrap();
+        let file = archive.by_index(0).unwrap();
+        let out = read_bounded(file, cap).unwrap();
+        assert!(
+            out.len() as u64 <= cap + 1,
+            "decompressed entry not bounded: {}",
+            out.len()
+        );
     }
 }
