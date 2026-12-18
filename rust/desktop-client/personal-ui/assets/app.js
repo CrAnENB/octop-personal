@@ -3408,8 +3408,11 @@ function creditsAccountText() {
 
 function fmtCreditNumber(n) {
   if (n == null || n === "") return "-";
+  if (typeof n !== "number" && typeof n !== "string") return "-";
   const v = Number(n);
-  if (!Number.isFinite(v)) return String(n);
+  // Never emit the raw value into innerHTML: upstream credit fields are
+  // untrusted and may carry markup. Non-numeric input degrades to a placeholder.
+  if (!Number.isFinite(v)) return "-";
   return v.toLocaleString("zh-CN", { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 }
 

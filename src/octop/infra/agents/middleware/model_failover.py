@@ -211,6 +211,10 @@ class SafeModelFailoverMiddleware(AgentMiddleware[Any, Any]):
             try:
                 response = self._retry.wrap_model_call(routed, handler)
             except GraphBubbleUp:
+                # An interrupt/cancel bypasses both record_success and
+                # record_failure. Release the half-open reservation so the
+                # aborted probe does not quarantine this model forever.
+                self._health.release_attempt(ref)
                 raise
             except Exception as exc:
                 last_error = exc
@@ -239,6 +243,10 @@ class SafeModelFailoverMiddleware(AgentMiddleware[Any, Any]):
             try:
                 response = await self._retry.awrap_model_call(routed, handler)
             except GraphBubbleUp:
+                # An interrupt/cancel bypasses both record_success and
+                # record_failure. Release the half-open reservation so the
+                # aborted probe does not quarantine this model forever.
+                self._health.release_attempt(ref)
                 raise
             except Exception as exc:
                 last_error = exc

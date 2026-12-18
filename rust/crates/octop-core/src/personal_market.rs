@@ -848,6 +848,16 @@ fn safe_zip_rel(raw: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// Read at most `cap` bytes from a ZIP entry, detecting overflow with one extra
+/// byte. The boundary is bound to bytes actually decompressed — never to the
+/// attacker-controlled `uncompressed_size` in the ZIP header. Mirrors
+/// `personal_backup::read_bounded`.
+fn read_expert_bounded<R: Read>(entry: R, cap: u64) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    entry.take(cap.saturating_add(1)).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 #[derive(Debug)]
 struct ParsedExpertPackage {
     manifest: Value,
@@ -910,17 +920,21 @@ fn parse_expert_zip(bytes: &[u8], slug: &str) -> MarketResult<ParsedExpertPackag
         if size > 1024 * 1024 && (compressed == 0 || size / compressed > 100) {
             return Err(MarketError::bad("EXPERT_PACKAGE_INVALID", "压缩包压缩比异常"));
         }
-        total = total.saturating_add(size);
-        if total > EXPERT_UNCOMPRESSED_MAX || size > EXPERT_UNCOMPRESSED_MAX {
+        // ZIP header sizes are attacker-controlled; a forged small
+        // `uncompressed_size` could bypass every check above while the deflate
+        // stream expands to gigabytes. Cap the *actual* decompressed bytes with
+        // the remaining global budget, then verify via the +1 overflow byte.
+        let remaining = EXPERT_UNCOMPRESSED_MAX.saturating_sub(total);
+        let data = read_expert_bounded(&mut file, remaining)
+            .map_err(|e| MarketError::bad("EXPERT_PACKAGE_INVALID", format!("解压失败：{e}")))?;
+        if data.len() as u64 > remaining {
             return Err(MarketError::new(
                 "EXPERT_PACKAGE_TOO_LARGE",
                 413,
                 "专家包解压后超过 64 MB 上限",
             ));
         }
-        let mut data = Vec::new();
-        file.read_to_end(&mut data)
-            .map_err(|e| MarketError::bad("EXPERT_PACKAGE_INVALID", format!("解压失败：{e}")))?;
+        total = total.saturating_add(data.len() as u64);
         entries.push((rel, data));
     }
     if entries.is_empty() {
@@ -1868,6 +1882,46 @@ mod tests {
         assert_eq!(parse_expert_zip(&two_tops, "ops").unwrap_err().code, "EXPERT_PACKAGE_INVALID");
 
         assert_eq!(parse_expert_zip(b"not a zip", "ops").unwrap_err().code, "EXPERT_PACKAGE_INVALID");
+    }
+
+    #[test]
+    fn read_expert_bounded_caps_decompressed_bytes() {
+        // The cap must bind bytes actually read, not a header-declared size.
+        let data = vec![0x41u8; 300];
+        let out = read_expert_bounded(Cursor::new(&data), 100).unwrap();
+        assert_eq!(out.len(), 101, "must stop at cap+1, never read unbounded");
+        let small = vec![0x42u8; 50];
+        let out = read_expert_bounded(Cursor::new(&small), 100).unwrap();
+        assert_eq!(out.len(), 50);
+    }
+
+    #[test]
+    fn parse_expert_zip_rejects_forged_small_header_zip_bomb() {
+        // Build a ZIP whose deflate stream expands past the 64 MiB limit, then
+        // forge the central-directory uncompressed-size fields to a tiny value
+        // so every header-based guard is bypassed. Only reading the *actual*
+        // decompressed bytes can catch this.
+        let manifest = r#"{"id":"ops","label":"x"}"#;
+        let payload = vec![b'A'; EXPERT_UNCOMPRESSED_MAX as usize + 64];
+        let mut bytes = build_zip(&[
+            ("manifest.json", manifest.as_bytes()),
+            ("BIG.txt", &payload),
+        ]);
+        let cd_sig = 0x0201_4b50u32.to_le_bytes();
+        let mut i = 0;
+        while i + 46 <= bytes.len() {
+            if bytes[i..i + 4] == cd_sig {
+                let name_len = u16::from_le_bytes([bytes[i + 28], bytes[i + 29]]) as usize;
+                let extra_len = u16::from_le_bytes([bytes[i + 30], bytes[i + 31]]) as usize;
+                let comment_len = u16::from_le_bytes([bytes[i + 32], bytes[i + 33]]) as usize;
+                bytes[i + 24..i + 28].copy_from_slice(&1u32.to_le_bytes());
+                i += 46 + name_len + extra_len + comment_len;
+            } else {
+                i += 1;
+            }
+        }
+        let err = parse_expert_zip(&bytes, "ops").unwrap_err();
+        assert_eq!(err.code, "EXPERT_PACKAGE_TOO_LARGE");
     }
 
     #[test]

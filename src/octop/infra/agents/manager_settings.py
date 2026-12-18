@@ -983,8 +983,20 @@ class SettingsMixin:
         await _fill_missing_subagent_colors(agent, rows)
         return rows
     def sync_skills_disabled(self, agent_id: str, disabled: set[str]) -> None:
-        """Push ``skills_disabled`` to the running harness agent (hot update)."""
-        self.get_agent(agent_id).set_skills_disabled(disabled)
+        """Push ``skills_disabled`` to the running harness agent (hot update).
+
+        No-op when the agent is not loaded — persisted config still applies on
+        the next start via ``_build_harness_config``. Mirrors
+        :meth:`sync_tools_disabled` so a stopped/failed agent cannot turn a
+        successful settings save into an API error.
+        """
+        try:
+            agent = self.get_agent(agent_id)
+        except OctopError:
+            return
+        setter = getattr(agent, "set_skills_disabled", None)
+        if callable(setter):
+            setter(disabled)
     def sync_tools_disabled(self, agent_id: str, disabled: set[str]) -> None:
         """Push ``tools_disabled`` to the running harness agent (hot update).
 

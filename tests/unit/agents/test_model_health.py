@@ -84,3 +84,26 @@ def test_invalid_request_does_not_trigger_cross_model_failover() -> None:
 
     assert not decision.failover
     assert decision.scope is FailureScope.NONE
+
+
+def test_aborted_half_open_probe_can_be_released_and_retried() -> None:
+    now = 100.0
+    health = ModelHealthRegistry(clock=lambda: now)
+    health.record_failure("p/a", kind="timeout", scope=FailureScope.MODEL)
+    now = 161.0  # cooldown expired, circuit still present
+
+    assert health.begin_attempt("p/a")
+    # A control-flow exception (GraphBubbleUp) bypasses record_success/failure,
+    # leaving the half-open reservation set. Without a release the model is
+    # permanently skipped.
+    assert not health.begin_attempt("p/a")
+
+    health.release_attempt("p/a")
+
+    assert health.begin_attempt("p/a")
+
+
+def test_release_attempt_is_safe_without_active_circuit() -> None:
+    health = ModelHealthRegistry(clock=lambda: 100.0)
+    health.release_attempt("p/a")  # no circuit — must be a no-op
+    assert health.begin_attempt("p/a")

@@ -12,7 +12,7 @@ from octop.infra.agents.middleware.model_failover import (
     AutoRouteCandidate,
     SafeModelFailoverMiddleware,
 )
-from octop.infra.agents.providers.health import ModelHealthRegistry
+from octop.infra.agents.providers.health import FailureScope, ModelHealthRegistry
 
 
 def _model(ref: str, cap: int) -> SimpleNamespace:
@@ -483,3 +483,46 @@ async def test_bad_request_400_is_not_retried_even_when_max_retries_nonzero(monk
     )
     assert "[model_call_failed]" in str(response.result[0].content)
     assert handler.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_graph_bubble_up_releases_half_open_reservation(monkeypatch) -> None:
+    """GraphBubbleUp (HITL interrupt/cancel) must not strand a half-open probe.
+
+    A control-flow exception bypasses both record_success and record_failure;
+    without release_attempt the circuit keeps half_open_in_flight=True forever
+    and begin_attempt rejects the model on every later turn.
+    """
+    from langgraph.errors import GraphBubbleUp
+
+    now = 100.0
+    health = ModelHealthRegistry(clock=lambda: now)
+    health.record_failure("p/a", kind="timeout", scope=FailureScope.MODEL)
+    now = 161.0  # cooldown expired; circuit still present, ready for half-open
+
+    models = {"p/a": _model("p/a", 100_000)}
+    middleware = SafeModelFailoverMiddleware(
+        health=health,
+        candidates=lambda _current, _vision: [],
+        model_for_ref=models.__getitem__,
+        max_retries=1,
+        initial_delay=0,
+        max_delay=0,
+        on_failure="error",
+    )
+    monkeypatch.setattr(
+        model_failover,
+        "_configurable",
+        lambda _request: {"model": "p/a", "octop_auto_route": True},
+    )
+    handler = AsyncMock(side_effect=GraphBubbleUp())
+
+    with pytest.raises(GraphBubbleUp):
+        await middleware.awrap_model_call(
+            ModelRequest(model=models["p/a"], messages=[HumanMessage(content="hello")]),
+            handler,
+        )
+
+    # The reservation taken by the aborted probe must have been released.
+    assert health.begin_attempt("p/a")
+    health.release_attempt("p/a")

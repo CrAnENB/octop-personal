@@ -197,3 +197,70 @@ async def test_mobile_screenshot_base64_without_workspace() -> None:
 
     assert "image_base64" in data
     assert "path" not in data
+
+
+@pytest.mark.asyncio
+async def test_mobile_launch_app_rejects_shell_metacharacters() -> None:
+    """Package names are interpolated into a device-side shell command.
+
+    Shell metacharacters must be rejected before shell() is ever called, so an
+    untrusted model/tool argument cannot inject commands on the Android device.
+    """
+    from octop.infra.control.mobile.agent_control import set_mobile_agent_control
+
+    set_mobile_agent_control(enabled=True, device="emulator-5554")
+    user_repo = MagicMock()
+    user_repo.get.return_value = SimpleNamespace(is_admin=False, permissions=["mobile"])
+    with patch("octop.infra.control.mobile.tools.find_adb", return_value="/adb"):
+        tools = build_mobile_tools(_enabled_config(), user_repo=user_repo)
+    launch = _tool_by_name(tools, "mobile_launch_app")
+    try:
+        payloads = [
+            "com.example.app;id",
+            "com.example.app && id",
+            "com.example.app$(id)",
+            "com.example.app`id`",
+            "com.example.app\nid",
+            "com.example.app|id",
+            "com.example.app/id",
+            "com.example app",
+            "../etc/passwd",
+        ]
+        for payload in payloads:
+            with (
+                _configurable(user="1", user_is_admin=False, locale="en", agent_id="agent1"),
+                patch("octop.infra.control.mobile.tools.mobile_status") as status,
+                patch("octop.infra.control.mobile.tools.shell") as shell_fn,
+            ):
+                status.return_value = MagicMock(setup_state="ready", ok=True)
+                out = await launch.ainvoke({"package": payload})
+            assert "error" in json.loads(out), f"payload not rejected: {payload!r}"
+            shell_fn.assert_not_called()
+    finally:
+        set_mobile_agent_control(enabled=False, device=None)
+
+
+@pytest.mark.asyncio
+async def test_mobile_launch_app_accepts_valid_package() -> None:
+    from octop.infra.control.mobile.agent_control import set_mobile_agent_control
+
+    set_mobile_agent_control(enabled=True, device="emulator-5554")
+    user_repo = MagicMock()
+    user_repo.get.return_value = SimpleNamespace(is_admin=False, permissions=["mobile"])
+    with patch("octop.infra.control.mobile.tools.find_adb", return_value="/adb"):
+        tools = build_mobile_tools(_enabled_config(), user_repo=user_repo)
+    launch = _tool_by_name(tools, "mobile_launch_app")
+    try:
+        with (
+            _configurable(user="1", user_is_admin=False, locale="en", agent_id="agent1"),
+            patch("octop.infra.control.mobile.tools.mobile_status") as status,
+            patch("octop.infra.control.mobile.tools.list_devices", return_value=["emulator-5554"]),
+            patch("octop.infra.control.mobile.tools.shell", return_value=(0, "ok")) as shell_fn,
+        ):
+            status.return_value = MagicMock(setup_state="ready", ok=True)
+            out = await launch.ainvoke({"package": "com.android.settings"})
+        assert json.loads(out)["exit_code"] == 0
+        shell_fn.assert_called_once()
+        assert "com.android.settings" in shell_fn.call_args.args[1]
+    finally:
+        set_mobile_agent_control(enabled=False, device=None)

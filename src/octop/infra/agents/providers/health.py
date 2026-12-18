@@ -182,6 +182,20 @@ class ModelHealthRegistry:
             provider_circuit.half_open_in_flight = True
         return True
 
+    def release_attempt(self, ref: str) -> None:
+        """Drop a stale half-open reservation without judging the outcome.
+
+        A half-open probe can be aborted by control-flow exceptions (for example
+        LangGraph ``GraphBubbleUp`` for HITL interrupts/cancellation) that bypass
+        both ``record_success`` and ``record_failure``. Without this release the
+        circuit keeps ``half_open_in_flight=True`` and ``begin_attempt`` rejects
+        the model forever. Callers must invoke this on such abort paths.
+        """
+        provider = self._provider(ref)
+        for circuit in (self._models.get(ref), self._providers.get(provider)):
+            if circuit is not None:
+                circuit.half_open_in_flight = False
+
     def _cooldown(self, failures: int) -> float:
         if failures <= 1:
             return self._base_cooldown_s

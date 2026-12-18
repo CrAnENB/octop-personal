@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Annotated, Any
@@ -28,6 +29,11 @@ MOBILE_UI_DUMP = "mobile_ui_dump"
 MOBILE_HANDOFF = "mobile_handoff_to_user"
 
 _UI_DUMP_PATH = "/sdcard/octop_ui_dump.xml"
+
+# Android package names are passed unquoted to the device-side ``/system/bin/sh``
+# via ``monkey -p <pkg>``. Require a full, strict match so shell metacharacters
+# (``;``, ``$()``, backticks, newlines, glob chars ...) can never reach the shell.
+_ANDROID_PACKAGE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+\Z")
 _MAX_UI_DUMP_CHARS = 48_000
 
 
@@ -171,7 +177,7 @@ def build_mobile_tools(
             _require_ready(config, locale=locale)
             serial = await _resolve_device(device)
             pkg = package.strip()
-            if not pkg or "/" in pkg or " " in pkg:
+            if not _ANDROID_PACKAGE_RE.fullmatch(pkg):
                 raise ValueError("invalid package name")
             code, out = await asyncio.to_thread(
                 shell,

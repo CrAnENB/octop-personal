@@ -234,7 +234,7 @@ class BackendsMixin:
             routes = spec.get("routes")
             children = routes.values() if isinstance(routes, dict) else ()
             return any(
-                AgentManager._spec_is_e2b_compat(child)
+                BackendsMixin._spec_is_e2b_compat(child)
                 for child in (spec.get("default"), *children)
             )
         return False
