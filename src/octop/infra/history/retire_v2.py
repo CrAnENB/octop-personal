@@ -430,7 +430,12 @@ def _read_checkpoint(
 
 
 def _checkpoint_messages(saver: Any, config: dict[str, Any]) -> list[Any] | None:
-    from deepagents._messages_reducer import _messages_delta_reducer  # noqa: PLC0415
+    try:
+        # Newer deepagents re-exports the reducer from langgraph; older ones
+        # ship it under deepagents._messages_reducer. Keep both working.
+        from langgraph.graph.message import _messages_delta_reducer  # noqa: PLC0415
+    except ImportError:  # pragma: no cover - older deepagents deployments
+        from deepagents._messages_reducer import _messages_delta_reducer  # noqa: PLC0415
     from langgraph.channels.delta import DeltaChannel  # noqa: PLC0415
     from langgraph.pregel._checkpoint import channels_from_checkpoint  # noqa: PLC0415
 
