@@ -30,7 +30,7 @@ class _FakeAuxEvent:
 
 
 def test_agent_manager_aux_usage_callback_records_background_source(tmp_path: Path) -> None:
-    pool = SqlitePool(tmp_path / "aux.db")
+    pool = SqlitePool(tmp_path / "aux_usage.db")
     run_migrations(pool)
     users = UserRepo(pool)
     agents = AgentRepo(pool)
