@@ -99,6 +99,11 @@ async def test_enabling_reindexes_documents_when_model_changes(
 ) -> None:
     from octop.api.routers import knowledge_bases
 
+    async def ready(**_kwargs: object) -> str:
+        return "ready"
+
+    monkeypatch.setattr(knowledge_bases, "ensure_local_embedding_deps_async", ready)
+
     settings = {
         "knowledge_bases_enabled": "true",
         "knowledge_embedding_model": "old-model",
