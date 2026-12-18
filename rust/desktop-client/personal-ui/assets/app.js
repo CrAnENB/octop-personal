@@ -499,6 +499,8 @@ function showView(view) {
 const CHAT_STORE_PREFIX = "ferriocto.chat.v1:";
 const CHAT_SESSION_LIMIT = 30;
 const CHAT_MESSAGE_LIMIT = 200;
+// 大窗口模型下 70% 阈值意味着烧掉 9 万 token 才压缩；历史本身超这个预算就提前压。
+const HISTORY_COMPACT_TOKENS = 12000;
 
 function entered() { return !!(state.active || state.guest); }
 function chatScope() {
@@ -1421,6 +1423,27 @@ function compressThreshold() {
   const v = Number(state.settings && state.settings.compressThreshold);
   return Number.isFinite(v) && v >= 30 && v <= 95 ? Math.round(v) : 70;
 }
+/** 自动压缩触发：窗口占比达阈值，或未压缩历史本身超过固定预算。纯函数便于离线断言。 */
+function shouldAutoCompact(used, max, threshold, historyTokens) {
+  if (!Number.isFinite(used) || used < 0 || !Number.isFinite(max) || max <= 0) {
+    return Number.isFinite(historyTokens) && historyTokens > HISTORY_COMPACT_TOKENS;
+  }
+  if (used / max * 100 >= threshold) return true;
+  return Number.isFinite(historyTokens) && historyTokens > HISTORY_COMPACT_TOKENS;
+}
+/** 未压缩历史消息的 token 估算（跳过已压缩、跳过占位气泡）。 */
+function uncompressedHistoryTokens() {
+  const msgs = Array.isArray(state.messages) ? state.messages : [];
+  let total = 0;
+  for (const m of msgs) {
+    if (m.compacted || m.pending) continue;
+    total += estimateTokens(m.content || "");
+    (m.files || []).forEach((f) => {
+      total += estimateTokens((f.text || "") + "\n--- 附件: " + (f.name || "") + " ---\n");
+    });
+  }
+  return total;
+}
 function updateContextRing() {
   const btn = $("ctx-btn");
   const circle = $("ctx-progress");
@@ -1509,7 +1532,7 @@ function renderCtxPanel() {
         <span>自动压缩阈值</span>
         <span class="ctx-thr"><input class="input" id="ctx-threshold" type="number" min="30" max="95" step="5" value="${thr}" /> <span>%</span></span>
       </div>
-      <p class="ctx-setting-hint">经济模式开启时，上下文占用达到阈值会在你发送消息前自动压缩一次，避免后续请求带着越来越长的历史反复计费。关闭后不会自动压缩，仍可手动点上面的按钮。当前阈值 ${thr}% · 上下文窗口 ${fmtTokenK(info.max)} tokens。</p>
+      <p class="ctx-setting-hint">经济模式开启时，上下文占用达到阈值、或未压缩历史超过约 ${fmtTokenK(HISTORY_COMPACT_TOKENS)} tokens（大窗口模型更早触发），会在你发送消息前自动压缩一次，避免后续请求带着越来越长的历史反复计费。关闭后不会自动压缩，仍可手动点上面的按钮。当前阈值 ${thr}% · 上下文窗口 ${fmtTokenK(info.max)} tokens。</p>
     </div>
     <div class="ctx-setting">
       <div class="ctx-setting-row">
@@ -2130,12 +2153,16 @@ async function requestAssistant() {
   // 压缩失败不阻断对话。压缩必须在插入占位气泡之前做，避免重绘打断流式引用。
   if (agentSettings().economyMode !== false) {
     const info = contextInfo();
-    if (info.ratio * 100 >= compressThreshold()) {
+    const historyTok = uncompressedHistoryTokens();
+    if (shouldAutoCompact(info.used, info.max, compressThreshold(), historyTok)) {
       const { start, end } = compactableRange();
       if (end > start) {
-        // 自动压缩至少得省下 5% 窗口的钱，否则不值得多花一次请求（短对话常见）。
-        const minSaved = Math.round(info.max * 0.05);
-        toast("上下文占用 " + info.pct + "%，正在自动压缩…");
+        // 自动压缩至少得省下 5% 的钱，否则不值得多花一次请求（短对话常见）。
+        // 大窗口模型按窗口算门槛过高，取窗口与历史预算的较小者。
+        const minSaved = Math.round(Math.min(info.max, HISTORY_COMPACT_TOKENS) * 0.05);
+        const reason = historyTok > HISTORY_COMPACT_TOKENS && info.ratio * 100 < compressThreshold()
+          ? "历史较长" : "上下文占用 " + info.pct + "%";
+        toast(reason + "，正在自动压缩…");
         await compressContext({ silent: true, auto: true, minSaved });
       }
     }
