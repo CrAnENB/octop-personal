@@ -2287,10 +2287,14 @@ pub async fn security_review_run(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| bad("MODEL_REQUIRED", "model is required"))?
         .to_string();
+    let user_content = security_review::apply_jailbreak_prelude(
+        &format!("请审查以下内容：\n\n---\n{text}\n---"),
+        jailbreak.is_some(),
+    );
     let payload = json!({
         "messages": [
             {"role": "system", "content": prompt},
-            {"role": "user", "content": format!("请审查以下内容：\n\n---\n{text}\n---")},
+            {"role": "user", "content": user_content},
         ],
         "max_tokens": eff.get("max_tokens").and_then(Value::as_u64).unwrap_or(2048),
     });
