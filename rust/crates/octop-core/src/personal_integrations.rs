@@ -36,35 +36,63 @@ fn err(code: &'static str, status: u16, msg: impl Into<String>) -> IntegError {
 /// `.home.arpa` suffixes - are always rejected so a remote page cannot use
 /// this loopback sidecar to reach the local network.
 pub fn is_safe_external_url(url: &str) -> bool {
-    let url = url.trim();
-    let (scheme, rest) = match url.split_once("://") {
-        Some((s, r)) => (s.to_ascii_lowercase(), r),
-        None => return false,
+    let trimmed = url.trim();
+
+    // Parse with the exact same WHATWG parser ureq 2.x uses (the `url` crate).
+    // The old implementation derived the host with string splits, which
+    // disagreed with ureq on `\`: for special schemes a backslash terminates
+    // the authority BEFORE userinfo parsing, so an input such as
+    // `https://127.0.0.1\@github.com/` looked like github.com to the guard
+    // while ureq actually connected to 127.0.0.1 (parser differential SSRF).
+    // Validating the parsed host removes that differential entirely: the host
+    // we check below is the host the network client resolves and connects to.
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
     };
-    if scheme != "https" && scheme != "http" {
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
         return false;
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() {
+
+    // Defence in depth: a raw backslash in the authority is itself a bypass
+    // signal even when the parsed host would otherwise look public. Locate the
+    // authority relative to the scheme colon and reject it there; a backslash
+    // in the path/query after the first `/`, `?` or `#` is harmless.
+    if let Some(scheme_end) = trimmed.find(':') {
+        let after_scheme = &trimmed[scheme_end + 1..];
+        let authority_region = after_scheme.strip_prefix("//").unwrap_or(after_scheme);
+        let authority = authority_region
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("");
+        if authority.contains('\\') {
+            return false;
+        }
+    }
+
+    // userinfo is a common SSRF/obfuscation vector and none of our callers
+    // need it (credentials are supplied out of band). Reject it so forms like
+    // `https://127.0.0.1@github.com/` cannot slip through either.
+    if !parsed.username().is_empty() || parsed.password().is_some() {
         return false;
     }
-    // Reject userinfo tricks such as `github.com@127.0.0.1`.
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    if host_port.is_empty()
-        || host_port.chars().any(|c| c.is_whitespace() || c.is_control())
+
+    // `host_str()` is the exact target the client connects to. For IPv6 this
+    // is the bracket-less address; `is_ip_literal_host` still rejects `:` and
+    // parsed `Ipv6Addr`/`Ipv4Addr` forms (::1, fc00::, mapped v4, ...).
+    let Some(host_raw) = parsed.host_str() else {
+        return false;
+    };
+    if host_raw.is_empty()
+        || host_raw.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return false;
     }
-    if host_port.starts_with('[') {
-        // Bracketed IPv6 literal (::1, fc00::/7, fe80::/10, mapped v4...).
+    // Bracketed IPv6 and any IPv6 notation are never allowed.
+    if host_raw.starts_with('[') || host_raw.contains(':') {
         return false;
     }
-    let host = host_port
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() || !host_looks_public(&host) {
         return false;
     }
@@ -581,6 +609,37 @@ mod tests {
         ] {
             assert!(!is_safe_external_url(bad), "should reject {bad}");
         }
+    }
+
+    #[test]
+    fn is_safe_external_url_rejects_parser_differential() {
+        // Regression: a raw `\` in the authority terminates it for ureq/url
+        // (WHATWG) BEFORE userinfo parsing. The naive old guard instead took
+        // everything after the last `@` as the host, so it saw a public host
+        // while the real connection went to the private address before `\`.
+        // Every payload below must be rejected by the shared guard.
+        for bad in [
+            "https://127.0.0.1\\@github.com/",
+            "http://127.0.0.1\\@github.com:8080/admin",
+            "https://169.254.169.254\\@github.com/latest/meta-data/",
+            "https://10.0.0.5\\@example.com/",
+            "https://metadata.google.internal\\@example.com/",
+            "http://[::1]\\@github.com/",
+        ] {
+            assert!(
+                !is_safe_external_url(bad),
+                "backslash parser-differential bypass must be rejected: {bad}"
+            );
+        }
+
+        // userinfo is rejected in depth even without a backslash. The old
+        // guard allowed this and actually connected to github.com (not an
+        // SSRF on its own), but userinfo is a standard obfuscation vector.
+        assert!(!is_safe_external_url("https://127.0.0.1@github.com/"));
+
+        // Public URLs with neither a backslash nor userinfo stay allowed.
+        assert!(is_safe_external_url("https://example.com/a/b"));
+        assert!(is_safe_external_url("http://github.com/o/r"));
     }
 
     #[test]
