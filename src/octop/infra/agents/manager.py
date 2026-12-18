@@ -1447,9 +1447,10 @@ class AgentManager(LifecycleMixin, MaintenanceMixin, BackendsMixin, McpMixin, Re
             system_prompt = None
             memory = ()
 
+        connector_uid = self._connector_uid_for(row)
         mcp_server_configs: dict[str, Any] = {}
         if not team_host:
-            uid = self._connector_uid_for(row)
+            uid = connector_uid
             if uid is not None:
                 mcp_server_configs = build_mcp_server_configs_for_user(
                     svc=self._connector_svc,
@@ -1597,7 +1598,7 @@ class AgentManager(LifecycleMixin, MaintenanceMixin, BackendsMixin, McpMixin, Re
         applied = policy.apply_to_config(harness_cfg)
         applied = self._apply_team_host_config(applied, row)
         applied = self._merge_agently_write_interrupts(
-            applied, self._connector_uid_for(row) if not team_host else None
+            applied, connector_uid if not team_host else None
         )
         if api_tools:
             from octop.infra.agents.octop_api import write_interrupt_on  # noqa: PLC0415
@@ -1608,13 +1609,13 @@ class AgentManager(LifecycleMixin, MaintenanceMixin, BackendsMixin, McpMixin, Re
         interrupt_on = apply_session_bypass(applied.interrupt_on, self._hitl_session_store)
         if interrupt_on is not applied.interrupt_on:
             applied = replace(applied, interrupt_on=interrupt_on)
+        factory = (
+            self._harness_manager.shared_factory if self._harness_manager is not None else None
+        )
+        get_chat_model = getattr(factory, "get_chat_model", None)
         model_retry = resolve_model_retry(cfg)
         prefix: list[Any] = call_guard_middleware(cfg)
         if model_retry.enabled and applied.model_retry_enabled:
-            factory = (
-                self._harness_manager.shared_factory if self._harness_manager is not None else None
-            )
-            get_chat_model = getattr(factory, "get_chat_model", None)
             if callable(get_chat_model):
                 from octop.infra.agents.middleware.model_failover import (
                     SafeModelFailoverMiddleware,
@@ -1655,10 +1656,6 @@ class AgentManager(LifecycleMixin, MaintenanceMixin, BackendsMixin, McpMixin, Re
             applied,
             tool_guard_rules_dir=str(self._tool_guard_rules.rules_dir),
         )
-        factory = (
-            self._harness_manager.shared_factory if self._harness_manager is not None else None
-        )
-        get_chat_model = getattr(factory, "get_chat_model", None)
         if callable(get_chat_model):
             from octop.infra.agents.middleware.subagent_model_access import (  # noqa: PLC0415
                 SubagentModelGuard,
