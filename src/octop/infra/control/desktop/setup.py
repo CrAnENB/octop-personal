@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Literal
 
 from octop.i18n import tr
+from octop.infra.utils.child_output import decode_child_output
 from octop.infra.utils.posix_compat import geteuid
 from octop.infra.utils.runtime_packages import (
     build_install_commands,
@@ -205,7 +206,6 @@ def _listeners_on_port(port: int) -> list[str] | None:
             proc = subprocess.run(
                 ["ss", "-ltn", f"sport = :{port}"],
                 capture_output=True,
-                text=True,
                 timeout=3,
                 check=False,
             )
@@ -214,7 +214,7 @@ def _listeners_on_port(port: int) -> list[str] | None:
         if proc.returncode != 0:
             return None
         hosts: list[str] = []
-        for line in proc.stdout.splitlines():
+        for line in decode_child_output(proc.stdout).splitlines():
             match = re.search(rf"LISTEN\s+\d+\s+\d+\s+(\S+):{port}\b", line)
             if match:
                 hosts.append(match.group(1))
@@ -225,7 +225,6 @@ def _listeners_on_port(port: int) -> list[str] | None:
             proc = subprocess.run(
                 ["netstat", "-ltn"],
                 capture_output=True,
-                text=True,
                 timeout=3,
                 check=False,
             )
@@ -235,7 +234,7 @@ def _listeners_on_port(port: int) -> list[str] | None:
             return None
         hosts = []
         suffix = f":{port}"
-        for line in proc.stdout.splitlines():
+        for line in decode_child_output(proc.stdout).splitlines():
             if suffix not in line or "LISTEN" not in line:
                 continue
             parts = line.split()
