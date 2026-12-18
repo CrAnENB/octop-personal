@@ -46,6 +46,7 @@ def _assistant_visible(text: str) -> str:
 def _stamp_duration(items: list[ThreadMessageInput], duration_ms: int) -> list[ThreadMessageInput]:
     """Put the turn wall time on the last assistant reply in this projection."""
     fallback: int | None = None
+    fallback_wire: dict[str, Any] | None = None
     for index in range(len(items) - 1, -1, -1):
         item = items[index]
         if item.role not in _ASSISTANT_ROLES:
@@ -60,14 +61,15 @@ def _stamp_duration(items: list[ThreadMessageInput], duration_ms: int) -> list[T
         if data.get("tool_calls"):
             if fallback is None:
                 fallback = index
+                fallback_wire = wire
             continue
         fallback = index
+        fallback_wire = wire
         break
-    if fallback is None:
+    if fallback is None or fallback_wire is None:
         return items
     item = items[fallback]
-    wire = json.loads(item.message_json)
-    data = wire["data"]
+    data = fallback_wire["data"]
     extra = data.get("additional_kwargs")
     if not isinstance(extra, dict):
         extra = {}
@@ -75,7 +77,7 @@ def _stamp_duration(items: list[ThreadMessageInput], duration_ms: int) -> list[T
     extra[_TURN_DURATION_KEY] = duration_ms
     items[fallback] = replace(
         item,
-        message_json=json.dumps(wire, ensure_ascii=False, default=str),
+        message_json=json.dumps(fallback_wire, ensure_ascii=False, default=str),
     )
     return items
 

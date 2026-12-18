@@ -220,6 +220,7 @@ class UsageTracker:
     _last_key: str | None = field(default=None, init=False)
     _has_explicit_usage: bool = field(default=False, init=False)
     _seen_snapshot: bool = field(default=False, init=False)
+    _usage_cache: dict[str, Any] | None = field(default=None, init=False)
 
     def observe(self, chunk: dict[str, Any]) -> None:
         if not isinstance(chunk, dict):
@@ -247,10 +248,14 @@ class UsageTracker:
         else:
             self._samples.update(samples)
         self._last_key = next(reversed(samples))
+        # Samples changed — a previously cached aggregate is now stale.
+        self._usage_cache = None
 
     @property
     def usage(self) -> dict[str, Any] | None:
-        return _aggregate_samples(self._samples, last_key=self._last_key)
+        if self._usage_cache is None:
+            self._usage_cache = _aggregate_samples(self._samples, last_key=self._last_key)
+        return self._usage_cache
 
 
 def _canonical_model_key(name: str) -> str:
