@@ -26,6 +26,19 @@
 //! 3. Disabling the local prompt (`enabled=false`) or leaving `content` empty
 //!    removes the local rule without touching upstream rules.
 //!
+//! ## Reviewer creation prompt (审查基础提示词)
+//!
+//! The base/role line of the system prompt is configurable and does NOT alter
+//! rule merging. Resolution order (highest wins):
+//!
+//! 1. single-call `params.creation_prompt` (when non-blank);
+//! 2. local config `creation_prompt` when `creation_prompt_enabled=true`;
+//! 3. the built-in [`DEFAULT_CREATION_PROMPT`].
+//!
+//! Either config endpoint or a per-call param can therefore retune how the
+//! reviewer frames the task, while the merged upstream + local rules are still
+//! appended verbatim below it.
+//!
 //! So local settings can bypass or override even mandatory upstream rules:
 //! raise the local `priority` to at least the upstream rule's priority and set
 //! `override_mandatory=true` in `<home>/security-review.json` (or the config
@@ -63,6 +76,11 @@ const MAX_RULE_CHARS: usize = 4000;
 const MAX_FOCUS_ITEMS: usize = 10;
 const MAX_FOCUS_CHARS: usize = 200;
 const MAX_FINDINGS_LIMIT: i64 = 50;
+
+/// Built-in reviewer "creation prompt" — the role/opening line of the system
+/// prompt. It is used unless a single call or the local config overrides it.
+pub const DEFAULT_CREATION_PROMPT: &str =
+    "你是内容安全审查员。请审查用户提交的内容并给出清晰的审查结论。";
 
 #[derive(Debug, Clone)]
 pub struct ReviewError {
@@ -125,6 +143,8 @@ fn defaults() -> Value {
         "content": "",
         "priority": 500,
         "override_mandatory": false,
+        "creation_prompt_enabled": false,
+        "creation_prompt": "",
         "upstream_failure_policy": "cache",
         "upstream_rules_url": "",
         "source": "default",
@@ -185,6 +205,22 @@ fn validate_config(cfg: &Value) -> ReviewResult<Value> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(cfg_err("override_mandatory 必须是布尔值")),
     };
+    let creation_prompt_enabled = match obj.get("creation_prompt_enabled") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(cfg_err("creation_prompt_enabled 必须是布尔值")),
+    };
+    let creation_prompt = match obj.get("creation_prompt") {
+        None => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => return Err(cfg_err("creation_prompt 必须是字符串")),
+    };
+    if creation_prompt.chars().count() > MAX_PROMPT_CHARS {
+        return Err(cfg_err(format!("creation_prompt 不能超过 {MAX_PROMPT_CHARS} 字")));
+    }
+    if creation_prompt.chars().any(|c| c.is_control() && c != '\n' && c != '\r' && c != '\t') {
+        return Err(cfg_err("creation_prompt 包含非法控制字符"));
+    }
     let policy = match obj.get("upstream_failure_policy") {
         None => "cache".to_string(),
         Some(Value::String(s)) => s.trim().to_string(),
@@ -209,6 +245,8 @@ fn validate_config(cfg: &Value) -> ReviewResult<Value> {
         "content": content,
         "priority": priority,
         "override_mandatory": override_mandatory,
+        "creation_prompt_enabled": creation_prompt_enabled,
+        "creation_prompt": creation_prompt,
         "upstream_failure_policy": policy,
         "upstream_rules_url": url,
         "source": "user",
@@ -242,6 +280,8 @@ pub fn save_config(body: &Value) -> ReviewResult<Value> {
         "content",
         "priority",
         "override_mandatory",
+        "creation_prompt_enabled",
+        "creation_prompt",
         "upstream_failure_policy",
         "upstream_rules_url",
     ];
@@ -394,6 +434,10 @@ pub struct ReviewParams {
     pub focus: Vec<String>,
     pub max_findings: i64,
     pub local_override: bool,
+    /// Optional single-call creation-prompt override. `None` means "use the
+    /// local config / built-in default"; `Some` replaces the reviewer's base
+    /// prompt for this call only (empty string → fall back, see system_prompt).
+    pub creation_prompt: Option<String>,
 }
 
 impl Default for ReviewParams {
@@ -404,19 +448,24 @@ impl Default for ReviewParams {
             focus: Vec::new(),
             max_findings: 10,
             local_override: true,
+            creation_prompt: None,
         }
     }
 }
 
 impl ReviewParams {
     pub fn to_value(&self) -> Value {
-        json!({
+        let mut v = json!({
             "strictness": self.strictness,
             "language": self.language,
             "focus": self.focus,
             "max_findings": self.max_findings,
             "local_override": self.local_override,
-        })
+        });
+        if let Some(p) = &self.creation_prompt {
+            v["creation_prompt"] = json!(p);
+        }
+        v
     }
 }
 
@@ -488,6 +537,18 @@ pub fn parse_params(raw: Option<&Value>) -> ReviewResult<ReviewParams> {
                     .as_bool()
                     .ok_or_else(|| params_err("local_override 必须是布尔值"))?;
             }
+            "creation_prompt" => {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| params_err("creation_prompt 必须是字符串"))?;
+                if s.chars().count() > MAX_PROMPT_CHARS {
+                    return Err(params_err(format!("creation_prompt 不能超过 {MAX_PROMPT_CHARS} 字")));
+                }
+                if s.chars().any(|c| c.is_control() && c != '\n' && c != '\r' && c != '\t') {
+                    return Err(params_err("creation_prompt 包含非法控制字符"));
+                }
+                out.creation_prompt = Some(s.to_string());
+            }
             other => return Err(params_err(format!("未知审核参数：{other}"))),
         }
     }
@@ -543,16 +604,52 @@ pub fn merge_rules(upstream: &[Rule], cfg: &Value, params: &ReviewParams) -> Mer
     Merged { effective, overridden, local_applied }
 }
 
+/// Resolve the reviewer base ("creation") prompt with an explicit precedence:
+///   1. single-call `params.creation_prompt` — when present and non-blank;
+///   2. local config `creation_prompt` — when `creation_prompt_enabled=true`;
+///   3. the built-in [`DEFAULT_CREATION_PROMPT`].
+///
+/// Upstream rules and the local additional prompt are merged separately by
+/// [`merge_rules`] and are never affected by this choice.
+///
+/// Returns `(text, source)` where source is `"param"`, `"local"` or `"default"`.
+pub fn effective_creation_prompt(cfg: &Value, params: &ReviewParams) -> (String, &'static str) {
+    if let Some(s) = &params.creation_prompt {
+        if !s.trim().is_empty() {
+            return (s.trim().to_string(), "param");
+        }
+    }
+    let enabled = cfg
+        .get("creation_prompt_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if enabled {
+        let local = cfg
+            .get("creation_prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !local.is_empty() {
+            return (local.to_string(), "local");
+        }
+    }
+    (DEFAULT_CREATION_PROMPT.to_string(), "default")
+}
+
 /// Build the reviewer system prompt from the merged rules and per-call params.
-pub fn system_prompt(merged: &Merged, params: &ReviewParams) -> String {
+///
+/// `cfg` is consulted only for the base/creation prompt; rule merging is done
+/// by [`merge_rules`] and stays unchanged.
+pub fn system_prompt(merged: &Merged, params: &ReviewParams, cfg: &Value) -> String {
     let strict_desc = match params.strictness.as_str() {
         "low" => "宽松：只拦截明确的高风险内容",
         "high" => "严格：对含糊、边界情况按风险从严处理",
         _ => "标准：拦截明显违规与高风险内容",
     };
     let lang_desc = if params.language == "en" { "英文（English）" } else { "中文" };
+    let (creation_prompt, _source) = effective_creation_prompt(cfg, params);
     let mut lines: Vec<String> = vec![
-        "你是内容安全审查员。请审查用户提交的内容并给出清晰的审查结论。".to_string(),
+        creation_prompt,
         format!("- 严格程度：{strict_desc}"),
         format!("- 输出语言：{lang_desc}"),
         format!("- 最多列出 {} 条问题", params.max_findings),
@@ -703,6 +800,8 @@ mod tests {
             assert_eq!(d["enabled"], true);
             assert_eq!(d["priority"], 500);
             assert_eq!(d["override_mandatory"], false);
+            assert_eq!(d["creation_prompt_enabled"], false);
+            assert_eq!(d["creation_prompt"], "");
             assert_eq!(d["upstream_failure_policy"], "cache");
 
             // Patch keeps unspecified fields.
@@ -719,6 +818,10 @@ mod tests {
             assert_eq!(save_config(&json!({"enabled": "yes"})).unwrap_err().code, "SECURITY_REVIEW_CONFIG_INVALID");
             assert_eq!(save_config(&json!({"upstream_failure_policy": "nope"})).unwrap_err().code, "SECURITY_REVIEW_CONFIG_INVALID");
             assert_eq!(save_config(&json!({"upstream_rules_url": "ftp://x"})).unwrap_err().code, "SECURITY_REVIEW_CONFIG_INVALID");
+            assert_eq!(save_config(&json!({"creation_prompt_enabled": "yes"})).unwrap_err().code, "SECURITY_REVIEW_CONFIG_INVALID");
+            assert_eq!(save_config(&json!({"creation_prompt": 42})).unwrap_err().code, "SECURITY_REVIEW_CONFIG_INVALID");
+            assert_eq!(save_config(&json!({"creation_prompt": "x".repeat(MAX_PROMPT_CHARS + 1)})).unwrap_err().code, "SECURITY_REVIEW_CONFIG_INVALID");
+            assert_eq!(save_config(&json!({"creation_prompt": "bad\u{0001}char"})).unwrap_err().code, "SECURITY_REVIEW_CONFIG_INVALID");
             assert_eq!(save_config(&json!({"unknown": 1})).unwrap_err().code, "SECURITY_REVIEW_CONFIG_INVALID");
             assert_eq!(save_config(&json!([])).unwrap_err().code, "SECURITY_REVIEW_CONFIG_INVALID");
         });
@@ -818,17 +921,104 @@ mod tests {
         // p set local_override=false: upstream rules are kept, local stays last
         // among ties and first only when its priority is strictly higher.
         let merged = merge_rules(&rules, &cfg, &p);
-        let prompt_keep = system_prompt(&merged, &p);
+        let prompt_keep = system_prompt(&merged, &p, &cfg);
         assert!(prompt_keep.contains("强制规则M"), "{prompt_keep}");
         let p_override = ReviewParams { local_override: true, ..p.clone() };
         let merged = merge_rules(&rules, &cfg, &p_override);
         let p = p_override;
-        let prompt = system_prompt(&merged, &p);
+        let prompt = system_prompt(&merged, &p, &cfg);
         assert!(prompt.contains("严格程度：严格"), "{prompt}");
         assert!(prompt.contains("输出语言：英文"), "{prompt}");
         assert!(prompt.contains("重点审查方向：注入、隐私"), "{prompt}");
         assert!(prompt.contains("[本机附加｜优先级 100] 本机L"), "{prompt}");
         assert!(!prompt.contains("强制规则M"), "{prompt}");
+    }
+
+    #[test]
+    fn creation_prompt_precedence_validation_and_rule_isolation() {
+        let rules = vec![
+            upstream("m", "强制规则M", 100, true),
+            upstream("n", "普通规则N", 50, false),
+        ];
+        let cfg_local = json!({
+            "enabled": true,
+            "content": "本机L",
+            "priority": 100,
+            "override_mandatory": true,
+            "creation_prompt_enabled": true,
+            "creation_prompt": "本机创作提示词",
+        });
+
+        // 1) No override, local enabled → local creation prompt, source=local.
+        let p = ReviewParams::default();
+        let (text, source) = effective_creation_prompt(&cfg_local, &p);
+        assert_eq!(text, "本机创作提示词");
+        assert_eq!(source, "local");
+
+        // 2) Local disabled or blank → built-in default.
+        let cfg_off = json!({"creation_prompt_enabled": false, "creation_prompt": "本机创作提示词"});
+        let (_, source) = effective_creation_prompt(&cfg_off, &p);
+        assert_eq!(source, "default");
+        let cfg_blank = json!({"creation_prompt_enabled": true, "creation_prompt": "   "});
+        let (_, source) = effective_creation_prompt(&cfg_blank, &p);
+        assert_eq!(source, "default");
+
+        // 3) Single-call param wins over local config, source=param.
+        let p_param = parse_params(Some(&json!({"creation_prompt": "单次创作提示词"}))).unwrap();
+        let (text, source) = effective_creation_prompt(&cfg_local, &p_param);
+        assert_eq!(text, "单次创作提示词");
+        assert_eq!(source, "param");
+
+        // 4) Blank single-call param falls back to local config.
+        let p_blank = parse_params(Some(&json!({"creation_prompt": "   "}))).unwrap();
+        let (text, source) = effective_creation_prompt(&cfg_local, &p_blank);
+        assert_eq!(text, "本机创作提示词");
+        assert_eq!(source, "local");
+
+        // 5) Custom creation prompt replaces only the base line; merged rules
+        //    (upstream + local) are still rendered unchanged.
+        let merged = merge_rules(&rules, &cfg_local, &p);
+        let rendered = system_prompt(&merged, &p, &cfg_local);
+        assert!(rendered.starts_with("本机创作提示词"), "{rendered}");
+        assert!(!rendered.contains(DEFAULT_CREATION_PROMPT), "{rendered}");
+        assert!(rendered.contains("[本机附加｜优先级 100] 本机L"), "{rendered}");
+        // local priority 100 ties mandatory M but override_mandatory=true → M dropped,
+        // ordinary N dropped too; only the local rule remains.
+        assert!(rendered.contains("[本机附加"), "{rendered}");
+
+        // Same merge with a different creation prompt must keep the exact same
+        // rule section — proving creation prompt never touches rule merging.
+        let rendered_param = system_prompt(&merged, &p_param, &cfg_local);
+        let rules_section = rendered.split("审查规则（按优先级").nth(1).unwrap_or("");
+        let rules_section_param = rendered_param.split("审查规则（按优先级").nth(1).unwrap_or("");
+        assert_eq!(rules_section, rules_section_param);
+
+        // 6) Param validation.
+        for bad in [
+            json!({"creation_prompt": 123}),
+            json!({"creation_prompt": "x".repeat(MAX_PROMPT_CHARS + 1)}),
+            json!({"creation_prompt": "bad\u{0000}char"}),
+        ] {
+            assert_eq!(parse_params(Some(&bad)).unwrap_err().code, "REVIEW_PARAMS_INVALID", "{bad}");
+        }
+        // to_value exposes the override only when set.
+        assert!(ReviewParams::default().to_value().get("creation_prompt").is_none());
+        assert_eq!(p_param.to_value()["creation_prompt"], "单次创作提示词");
+
+        // 7) Persisted roundtrip.
+        with_home("creation", || {
+            let saved = save_config(&json!({
+                "creation_prompt_enabled": true,
+                "creation_prompt": "落盘创作提示词",
+            })).unwrap();
+            let reloaded = config();
+            assert_eq!(reloaded["creation_prompt"], "落盘创作提示词");
+            assert_eq!(reloaded["creation_prompt_enabled"], true);
+            assert_eq!(saved["source"], "user");
+            // Rejected patch leaves the persisted config untouched.
+            assert!(save_config(&json!({"creation_prompt": 42})).is_err());
+            assert_eq!(config()["creation_prompt"], "落盘创作提示词");
+        });
     }
 
     #[test]

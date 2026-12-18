@@ -2270,7 +2270,9 @@ pub async fn security_review_run(
     .map_err(review_err)?;
 
     let merged = security_review::merge_rules(&upstream.rules, &cfg, &params);
-    let prompt = security_review::system_prompt(&merged, &params);
+    let (creation_prompt, creation_prompt_source) =
+        security_review::effective_creation_prompt(&cfg, &params);
+    let prompt = security_review::system_prompt(&merged, &params, &cfg);
 
     // Model selection mirrors the prompt-assist call: a dedicated prompt-enhance
     // model wins when configured, otherwise `model` in the request body.
@@ -2335,6 +2337,8 @@ pub async fn security_review_run(
         "ok": true,
         "review": review_text,
         "params": params.to_value(),
+        "creation_prompt": creation_prompt,
+        "creation_prompt_source": creation_prompt_source,
         "rules": {
             "source": upstream.source,
             "degraded": upstream.degraded,

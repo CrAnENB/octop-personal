@@ -10177,9 +10177,49 @@ async function checkSecurityCommand() {
   try { const r = await api("/api/personal/integrations/check-command", "POST", { command: $("sec-cmd").value }); out.textContent = JSON.stringify(r, null, 2); }
   catch (e) { out.textContent = `错误：${e.message}`; }
 }
+/* 安全审查提示词配置：上游规则始终参与，本机只调整基础角色/附加规则/优先级。 */
+async function loadSecurityReviewConfig() {
+  const msg = $("sr-msg"); if (msg) msg.hidden = true;
+  try {
+    const d = await api("/api/personal/security-review");
+    const s = (d && d.settings) || {};
+    $("sr-enabled").checked = s.enabled !== false;
+    $("sr-content").value = s.content || "";
+    $("sr-priority").value = s.priority == null ? 500 : s.priority;
+    $("sr-override-mandatory").checked = !!s.override_mandatory;
+    $("sr-creation-enabled").checked = !!s.creation_prompt_enabled;
+    $("sr-creation").value = s.creation_prompt || "";
+    $("sr-policy").value = s.upstream_failure_policy || "cache";
+    $("sr-upstream-url").value = s.upstream_rules_url || "";
+  } catch (e) {
+    if (msg) { msg.textContent = "读取审查配置失败：" + ((e && e.message) || e); msg.hidden = false; }
+  }
+}
+
+async function saveSecurityReviewConfig() {
+  const msg = $("sr-msg"); if (msg) msg.hidden = true;
+  const body = {
+    enabled: $("sr-enabled").checked,
+    content: $("sr-content").value,
+    priority: Number($("sr-priority").value || 500),
+    override_mandatory: $("sr-override-mandatory").checked,
+    creation_prompt_enabled: $("sr-creation-enabled").checked,
+    creation_prompt: $("sr-creation").value,
+    upstream_failure_policy: $("sr-policy").value,
+    upstream_rules_url: $("sr-upstream-url").value.trim(),
+  };
+  try {
+    await api("/api/personal/security-review", "PUT", body);
+    toast("安全审查提示词已保存");
+  } catch (e) {
+    if (msg) { msg.textContent = "保存失败：" + ((e && e.message) || e); msg.hidden = false; }
+  }
+}
+
 async function loadSecurityWindow() {
   await refreshSecurityBadge();
   await loadSecurityGuardConfig();
+  await loadSecurityReviewConfig();
   await loadSecurityApprovals();
 }
 /* 待处理审批（/api/personal/ops/approvals）：模型在默认权限下调用需审批工具时生成。
@@ -10242,6 +10282,8 @@ async function decideSecurityApproval(id, approve, btn) {
   if ($("sec-guard-refresh")) $("sec-guard-refresh").addEventListener("click", () => void loadSecurityGuardConfig());
   if ($("sec-guard-save")) $("sec-guard-save").addEventListener("click", saveSecurityGuardConfig);
   if ($("sec-check-cmd")) $("sec-check-cmd").addEventListener("click", checkSecurityCommand);
+  if ($("sec-review-refresh")) $("sec-review-refresh").addEventListener("click", () => void loadSecurityReviewConfig());
+  if ($("sec-review-save")) $("sec-review-save").addEventListener("click", saveSecurityReviewConfig);
   if ($("sec-approvals-refresh")) $("sec-approvals-refresh").addEventListener("click", () => void loadSecurityApprovals());
 })();
 
