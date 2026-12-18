@@ -597,30 +597,40 @@ pub fn search(query: &str, base_id: Option<&str>, limit: usize) -> Value {
     if total == 0 {
         return json!({"ok": true, "hits": [], "total_chunks": 0});
     }
-    // idf over all chunks for each query token (computed once per token).
+    // Single scan over the chunk/token matrix. Each chunk string used to be
+    // scanned twice: `contains` for document frequency, then `matches().count()`
+    // for term frequency. Since `contains(token) == matches(token).count() > 0`,
+    // one count feeds both; collect tf per chunk and accumulate df together.
+    // Floating-point order is unchanged, so output stays byte-identical.
     let n_f = total as f64;
-    let terms: Vec<(&str, f64)> = tokens
+    let token_len = tokens.len();
+    let mut dfs = vec![0usize; token_len];
+    let mut tfs: Vec<Vec<usize>> = Vec::with_capacity(chunks.len());
+    for chunk in &chunks {
+        let lower = chunk.lower.as_str();
+        let mut row = Vec::with_capacity(token_len);
+        for (ti, token) in tokens.iter().enumerate() {
+            let tf = lower.matches(token.as_str()).count().min(5);
+            if tf > 0 {
+                dfs[ti] += 1;
+            }
+            row.push(tf);
+        }
+        tfs.push(row);
+    }
+    let idfs: Vec<f64> = dfs
         .iter()
-        .map(|token| {
-            let df = chunks
-                .iter()
-                .filter(|c| c.lower.contains(token.as_str()))
-                .count();
-            let idf = ((n_f + 1.0) / (df as f64 + 1.0)).ln() + 1.0;
-            (token.as_str(), idf)
-        })
+        .map(|df| ((n_f + 1.0) / (*df as f64 + 1.0)).ln() + 1.0)
         .collect();
     let mut scored: Vec<(f64, usize)> = Vec::new();
     for (idx, chunk) in chunks.iter().enumerate() {
-        let lower = chunk.lower.as_str();
         let len_norm = ((chunk.lower_chars as f64) / 300.0).sqrt().max(1.0);
         let mut score = 0.0f64;
         let mut hits = 0usize;
-        for (token, idf) in &terms {
-            let tf = lower.matches(*token).count().min(5);
-            if tf > 0 {
+        for (ti, tf) in tfs[idx].iter().enumerate() {
+            if *tf > 0 {
                 hits += 1;
-                score += (tf as f64 * *idf) / len_norm;
+                score += (*tf as f64 * idfs[ti]) / len_norm;
             }
         }
         // reward chunks matching more distinct query terms
