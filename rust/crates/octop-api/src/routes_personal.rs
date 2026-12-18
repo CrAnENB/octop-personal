@@ -22,6 +22,7 @@ use octop_core::personal_knowledge as knowledge;
 use octop_core::personal_knowledge_market as knowledge_market;
 use octop_core::personal_memory as memory;
 use octop_core::personal_skills as skills;
+use octop_core::personal_prompt_augment as prompt_augment;
 use octop_core::personal_slash as slash;
 use octop_core::personal_tasks as tasks;
 use octop_core::personal_tool_catalog as tool_catalog;
@@ -439,9 +440,7 @@ pub async fn official_chat(Json(body): Json<Value>) -> Result<Json<Value>> {
         return Err(bad("MESSAGES_REQUIRED", "messages is required"));
     }
     let (mut body, reasoning_mode, reasoning_effort) = wb::take_reasoning(&body);
-    skills::augment_chat_body(&mut body);
-    memory::augment_chat_body(&mut body);
-    knowledge::augment_chat_body(&mut body);
+    prompt_augment::augment_chat_prompts(&mut body);
     wb::apply_official_reasoning(&mut body, reasoning_mode.as_deref(), reasoning_effort.as_deref());
     let request_id = chat_request_id(&body);
     let debit_model = model.clone();
@@ -1543,9 +1542,7 @@ pub async fn chat(
     let supports_images = body.get("supports_images").and_then(Value::as_bool).unwrap_or(false);
     let image_report = uploads::inject_images(&mut body, supports_images).map_err(upload_err)?;
     if let Some(map) = body.as_object_mut() { map.remove("supports_images"); }
-    skills::augment_chat_body(&mut body);
-    memory::augment_chat_body(&mut body);
-    knowledge::augment_chat_body(&mut body);
+    prompt_augment::augment_chat_prompts(&mut body);
     augment_chat_tools(&mut body, &image_report);
     let (provider_name, model_id) = match model.split_once('/') {
         Some(("official", id)) | Some(("workbuddy", id)) => (None, id.to_string()),
@@ -1692,9 +1689,7 @@ pub async fn chat_stream(
     let supports_images = body.get("supports_images").and_then(Value::as_bool).unwrap_or(false);
     let image_report = uploads::inject_images(&mut body, supports_images).map_err(upload_err)?;
     if let Some(map) = body.as_object_mut() { map.remove("supports_images"); }
-    skills::augment_chat_body(&mut body);
-    memory::augment_chat_body(&mut body);
-    knowledge::augment_chat_body(&mut body);
+    prompt_augment::augment_chat_prompts(&mut body);
     augment_chat_tools(&mut body, &image_report);
     let (provider_name, model_id) = match model.split_once('/') {
         Some(("official", id)) | Some(("workbuddy", id)) => (None, id.to_string()),
@@ -2929,9 +2924,7 @@ fn run_task_blocking(state: &AppState, task: &Value) -> std::result::Result<Stri
         "messages": [{"role": "user", "content": prompt}],
     });
     let (mut body, reasoning_mode, reasoning_effort) = wb::take_reasoning(&raw);
-    skills::augment_chat_body(&mut body);
-    memory::augment_chat_body(&mut body);
-    knowledge::augment_chat_body(&mut body);
+    prompt_augment::augment_chat_prompts(&mut body);
     let (provider_name, model_id) = match model.split_once('/') {
         Some(("official", id)) | Some(("workbuddy", id)) => (None, id.to_string()),
         Some((p, id)) => (Some(p.to_string()), id.to_string()),

@@ -56,6 +56,7 @@ pub mod personal_workbuddy_transfer;
 pub mod personal_home_migration;
 pub mod personal_ops;
 pub mod personal_memory;
+pub mod personal_prompt_augment;
 pub mod personal_prompt_enhance;
 pub mod personal_retrieval;
 pub mod personal_security_review;

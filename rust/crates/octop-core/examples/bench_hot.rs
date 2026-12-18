@@ -234,21 +234,68 @@ fn main() {
         active,
     );
 
-    // Full chat augmentation chain (what every /chat request pays).
+    // Full chat augmentation chain: old three serial appends vs one-pass.
+    // Both must produce byte-identical bodies; compare hashes and timing.
     let t = Instant::now();
-    let mut combined = 0usize;
+    let mut old_b = body.clone();
     for _ in 0..iters {
         let mut b = body.clone();
         octop_core::personal_skills::augment_chat_body(&mut b);
         octop_core::personal_memory::augment_chat_body(&mut b);
         octop_core::personal_knowledge::augment_chat_body(&mut b);
-        combined = b["messages"][0]["content"].as_str().unwrap_or("").len();
+        old_b = b;
+    }
+    let old_ms = t.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+    let old_system_len = old_b["messages"][0]["content"].as_str().unwrap_or("").len();
+    let t = Instant::now();
+    let mut new_b = body.clone();
+    for _ in 0..iters {
+        let mut b = body.clone();
+        octop_core::personal_prompt_augment::augment_chat_prompts(&mut b);
+        new_b = b;
+    }
+    let new_ms = t.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+    println!(
+        "augmentation old {:.2} ms -> one-pass {:.2} ms | system_len={} old==new={} hash={:016x}",
+        old_ms,
+        new_ms,
+        old_system_len,
+        old_b == new_b,
+        hash_str(&new_b.to_string()),
+    );
+
+    // Model-call tax: run_agent_loop clones the fully augmented body once per
+    // tool round, and each call serialises it for the upstream request.
+    let mut full_body = body.clone();
+    octop_core::personal_prompt_augment::augment_chat_prompts(&mut full_body);
+    let body_bytes = full_body.to_string().len();
+
+    let t = Instant::now();
+    let mut sink = 0usize;
+    for _ in 0..iters {
+        let round = full_body.clone();
+        if let Some(map) = round.as_object() {
+            sink += map.get("messages").map(|m| m.to_string().len()).unwrap_or(0);
+        }
     }
     let elapsed = t.elapsed();
     println!(
-        "chat augmentation chain avg {:.2} ms | system_len={}",
+        "agent-loop body.clone() avg {:.3} ms | body_bytes={} sink={}",
         elapsed.as_secs_f64() * 1000.0 / iters as f64,
-        combined,
+        body_bytes,
+        sink,
+    );
+
+    let t = Instant::now();
+    let mut serialized = 0usize;
+    for _ in 0..iters {
+        serialized = serde_json::to_vec(&full_body).map(|v| v.len()).unwrap_or(0);
+    }
+    let elapsed = t.elapsed();
+    println!(
+        "body serialize avg {:.3} ms | bytes={}",
+        elapsed.as_secs_f64() * 1000.0 / iters as f64,
+        serialized,
     );
 
     let _ = std::fs::remove_dir_all(&root);
