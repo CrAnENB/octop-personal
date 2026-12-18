@@ -2186,3 +2186,22 @@ html[data-theme="dark"] .toast { background: #f3f4f6; color: #111827; }
   background: var(--bg-secondary); border: 1px solid var(--border-secondary);
 }
 .msg.assistant .compact-chip { margin-bottom: 0; }
+
+/* ── 聊天模式选择器 ─────────────────────────────────────────────────── */
+.mode-pill .mode-pill-ic { font-size: 13px; opacity: .85; }
+.mode-popover { position: fixed; z-index: 200; width: 260px; padding: 8px; }
+.mode-popover .popover-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 2px 4px 8px; font-weight: 600; color: var(--text-primary);
+}
+.mode-pop-list { max-height: 320px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+.mode-opt {
+  display: flex; align-items: center; gap: 6px; width: 100%; padding: 8px 10px;
+  border: none; border-radius: 6px; background: transparent; color: var(--text-primary);
+  text-align: left; font: inherit; font-size: 13px; cursor: pointer;
+}
+.mode-opt:hover { background: var(--bg-hover); }
+.mode-opt.active { background: var(--brand-soft, var(--bg-hover)); color: var(--brand, var(--text-primary)); }
+.mode-opt-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mode-pop-actions { border-top: 1px solid var(--border-secondary); margin-top: 6px; padding-top: 8px; text-align: center; }
+.chip { padding: 1px 7px; border-radius: 999px; background: var(--chip-bg, var(--bg-secondary)); color: var(--text-secondary); font-size: 11px; }

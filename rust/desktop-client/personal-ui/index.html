@@ -119,6 +119,7 @@
             <button class="side-item" data-view="skills" title="技能"><svg class="ic"><use href="#i-package"/></svg><span class="side-label">技能</span></button>
             <button class="side-item" data-view="knowledge" title="知识库"><svg class="ic"><use href="#i-book"/></svg><span class="side-label">知识库</span></button>
             <button class="side-item" data-view="experts" title="专家"><svg class="ic"><use href="#i-user"/></svg><span class="side-label">专家</span></button>
+            <button class="side-item" data-view="modes" title="聊天模式"><svg class="ic"><use href="#i-brain"/></svg><span class="side-label">模式</span></button>
             <button class="side-item" data-view="tasks" title="定时任务"><svg class="ic"><use href="#i-clock"/></svg><span class="side-label">定时任务</span></button>
             <button class="side-item" data-view="connectors" title="连接器"><svg class="ic"><use href="#i-link"/></svg><span class="side-label">连接器</span></button>
           </div>
@@ -185,6 +186,18 @@
                   <span id="expert-btn-label">专家</span>
                   <svg class="ic chev"><use href="#i-chev-down"/></svg>
                 </button>
+                <button class="pill-btn mode-pill" id="mode-btn" type="button" title="聊天模式（PTC / 极简 / 创造 / 自定义）">
+                  <span class="mode-pill-ic">⚙</span>
+                  <span id="mode-btn-label">标准</span>
+                  <svg class="ic chev"><use href="#i-chev-down"/></svg>
+                </button>
+                <div class="popover mode-popover" id="mode-popover" hidden>
+                  <div class="popover-head"><span>聊天模式</span><button class="icon-btn" id="mode-popover-close" type="button" title="关闭">×</button></div>
+                  <div class="mode-pop-list" id="mode-pop-list"></div>
+                  <div class="mode-pop-actions">
+                    <button class="btn ghost small" id="mode-manage-btn" type="button">管理模式</button>
+                  </div>
+                </div>
                 <button class="pill-btn account-pill" id="chat-account-btn" type="button" title="本对话使用哪个 WorkBuddy 账号的积分" aria-label="本对话账号">
                   <svg class="ic"><use href="#i-key"/></svg>
                   <span id="chat-account-label">使用当前账号</span>
@@ -566,6 +579,59 @@
                 <p class="hint inline" id="expert-market-msg"></p>
                 <div id="expert-market-list" class="mk-grid"></div>
               </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 聊天模式 -->
+        <section class="view" id="view-modes">
+          <div class="view-body">
+            <div class="card">
+              <div class="card-head">
+                <h2>聊天模式</h2>
+                <span class="hint inline" id="modes-msg"></span>
+              </div>
+              <p class="hint">模式是一组工具策略加一段系统提示词，切换只影响新会话。内置四种（标准 / PTC / 极简 / 创造）只读，可另存为副本后修改。配置保存在本机 <code>~/.ferriocto/modes.json</code>。</p>
+              <div id="modes-list" class="memory-list"></div>
+            </div>
+            <div class="card">
+              <div class="card-head"><h2 id="mode-form-title">新建模式</h2></div>
+              <div class="row">
+                <input id="mode-id" class="input" type="text" placeholder="id（小写字母开头，如 my-mode）" autocomplete="off" />
+                <input id="mode-name" class="input" type="text" placeholder="名称" autocomplete="off" />
+              </div>
+              <div class="row">
+                <input id="mode-summary" class="input" type="text" placeholder="简介（可选）" autocomplete="off" />
+              </div>
+              <textarea id="mode-prompt" class="input" rows="4" placeholder="系统提示词（追加到基础人设之后，≤8000 字）"></textarea>
+              <div class="row">
+                <label class="check-inline"><span>工具策略</span></label>
+                <select id="mode-strategy" class="input">
+                  <option value="preset_base">预设全集（可配禁用）</option>
+                  <option value="whitelist">白名单</option>
+                  <option value="blacklist">黑名单</option>
+                </select>
+              </div>
+              <div class="row">
+                <input id="mode-tools" class="input" type="text" placeholder="工具名，逗号分隔（白名单/黑名单用；留空则不限制）" autocomplete="off" />
+              </div>
+              <div class="row">
+                <label class="check-inline"><input type="checkbox" id="mode-code" /> 启用代码模式（脚本编排，走 shell 审批）</label>
+              </div>
+              <div class="row">
+                <button class="btn primary" id="mode-save-btn" type="button">保存模式</button>
+                <button class="btn ghost" id="mode-reset-btn" type="button">清空表单</button>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head"><h2>导入 / 导出</h2></div>
+              <p class="hint">支持本产品原生模式 JSON，或 DeepSeek Harness 预设 JSON（自动适配字段）。导入前先校验，全部通过才写盘。</p>
+              <textarea id="mode-import-text" class="input" rows="5" placeholder="粘贴模式 JSON…"></textarea>
+              <div class="row">
+                <button class="btn" id="mode-import-preview" type="button">校验预览</button>
+                <button class="btn primary" id="mode-import-commit" type="button" hidden>确认导入</button>
+              </div>
+              <p class="hint inline" id="mode-import-msg"></p>
             </div>
           </div>
         </section>

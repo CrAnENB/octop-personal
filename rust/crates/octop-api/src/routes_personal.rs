@@ -24,6 +24,7 @@ use octop_core::personal_memory as memory;
 use octop_core::personal_skills as skills;
 use octop_core::personal_prompt_augment as prompt_augment;
 use octop_core::personal_slash as slash;
+use octop_core::personal_modes as modes;
 use octop_core::personal_tasks as tasks;
 use octop_core::personal_tool_catalog as tool_catalog;
 use octop_core::personal_tool_exec as tool_exec;
@@ -441,6 +442,7 @@ pub async fn official_chat(Json(body): Json<Value>) -> Result<Json<Value>> {
     }
     let (mut body, reasoning_mode, reasoning_effort) = wb::take_reasoning(&body);
     prompt_augment::augment_chat_prompts(&mut body);
+    augment_mode_prompt(&mut body);
     wb::apply_official_reasoning(&mut body, reasoning_mode.as_deref(), reasoning_effort.as_deref());
     let request_id = chat_request_id(&body);
     let debit_model = model.clone();
@@ -943,8 +945,13 @@ fn augment_chat_tools(body: &mut Value, image_report: &Value) {
         return;
     }
 
-    let disabled = disabled_builtin_for(body);
-    let enabled = tool_catalog::enabled_tools(&disabled);
+    // Mode policy narrows tools on top of the agent's denylist. If the body
+    // carries no mode binding this is a no-op (standard preset = all enabled).
+    let enabled_names = mode_enabled_tools(body);
+    let enabled: Vec<tool_catalog::ToolDef> = tool_catalog::catalog()
+        .into_iter()
+        .filter(|t| enabled_names.iter().any(|n| n == t.name))
+        .collect();
     let tools = tool_catalog::openai_tools(&enabled);
     if let Some(map) = body.as_object_mut() {
         map.insert("tools".to_string(), tools);
@@ -1019,11 +1026,7 @@ fn take_client_tz(body: &mut Value) -> i64 {
 
 fn tool_loop_settings(body: &Value, model: &str, tz_offset: i64) -> ToolLoopSettings {
     use octop_core::personal_integrations as integrations;
-    let disabled = disabled_builtin_for(body);
-    let enabled: Vec<String> = tool_catalog::enabled_tools(&disabled)
-        .into_iter()
-        .map(|t| t.name.to_string())
-        .collect();
+    let enabled: Vec<String> = mode_enabled_tools(body);
     ToolLoopSettings {
         security_level: integrations::guardrails_security_level(),
         enabled,
@@ -1543,6 +1546,7 @@ pub async fn chat(
     let image_report = uploads::inject_images(&mut body, supports_images).map_err(upload_err)?;
     if let Some(map) = body.as_object_mut() { map.remove("supports_images"); }
     prompt_augment::augment_chat_prompts(&mut body);
+    augment_mode_prompt(&mut body);
     augment_chat_tools(&mut body, &image_report);
     let (provider_name, model_id) = match model.split_once('/') {
         Some(("official", id)) | Some(("workbuddy", id)) => (None, id.to_string()),
@@ -1690,6 +1694,7 @@ pub async fn chat_stream(
     let image_report = uploads::inject_images(&mut body, supports_images).map_err(upload_err)?;
     if let Some(map) = body.as_object_mut() { map.remove("supports_images"); }
     prompt_augment::augment_chat_prompts(&mut body);
+    augment_mode_prompt(&mut body);
     augment_chat_tools(&mut body, &image_report);
     let (provider_name, model_id) = match model.split_once('/') {
         Some(("official", id)) | Some(("workbuddy", id)) => (None, id.to_string()),
@@ -2436,6 +2441,107 @@ fn slash_err(err: slash::SlashError) -> ApiError {
         err.status,
         json!({"error": {"code": err.code, "message": err.message}}),
     )
+}
+
+fn mode_err(err: modes::ModeError) -> ApiError {
+    ApiError::plain(
+        err.status,
+        json!({"error": {"code": err.code, "message": err.message}}),
+    )
+}
+
+/// Resolve the mode bound to this chat body. The client sends `mode_id` as a
+/// session snapshot; absence falls back to the global default / standard.
+fn mode_for_body(body: &Value) -> Value {
+    let session = body.get("mode_id").and_then(Value::as_str).map(|id| json!({"mode_id": id}));
+    modes::resolve_mode(session.as_ref())
+}
+
+/// Append the bound mode's prompt fragment to the system message. Modes only
+/// append; they never override the base persona, expert or review prompts.
+fn augment_mode_prompt(body: &mut Value) {
+    let mode = mode_for_body(body);
+    let fragment = mode.get("system_prompt").and_then(Value::as_str).unwrap_or("").trim();
+    if !fragment.is_empty() {
+        append_system_note(body, fragment);
+    }
+}
+
+/// Tool names enabled after applying the body's mode policy on top of the
+/// agent's disabled_builtin denylist. Used by both the injected tool array and
+/// the agent loop so the model only sees tools it can actually execute.
+fn mode_enabled_tools(body: &Value) -> Vec<String> {
+    let mode = mode_for_body(body);
+    let all: Vec<String> = tool_catalog::catalog()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    let user_enabled: Vec<String> = tool_catalog::enabled_tools(&disabled_builtin_for(body))
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    modes::compose_tools(&user_enabled, &mode["tool_policy"], &all)
+}
+
+pub async fn list_modes() -> Result<Json<Value>> {
+    let out = blocking(modes::all_modes).await?;
+    let default = blocking(|| modes::load_registry().default_mode_id).await?;
+    Ok(Json(json!({"modes": out, "default_mode_id": default})))
+}
+
+pub async fn get_mode(Path(id): Path<String>) -> Result<Json<Value>> {
+    let lookup = id.clone();
+    let found = blocking(move || modes::mode_by_id(&lookup)).await?;
+    match found {
+        Some(m) => Ok(Json(m)),
+        None => Err(bad("MODE_NOT_FOUND", format!("模式不存在: {id}"))),
+    }
+}
+
+pub async fn create_mode(Json(body): Json<Value>) -> Result<(StatusCode, Json<Value>)> {
+    let out = blocking(move || modes::save_mode(&body)).await?.map_err(mode_err)?;
+    Ok((StatusCode::CREATED, Json(json!({"mode": out.0, "warnings": out.1}))))
+}
+
+pub async fn update_mode(Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let mut merged = body;
+    if let Some(obj) = merged.as_object_mut() {
+        obj.insert("id".to_string(), json!(id));
+    }
+    let out = blocking(move || modes::save_mode(&merged)).await?.map_err(mode_err)?;
+    Ok(Json(json!({"mode": out.0, "warnings": out.1})))
+}
+
+pub async fn delete_mode(Path(id): Path<String>) -> Result<Json<Value>> {
+    blocking(move || modes::delete_mode(&id)).await?.map_err(mode_err)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn set_default_mode(Path(id): Path<String>) -> Result<Json<Value>> {
+    let id_for_resp = id.clone();
+    blocking(move || modes::set_default(&id)).await?.map_err(mode_err)?;
+    Ok(Json(json!({"ok": true, "default_mode_id": id_for_resp})))
+}
+
+pub async fn import_modes_preview(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let raw = body.get("raw").and_then(Value::as_str).unwrap_or("").to_string();
+    let out = blocking(move || modes::validate_import(&raw)).await?.map_err(mode_err)?;
+    Ok(Json(json!({"ok": true, "modes": out.0, "warnings": out.1})))
+}
+
+pub async fn import_modes_commit(Json(body): Json<Value>) -> Result<Json<Value>> {
+    let list = body.get("modes").and_then(Value::as_array).cloned().unwrap_or_default();
+    let ids = blocking(move || modes::commit_import(&list)).await?.map_err(mode_err)?;
+    Ok(Json(json!({"ok": true, "imported": ids})))
+}
+
+pub async fn export_mode(Path(id): Path<String>) -> Result<Json<Value>> {
+    let lookup = id.clone();
+    let found = blocking(move || modes::mode_by_id(&lookup)).await?;
+    match found {
+        Some(m) => Ok(Json(m)),
+        None => Err(bad("MODE_NOT_FOUND", format!("模式不存在: {id}"))),
+    }
 }
 
 pub async fn list_slash_commands() -> Json<Value> {

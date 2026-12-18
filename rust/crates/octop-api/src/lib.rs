@@ -203,6 +203,32 @@ pub fn router(state: Arc<AppState>) -> Router {
             put(routes_personal::update_memory).delete(routes_personal::delete_memory),
         )
         .route(
+            "/api/personal/modes",
+            get(routes_personal::list_modes).post(routes_personal::create_mode),
+        )
+        .route(
+            "/api/personal/modes/{id}",
+            get(routes_personal::get_mode)
+                .put(routes_personal::update_mode)
+                .delete(routes_personal::delete_mode),
+        )
+        .route(
+            "/api/personal/modes/{id}/default",
+            post(routes_personal::set_default_mode),
+        )
+        .route(
+            "/api/personal/modes/{id}/export",
+            get(routes_personal::export_mode),
+        )
+        .route(
+            "/api/personal/modes/import/preview",
+            post(routes_personal::import_modes_preview),
+        )
+        .route(
+            "/api/personal/modes/import/commit",
+            post(routes_personal::import_modes_commit),
+        )
+        .route(
             "/api/personal/slash/commands",
             get(routes_personal::list_slash_commands).post(routes_personal::create_slash_command),
         )

@@ -2315,3 +2315,71 @@ async fn credential_endpoints_blocked_when_lan_exposed() {
 
     std::env::remove_var("OCTOP_HOME");
 }
+
+// ── agent modes (聊天模式选择) ────────────────────────────────────────────
+#[tokio::test]
+async fn modes_routes_list_builtins_and_validate_import() {
+    let _guard = home_lock();
+    let root = temp_root("modes");
+    let previous = std::env::var("OCTOP_HOME").ok();
+    std::env::set_var("OCTOP_HOME", &root);
+    let app = tool_injection_app(&root);
+
+    // list: four built-in presets, standard is the default
+    let (st, body) = send(&app, req("GET", "/api/personal/modes", None)).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let ids: Vec<&str> = body["modes"].as_array().unwrap()
+        .iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&"standard") && ids.contains(&"ptc")
+        && ids.contains(&"minimal") && ids.contains(&"cordis"), "{ids:?}");
+    assert_eq!(body["default_mode_id"], json!("standard"));
+
+    // set default only affects later sessions
+    let (st, _) = send(&app, req("POST", "/api/personal/modes/ptc/default", None)).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, body) = send(&app, req("GET", "/api/personal/modes", None)).await;
+    assert_eq!(body["default_mode_id"], json!("ptc"));
+
+    // create a custom mode; built-in ids cannot be overwritten
+    let custom = json!({
+        "id": "my-mode", "name": "我的模式", "summary": "测试",
+        "system_prompt": "简短作答",
+        "tool_policy": {"strategy": "preset_base", "keep_critical": true},
+        "code_mode": {"enabled": false, "runtime": "node", "timeout_ms": 30000},
+        "params": {}
+    });
+    let (st, body) = send(&app, req("POST", "/api/personal/modes", Some(custom))).await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    let (st, body) = send(&app, req("GET", "/api/personal/modes/my-mode", None)).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["origin"], json!("custom"));
+
+    let builtin_hijack = json!({"id": "ptc", "name": "篡改"});
+    let (st, body) = send(&app, req("POST", "/api/personal/modes", Some(builtin_hijack))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], json!("MODE_ID_INVALID"));
+
+    // import preview: version mismatch and critical violation surface error codes
+    let bad_version = json!({"raw": json!({"schema_version": 9, "modes": []}).to_string()});
+    let (st, body) = send(&app, req("POST", "/api/personal/modes/import/preview", Some(bad_version))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], json!("MODE_VERSION_UNSUPPORTED"));
+
+    let bad_critical = json!({"raw": json!({
+        "id": "bad", "name": "坏模式",
+        "tool_policy": {"strategy": "preset_base", "keep_critical": false}
+    }).to_string()});
+    let (st, body) = send(&app, req("POST", "/api/personal/modes/import/preview", Some(bad_critical))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], json!("MODE_CRITICAL_VIOLATION"));
+
+    // export echoes a built-in
+    let (st, body) = send(&app, req("GET", "/api/personal/modes/minimal/export", None)).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], json!("minimal"));
+
+    match previous {
+        Some(v) => std::env::set_var("OCTOP_HOME", v),
+        None => std::env::remove_var("OCTOP_HOME"),
+    }
+}

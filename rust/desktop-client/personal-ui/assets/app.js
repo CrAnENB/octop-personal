@@ -458,7 +458,7 @@ function setCollapsed(v) {
   $("app-view").classList.toggle("collapsed", !!v);
 }
 
-const VIEW_TITLES = { chat: "对话", account: "账号管理", providers: "第三方模型", skills: "技能", memory: "记忆", slash: "快捷命令", knowledge: "知识库", experts: "专家", tasks: "定时任务", connectors: "连接器", local: "本地设置" };
+const VIEW_TITLES = { chat: "对话", account: "账号管理", providers: "第三方模型", skills: "技能", memory: "记忆", slash: "快捷命令", knowledge: "知识库", experts: "专家", modes: "聊天模式", tasks: "定时任务", connectors: "连接器", local: "本地设置" };
 function showView(view) {
   if (!VIEW_TITLES[view]) view = "chat";
   state.view = view;
@@ -486,11 +486,274 @@ function showView(view) {
   if (view === "slash") { loadSlashCommands(); }
   if (view === "knowledge") { applyKbTab(); loadKnowledge(); }
   if (view === "experts") { applyExpertTab(); loadExperts(); }
+  if (view === "modes") { loadModes(); bindModeManagement(); }
   if (view === "tasks") { loadModels().then(populateTaskModels); loadTasks(); }
   if (view === "connectors") { applyConnTab(); loadConnectors(); }
   if (view === "local") { renderLocalInfo(); renderUsageStats(); loadCreditUsage(); }
   hideSlashPopup();
   closeExpertPopover();
+}
+
+/* ==========================================================================
+   聊天模式（PTC / 极简 / 创造 / 自定义）—— 本机模式注册表
+   ========================================================================== */
+let modeList = [];
+let modeDefaultId = "standard";
+let modePendingImport = null;
+
+async function loadModes() {
+  try {
+    const data = await api("/api/personal/modes");
+    modeList = Array.isArray(data.modes) ? data.modes : [];
+    modeDefaultId = data.default_mode_id || "standard";
+    renderModes();
+    renderModePicker();
+    updateModeButton();
+  } catch (e) {
+    const el = $("modes-msg");
+    if (el) el.textContent = "加载失败：" + (e.message || "请稍后重试");
+  }
+}
+
+function modeLabel(m) { return m && m.name ? m.name : (m && m.id) || ""; }
+
+function renderModes() {
+  const box = $("modes-list");
+  if (!box) return;
+  if (!modeList.length) { box.innerHTML = '<p class="hint">暂无模式</p>'; return; }
+  box.innerHTML = modeList.map((m) => {
+    const isBuiltin = !!m.builtin;
+    const isDefault = m.id === modeDefaultId;
+    const tools = m.tool_policy || {};
+    const allow = (tools.allow || []).join(", ");
+    const code = m.code_mode && m.code_mode.enabled ? " · 代码模式" : "";
+    const acts = isBuiltin
+      ? `<button class="btn ghost small" data-mode-copy="${esc(m.id)}" type="button">另存为副本</button>`
+      : `<button class="btn ghost small" data-mode-edit="${esc(m.id)}" type="button">编辑</button>
+         <button class="btn ghost small" data-mode-del="${esc(m.id)}" type="button">删除</button>`;
+    return `<div class="memory-item">
+      <div class="row"><strong>${esc(modeLabel(m))}</strong><code>${esc(m.id)}</code>
+        ${isBuiltin ? '<span class="chip">内置只读</span>' : ''}${isDefault ? '<span class="chip">默认</span>' : ''}</div>
+      <p class="hint">${esc(m.summary || "")}${code}</p>
+      ${allow ? `<p class="hint">工具：${esc(allow)}</p>` : ''}
+      <div class="row">
+        ${isDefault ? '' : `<button class="btn small" data-mode-default="${esc(m.id)}" type="button">设为默认</button>`}
+        ${acts}
+      </div>
+    </div>`;
+  }).join("");
+}
+
+function setModeForm(m) {
+  if (!$("mode-id")) return;
+  $("mode-id").value = m ? (m.id || "") : "";
+  $("mode-id").disabled = !!(m && m.builtin);
+  $("mode-name").value = m ? (m.name || "") : "";
+  $("mode-summary").value = m ? (m.summary || "") : "";
+  $("mode-prompt").value = m ? (m.system_prompt || "") : "";
+  const policy = (m && m.tool_policy) || {};
+  $("mode-strategy").value = policy.strategy || "preset_base";
+  const arr = policy.allow && policy.allow.length ? policy.allow : (policy.deny || []);
+  $("mode-tools").value = (arr || []).join(", ");
+  $("mode-code").checked = !!(m && m.code_mode && m.code_mode.enabled);
+  $("mode-form-title").textContent = m ? "编辑模式：" + modeLabel(m) : "新建模式";
+  $("mode-id").focus();
+}
+
+function modeFormPayload(idOverride) {
+  const strategy = $("mode-strategy").value;
+  const tools = $("mode-tools").value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+  const toolKey = strategy === "blacklist" ? "deny" : "allow";
+  const policy = { strategy, keep_critical: true, allow: [], deny: [] };
+  if (tools.length && strategy !== "preset_base") policy[toolKey] = tools;
+  return {
+    id: idOverride || $("mode-id").value.trim(),
+    name: $("mode-name").value.trim(),
+    summary: $("mode-summary").value.trim(),
+    system_prompt: $("mode-prompt").value,
+    tool_policy: policy,
+    code_mode: { enabled: $("mode-code").checked, runtime: "node", timeout_ms: 30000 },
+    params: {},
+  };
+}
+
+async function saveMode() {
+  const id = $("mode-id").value.trim();
+  const isEdit = modeList.some((m) => m.id === id && !m.builtin);
+  const payload = modeFormPayload(id);
+  try {
+    const r = isEdit
+      ? await api("/api/personal/modes/" + encodeURIComponent(id), "PUT", payload)
+      : await api("/api/personal/modes", "POST", payload);
+    const msg = $("modes-msg");
+    if (msg) msg.textContent = "已保存：" + modeLabel(r.mode || payload) + ((r.warnings || []).length ? "（" + r.warnings.length + " 条告警）" : "");
+    setModeForm(null);
+    await loadModes();
+  } catch (e) {
+    const msg = $("modes-msg");
+    if (msg) msg.textContent = "保存失败：" + (e.message || "请稍后重试");
+  }
+}
+
+async function deleteMode(id) {
+  try {
+    await api("/api/personal/modes/" + encodeURIComponent(id), "DELETE");
+    await loadModes();
+  } catch (e) {
+    const msg = $("modes-msg");
+    if (msg) msg.textContent = "删除失败：" + (e.message || "请稍后重试");
+  }
+}
+
+async function setDefaultMode(id) {
+  try {
+    await api("/api/personal/modes/" + encodeURIComponent(id) + "/default", "POST");
+    await loadModes();
+  } catch (e) {
+    const msg = $("modes-msg");
+    if (msg) msg.textContent = "设置失败：" + (e.message || "请稍后重试");
+  }
+}
+
+async function previewModeImport() {
+  const raw = $("mode-import-text").value;
+  const msg = $("mode-import-msg");
+  try {
+    const r = await api("/api/personal/modes/import/preview", "POST", { raw });
+    modePendingImport = r.modes;
+    msg.textContent = "校验通过：" + r.modes.length + " 个模式" + ((r.warnings || []).length ? " · " + r.warnings.join("；") : "");
+    $("mode-import-commit").hidden = false;
+  } catch (e) {
+    modePendingImport = null;
+    msg.textContent = "校验失败：" + (e.message || "请稍后重试");
+    $("mode-import-commit").hidden = true;
+  }
+}
+
+async function commitModeImport() {
+  if (!modePendingImport) return;
+  try {
+    const r = await api("/api/personal/modes/import/commit", "POST", { modes: modePendingImport });
+    $("mode-import-msg").textContent = "已导入：" + r.imported.join(", ");
+    $("mode-import-commit").hidden = true;
+    modePendingImport = null;
+    await loadModes();
+  } catch (e) {
+    $("mode-import-msg").textContent = "导入失败：" + (e.message || "请稍后重试");
+  }
+}
+
+function bindModeManagement() {
+  const list = $("modes-list");
+  if (list && !list.dataset.bound) {
+    list.dataset.bound = "1";
+    list.addEventListener("click", (e) => {
+      const t = e.target;
+      let el = t.closest("[data-mode-default]");
+      if (el) { setDefaultMode(el.dataset.modeDefault); return; }
+      el = t.closest("[data-mode-copy]");
+      if (el) {
+        const m = modeList.find((x) => x.id === el.dataset.modeCopy);
+        if (m) setModeForm({ ...m, id: m.id + "-copy", name: m.name + "（副本）", builtin: false });
+        return;
+      }
+      el = t.closest("[data-mode-edit]");
+      if (el) {
+        const m = modeList.find((x) => x.id === el.dataset.modeEdit);
+        if (m) setModeForm(m);
+        return;
+      }
+      el = t.closest("[data-mode-del]");
+      if (el) { deleteMode(el.dataset.modeDel); }
+    });
+  }
+  const bindOnce = (id, fn) => { const el = $(id); if (el && !el.dataset.bound) { el.dataset.bound = "1"; el.addEventListener("click", fn); } };
+  bindOnce("mode-save-btn", saveMode);
+  bindOnce("mode-reset-btn", () => setModeForm(null));
+  bindOnce("mode-import-preview", previewModeImport);
+  bindOnce("mode-import-commit", commitModeImport);
+}
+
+function currentModeId() {
+  const s = currentSession();
+  return (s && s.modeId) || modeDefaultId || "standard";
+}
+
+function updateModeButton() {
+  const label = $("mode-btn-label");
+  if (!label) return;
+  const id = currentModeId();
+  const m = modeList.find((x) => x.id === id);
+  label.textContent = m ? modeLabel(m) : (id || "标准");
+}
+
+function renderModePicker() {
+  const box = $("mode-pop-list");
+  if (!box) return;
+  const active = currentModeId();
+  box.innerHTML = modeList.map((m) => {
+    const selected = m.id === active ? " active" : "";
+    return `<button class="mode-opt${selected}" data-mode-pick="${esc(m.id)}" type="button" title="${esc(m.summary || "")}">
+      <span class="mode-opt-name">${esc(modeLabel(m))}</span>
+      ${m.builtin ? '<span class="chip">内置</span>' : ''}
+      ${m.id === modeDefaultId ? '<span class="chip">默认</span>' : ''}
+    </button>`;
+  }).join("") || '<p class="hint">加载中…</p>';
+}
+
+function openModePopover(anchor) {
+  renderModePicker();
+  const pop = $("mode-popover");
+  if (!pop || !anchor) return;
+  const r = anchor.getBoundingClientRect();
+  pop.hidden = false;
+  const left = Math.max(8, Math.min(r.left, window.innerWidth - pop.offsetWidth - 8));
+  const top = r.top - pop.offsetHeight - 6;
+  pop.style.left = left + "px";
+  pop.style.top = (top > 8 ? top : r.bottom + 6) + "px";
+}
+
+function closeModePopover() {
+  const pop = $("mode-popover");
+  if (pop) pop.hidden = true;
+}
+
+async function applyModeToSession(id, includeCurrent) {
+  const s = currentSession();
+  if (s) {
+    s.modeId = id;
+    saveChatStore();
+    updateModeButton();
+    toast("已切换到" + (modeList.find((m) => m.id === id) ? modeLabel(modeList.find((m) => m.id === id)) : id) + (includeCurrent ? "（含当前会话）" : "（新会话生效）"));
+  }
+  closeModePopover();
+}
+
+function bindModePicker() {
+  const btn = $("mode-btn");
+  if (btn && !btn.dataset.bound) {
+    btn.dataset.bound = "1";
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if ($("mode-popover").hidden) openModePopover(btn); else closeModePopover();
+    });
+  }
+  const list = $("mode-pop-list");
+  if (list && !list.dataset.bound) {
+    list.dataset.bound = "1";
+    list.addEventListener("click", (e) => {
+      const opt = e.target.closest("[data-mode-pick]");
+      if (!opt) return;
+      applyModeToSession(opt.dataset.modePick, false);
+    });
+  }
+  const close = $("mode-popover-close");
+  if (close && !close.dataset.bound) { close.dataset.bound = "1"; close.addEventListener("click", closeModePopover); }
+  const manage = $("mode-manage-btn");
+  if (manage && !manage.dataset.bound) {
+    manage.dataset.bound = "1";
+    manage.addEventListener("click", () => { closeModePopover(); showView("modes"); });
+  }
 }
 
 /* ==========================================================================
@@ -520,6 +783,8 @@ function newSession() {
     createdAt: Date.now(),
     pinned: false,
     expertId: "",
+    // Agent mode snapshot for this conversation. Empty follows the global default.
+    modeId: "",
     // Which WorkBuddy account this conversation spends credits from. Empty
     // means "follow the global login". Never a token — just an account id.
     accountId: "",
@@ -2055,6 +2320,10 @@ function buildChatBody(model, messages) {
     ? crypto.randomUUID()
     : `c-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const body = { model, messages: buildApiMessages(messages), request_id: requestId };
+  // Session-scoped mode snapshot; empty means "follow the global default".
+  const sessionForMode = currentSession();
+  const boundModeId = sessionForMode && sessionForMode.modeId;
+  if (boundModeId) body.mode_id = boundModeId;
   // 客户端本地时区（JS getTimezoneOffset 约定，东八区为 -480）：创建 daily 定时任务
   // 且模型未显式给 tz_offset 时，后端用它解释 HH:MM，避免按 UTC 落点。
   body.client_tz_offset = new Date().getTimezoneOffset();
@@ -5668,7 +5937,7 @@ async function exportBackup() {
 }
 async function refreshLocalStores() {
   await Promise.allSettled([
-    loadMemory(), loadSlashCommands(), loadExperts(), loadTasks(), loadKnowledge(), loadSkills(),
+    loadMemory(), loadSlashCommands(), loadModes(), loadExperts(), loadTasks(), loadKnowledge(), loadSkills(),
   ]);
 }
 async function importBackup(file) {
@@ -7475,6 +7744,10 @@ function bindEvents() {
   $("models-refresh").addEventListener("click", async () => { await refreshModelsFromPopover(); });
   $("model-popover-close").addEventListener("click", closeModelPopover);
 
+  // 聊天模式
+  bindModePicker();
+  bindModeManagement();
+
   // 思考模式 / 思考强度
   $("reasoning-btn").addEventListener("click", (e) => {
     e.stopPropagation();
@@ -8128,6 +8401,7 @@ function migrateLocalStorageKeys() {
   updateAssistUI();
   bindEvents();
   loadSlashCommands();
+  loadModes();
   loadExperts();
   applySkillTab();
   applyExpertTab();
