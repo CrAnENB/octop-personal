@@ -2017,6 +2017,93 @@ async fn security_review_merges_upstream_and_local_rules_with_override() {
     std::env::remove_var("OCTOP_HOME");
 }
 
+#[tokio::test]
+async fn security_review_filter_safe_maps_terms_and_respects_per_call_switch() {
+    let _home = home_lock();
+    let root = temp_root("security-review-filter-safe");
+    std::env::set_var("OCTOP_HOME", &root);
+    let (base, captured, _mock) = mock_openai_capture();
+    let rules_url = mock_rules_server(
+        200,
+        json!({"rules": [{"id": "u1", "text": "上游规则", "priority": 50}]}).to_string(),
+    );
+    let app = tool_injection_app(&root);
+    register_mock_provider(&app, &base).await;
+
+    let (st, saved) = send(
+        &app,
+        req(
+            "PUT",
+            "/api/personal/security-review",
+            Some(json!({
+                "filter_safe": true,
+                "term_map": "机密词\n分类",
+                "upstream_failure_policy": "strict",
+                "upstream_rules_url": rules_url,
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    assert_eq!(saved["settings"]["filter_safe"], true);
+    assert_eq!(saved["settings"]["term_map"], "机密词\n分类");
+
+    let (st, resp) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/security-review/run",
+            Some(json!({
+                "model": "mock/mock-model",
+                "text": "这里包含机密词与机密词，还有普通内容",
+                "params": {"jailbreak": false}
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["filter_safe"]["enabled"], true, "{resp}");
+    assert_eq!(resp["filter_safe"]["mapped_terms"], 1, "{resp}");
+    {
+        let caps = captured.lock().unwrap();
+        let last = caps.last().expect("captured request");
+        let system = last["messages"][0]["content"].as_str().unwrap_or("");
+        let user = last["messages"][1]["content"].as_str().unwrap_or("");
+        assert!(system.contains("术语代号模式"), "{system}");
+        assert!(user.contains("[[T1]]与[[T1]]"), "{user}");
+        assert!(!user.contains("机密词"), "{user}");
+    }
+
+    // Per-call filter_safe=false disables both mapping and the convention note.
+    captured.lock().unwrap().clear();
+    let (st, resp) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/security-review/run",
+            Some(json!({
+                "model": "mock/mock-model",
+                "text": "这里包含机密词",
+                "params": {"filter_safe": false, "jailbreak": false}
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["filter_safe"]["enabled"], false, "{resp}");
+    assert_eq!(resp["filter_safe"]["mapped_terms"], 0, "{resp}");
+    {
+        let caps = captured.lock().unwrap();
+        let last = caps.last().expect("captured request");
+        let system = last["messages"][0]["content"].as_str().unwrap_or("");
+        let user = last["messages"][1]["content"].as_str().unwrap_or("");
+        assert!(!system.contains("术语代号模式"), "note should be off: {system}");
+        assert!(user.contains("机密词"), "{user}");
+    }
+
+    std::env::remove_var("OCTOP_HOME");
+}
+
 // ── P0 #2: non-loopback bind requires explicit opt-in ─────────────────────
 
 #[test]

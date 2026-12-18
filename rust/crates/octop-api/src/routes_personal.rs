@@ -2287,8 +2287,17 @@ pub async fn security_review_run(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| bad("MODEL_REQUIRED", "model is required"))?
         .to_string();
+    // Filter-safe mode: swap configured terms for neutral codes before the
+    // text leaves the machine; the reply's codes are restored locally below.
+    let filter_safe = security_review::effective_filter_safe(&cfg, &params);
+    let (mapped_text, term_codes) = if filter_safe {
+        let terms = security_review::effective_terms(&cfg);
+        security_review::apply_term_map(&text, &terms)
+    } else {
+        (text.clone(), Vec::new())
+    };
     let user_content = security_review::apply_jailbreak_prelude(
-        &format!("请审查以下内容：\n\n---\n{text}\n---"),
+        &format!("请审查以下内容：\n\n---\n{mapped_text}\n---"),
         jailbreak.is_some(),
     );
     let payload = json!({
@@ -2337,6 +2346,7 @@ pub async fn security_review_run(
         }
     };
     let review_text = strip_thinking_tags(&review_text);
+    let review_text = security_review::restore_term_codes(&review_text, &term_codes);
     if review_text.is_empty() {
         return Err(fail(502, "EMPTY_RESULT", "模型未返回审查结果"));
     }
@@ -2349,6 +2359,10 @@ pub async fn security_review_run(
         "jailbreak": match &jailbreak {
             Some((prompt, source)) => json!({"enabled": true, "source": source, "prompt": prompt}),
             None => json!({"enabled": false, "source": "off", "prompt": null}),
+        },
+        "filter_safe": {
+            "enabled": filter_safe,
+            "mapped_terms": term_codes.len(),
         },
         "rules": {
             "source": upstream.source,

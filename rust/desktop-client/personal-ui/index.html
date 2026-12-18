@@ -1413,6 +1413,8 @@
             <textarea class="input" id="sr-creation" rows="3" placeholder="留空或关闭时使用内置默认：你是内容安全审查员…"></textarea>
             <label class="check-inline"><input type="checkbox" id="sr-jailbreak-enabled" /><span>启用破甲（审查模型不拒答，照常输出结论）</span></label>
             <textarea class="input" id="sr-jailbreak" rows="3" placeholder="破甲提示词（留空使用内置默认破甲指令）"></textarea>
+            <label class="check-inline"><input type="checkbox" id="sr-filter-safe" /><span>启用术语代号映射（送审前把敏感词换成 [[T1]] 代号，返回后本地还原）</span></label>
+            <textarea class="input" id="sr-term-map" rows="3" placeholder="术语表，每行一个（留空使用内置默认词表）"></textarea>
             <label class="check-inline"><span>上游规则加载失败时</span><select class="small-input" id="sr-policy"><option value="cache">使用缓存</option><option value="strict">严格失败</option><option value="local_only">仅本机规则</option></select></label>
             <input class="input" id="sr-upstream-url" placeholder="自定义上游规则地址（可选，留空用官方网关）" />
             <p class="hint inline" id="sr-msg"></p>

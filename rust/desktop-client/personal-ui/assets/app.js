@@ -10191,6 +10191,8 @@ async function loadSecurityReviewConfig() {
     $("sr-creation").value = s.creation_prompt || "";
     $("sr-jailbreak-enabled").checked = !!s.jailbreak_enabled;
     $("sr-jailbreak").value = s.jailbreak_prompt || "";
+    $("sr-filter-safe").checked = !!s.filter_safe;
+    $("sr-term-map").value = s.term_map || "";
     $("sr-policy").value = s.upstream_failure_policy || "cache";
     $("sr-upstream-url").value = s.upstream_rules_url || "";
   } catch (e) {
@@ -10209,6 +10211,8 @@ async function saveSecurityReviewConfig() {
     creation_prompt: $("sr-creation").value,
     jailbreak_enabled: $("sr-jailbreak-enabled").checked,
     jailbreak_prompt: $("sr-jailbreak").value,
+    filter_safe: $("sr-filter-safe").checked,
+    term_map: $("sr-term-map").value,
     upstream_failure_policy: $("sr-policy").value,
     upstream_rules_url: $("sr-upstream-url").value.trim(),
   };
