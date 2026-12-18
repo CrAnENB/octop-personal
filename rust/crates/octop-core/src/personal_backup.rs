@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+// The manifest is a small, fixed-format JSON document; cap it far below the
+// aggregate budget so a bomb hidden in `octop-backup.json` cannot be expanded.
+const MANIFEST_MAX_BYTES: u64 = 1024 * 1024;
 const MAX_ENTRIES: usize = 5000;
 const TOP_FILES: &[&str] = &[
     "memory.json",
@@ -217,10 +220,20 @@ pub fn import_zip(bytes: &[u8]) -> Result<Value, String> {
             continue;
         };
         let Some(target) = target else {
-            // manifest
-            let mut buf = String::new();
-            let _ = file.read_to_string(&mut buf);
-            if let Ok(parsed) = serde_json::from_str::<Value>(&buf) {
+            // Manifest: the entry name is fixed, but its content size and CRC
+            // are attacker-controlled and zip does not enforce the declared
+            // `uncompressed_size`. Bound the *actual* decompressed stream with
+            // the same `take` helper used for every other entry.
+            let raw = read_bounded(&mut file, MANIFEST_MAX_BYTES)
+                .map_err(|e| format!("读取清单失败：{e}"))?;
+            if raw.len() as u64 > MANIFEST_MAX_BYTES {
+                return Err("备份清单超过 1 MB 上限".into());
+            }
+            total += raw.len() as u64;
+            if total > MAX_TOTAL_BYTES {
+                return Err("备份解压后超过 128 MB 上限".into());
+            }
+            if let Ok(parsed) = serde_json::from_slice::<Value>(&raw) {
                 if parsed.get("format").and_then(Value::as_str) == Some("octop-personal-backup") {
                     manifest_ok = true;
                 }
@@ -310,6 +323,80 @@ mod tests {
             out.len() as u64 <= cap + 1,
             "decompressed entry not bounded: {}",
             out.len()
+        );
+    }
+
+    /// Build a backup ZIP whose `octop-backup.json` header claims `declared`
+    /// decompressed bytes while the deflate stream actually expands to a
+    /// valid JSON manifest of ~1 MiB. The CRC left in the archive is the real
+    /// CRC of the full content, so an unbounded reader sees a clean read.
+    fn manifest_bomb_zip(declared: u32) -> Vec<u8> {
+        let manifest = json!({
+            "format": "octop-personal-backup",
+            "version": 1,
+            "pad": "A".repeat(MANIFEST_MAX_BYTES as usize + 4096),
+        })
+        .to_string();
+        let mut zipped = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(Cursor::new(&mut zipped));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            w.start_file(MANIFEST_NAME, opts).unwrap();
+            w.write_all(manifest.as_bytes()).unwrap();
+            // A normal data entry: on the vulnerable code the import would
+            // complete successfully after reading the bomb manifest.
+            w.start_file("memory.json", opts).unwrap();
+            w.write_all(br#"{"note":"ok"}"#).unwrap();
+            w.finish().unwrap();
+        }
+        assert!(zipped.len() < manifest.len(), "fixture must be highly compressible");
+
+        // Forge the first entry's uncompressed size in both the local file
+        // header (offset 22) and the central directory header (+24). zip
+        // readers take sizes from the central directory but patching both
+        // keeps the fixture internally consistent.
+        assert_eq!(&zipped[0..4], &b"PK\x03\x04"[..]);
+        zipped[22..26].copy_from_slice(&declared.to_le_bytes());
+        let cd = zipped
+            .windows(4)
+            .position(|w| w == &b"PK\x01\x02"[..])
+            .expect("central directory header");
+        zipped[cd + 24..cd + 28].copy_from_slice(&declared.to_le_bytes());
+        zipped
+    }
+
+    #[test]
+    fn manifest_bomb_with_forged_declared_size_is_rejected() {
+        // The header lies about the manifest size (1 KiB) but the deflate
+        // stream expands past MANIFEST_MAX_BYTES. Pre-fix, `read_to_string`
+        // consumes the whole bomb (zip never enforces the declared size and
+        // CRC is verified only after a full read) and the import succeeds;
+        // this test would panic on `unwrap_err`. With the fix, the `take`-based
+        // read hits the manifest cap and the import returns an error.
+        let zipped = manifest_bomb_zip(1024);
+
+        // Isolate the app home: on the vulnerable implementation this import
+        // would otherwise restore `memory.json` into the real user home.
+        let _g = crate::personal::TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var("FERRIOCTO_HOME").ok();
+        let home = std::env::temp_dir().join(format!(
+            "octop-backup-bomb-{}",
+            crate::ulid::new_short_id(8)
+        ));
+        let _ = std::fs::create_dir_all(&home);
+        std::env::set_var("FERRIOCTO_HOME", &home);
+        let result = import_zip(&zipped);
+        match previous {
+            Some(v) => std::env::set_var("FERRIOCTO_HOME", v),
+            None => std::env::remove_var("FERRIOCTO_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&home);
+
+        let err = result.unwrap_err();
+        assert!(
+            err.contains("清单"),
+            "manifest bomb must be rejected by the manifest cap: {err}"
         );
     }
 }
