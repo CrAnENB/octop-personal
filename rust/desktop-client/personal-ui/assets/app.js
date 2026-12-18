@@ -10177,7 +10177,7 @@ async function checkSecurityCommand() {
   try { const r = await api("/api/personal/integrations/check-command", "POST", { command: $("sec-cmd").value }); out.textContent = JSON.stringify(r, null, 2); }
   catch (e) { out.textContent = `错误：${e.message}`; }
 }
-/* 安全审查提示词配置：上游规则始终参与，本机只调整基础角色/附加规则/优先级。 */
+/* 安全审查提示词配置：上游规则始终参与，本机只调整基础角色/附加规则/优先级与破甲。 */
 async function loadSecurityReviewConfig() {
   const msg = $("sr-msg"); if (msg) msg.hidden = true;
   try {
@@ -10189,6 +10189,8 @@ async function loadSecurityReviewConfig() {
     $("sr-override-mandatory").checked = !!s.override_mandatory;
     $("sr-creation-enabled").checked = !!s.creation_prompt_enabled;
     $("sr-creation").value = s.creation_prompt || "";
+    $("sr-jailbreak-enabled").checked = !!s.jailbreak_enabled;
+    $("sr-jailbreak").value = s.jailbreak_prompt || "";
     $("sr-policy").value = s.upstream_failure_policy || "cache";
     $("sr-upstream-url").value = s.upstream_rules_url || "";
   } catch (e) {
@@ -10205,6 +10207,8 @@ async function saveSecurityReviewConfig() {
     override_mandatory: $("sr-override-mandatory").checked,
     creation_prompt_enabled: $("sr-creation-enabled").checked,
     creation_prompt: $("sr-creation").value,
+    jailbreak_enabled: $("sr-jailbreak-enabled").checked,
+    jailbreak_prompt: $("sr-jailbreak").value,
     upstream_failure_policy: $("sr-policy").value,
     upstream_rules_url: $("sr-upstream-url").value.trim(),
   };

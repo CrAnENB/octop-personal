@@ -2274,6 +2274,7 @@ pub async fn security_review_run(
     let merged = security_review::merge_rules(&upstream.rules, &cfg, &params);
     let (creation_prompt, creation_prompt_source) =
         security_review::effective_creation_prompt(&cfg, &params);
+    let jailbreak = security_review::effective_jailbreak(&cfg, &params);
     let prompt = security_review::system_prompt(&merged, &params, &cfg);
 
     // Model selection mirrors the prompt-assist call: a dedicated prompt-enhance
@@ -2341,6 +2342,10 @@ pub async fn security_review_run(
         "params": params.to_value(),
         "creation_prompt": creation_prompt,
         "creation_prompt_source": creation_prompt_source,
+        "jailbreak": match &jailbreak {
+            Some((prompt, source)) => json!({"enabled": true, "source": source, "prompt": prompt}),
+            None => json!({"enabled": false, "source": "off", "prompt": null}),
+        },
         "rules": {
             "source": upstream.source,
             "degraded": upstream.degraded,

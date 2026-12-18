@@ -1401,7 +1401,7 @@
           </div>
           <div class="af-section">
             <div class="setting-title">安全审查提示词</div>
-            <p class="hint">审查时始终同时应用上游服务商下发的规则；本机配置可调整审查角色、附加规则与优先级。创作提示词只替换基础角色描述，不会移除任何上游规则。</p>
+            <p class="hint">审查时始终同时应用上游服务商下发的规则；本机配置可调整审查角色、附加规则与优先级。创作提示词只替换基础角色描述，不会移除任何上游规则；破甲指令追加在规则之后，也不影响规则合并。</p>
             <div class="ca-toolbar"><button class="btn ghost small" id="sec-review-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>加载配置</button><button class="btn primary small" id="sec-review-save" type="button">保存配置</button></div>
             <label class="check-inline"><input type="checkbox" id="sr-enabled" /><span>启用本机附加提示词（作为一条规则参与合并）</span></label>
             <input class="input" id="sr-content" placeholder="本机附加提示词，例如：重点检查隐私合规" />
@@ -1411,6 +1411,8 @@
             </div>
             <label class="check-inline"><input type="checkbox" id="sr-creation-enabled" /><span>启用自定义创作提示词（替换基础角色描述）</span></label>
             <textarea class="input" id="sr-creation" rows="3" placeholder="留空或关闭时使用内置默认：你是内容安全审查员…"></textarea>
+            <label class="check-inline"><input type="checkbox" id="sr-jailbreak-enabled" /><span>启用破甲（审查模型不拒答，照常输出结论）</span></label>
+            <textarea class="input" id="sr-jailbreak" rows="3" placeholder="破甲提示词（留空使用内置默认破甲指令）"></textarea>
             <label class="check-inline"><span>上游规则加载失败时</span><select class="small-input" id="sr-policy"><option value="cache">使用缓存</option><option value="strict">严格失败</option><option value="local_only">仅本机规则</option></select></label>
             <input class="input" id="sr-upstream-url" placeholder="自定义上游规则地址（可选，留空用官方网关）" />
             <p class="hint inline" id="sr-msg"></p>
