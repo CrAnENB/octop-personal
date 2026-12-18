@@ -272,6 +272,12 @@ impl WeixinAdapter {
     }
 }
 
+impl Default for WeixinAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ChannelAdapter for WeixinAdapter {
     fn kind(&self) -> &'static str {
         "wechat"

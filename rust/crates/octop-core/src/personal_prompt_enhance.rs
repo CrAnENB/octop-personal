@@ -34,7 +34,7 @@ pub fn settings() -> Value {
         Ok(v) => v,
         Err(_) => return out,
     };
-    if let Some(Value::Object(map)) = serde_json::from_str::<Value>(&raw).ok() {
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
         if let Some(base) = out.as_object_mut() {
             for (k, v) in map {
                 base.insert(k, v);

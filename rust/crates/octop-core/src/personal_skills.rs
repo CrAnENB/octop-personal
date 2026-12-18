@@ -51,6 +51,11 @@ impl std::fmt::Display for SkillError {
 
 pub type SkillResult<T> = Result<T, SkillError>;
 
+/// One file inside a skill ZIP: `(relative path, bytes)`.
+type SkillPackageFile = (String, Vec<u8>);
+/// One parsed skill from a ZIP: `(slug, files)`.
+type ParsedSkill = (String, Vec<SkillPackageFile>);
+
 // ───────────────────────────── paths / state ─────────────────────────────
 
 pub fn skills_root() -> PathBuf {
@@ -184,11 +189,10 @@ fn slug_from_name(raw: &str) -> String {
     for ch in raw.trim().chars() {
         if ch.is_alphanumeric() || ch == '-' || ch == '_' || ch == '.' || (ch as u32) > 0x7f && !ch.is_whitespace() {
             out.push(ch);
-        } else if ch.is_whitespace() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-            if !out.ends_with('-') {
+        } else if (ch.is_whitespace() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+            && !out.ends_with('-') {
                 out.push('-');
             }
-        }
     }
     let out = out.trim_matches(|c| c == '.' || c == '-').to_string();
     if out.is_empty() || out.starts_with('.') || out.chars().count() > 100 {
@@ -522,7 +526,7 @@ pub fn create_skill(
         }
     };
     let content = ensure_frontmatter(content, &slug);
-    let mut files: Vec<(String, Vec<u8>)> = vec![("SKILL.md".into(), content.into_bytes())];
+    let mut files: Vec<SkillPackageFile> = vec![("SKILL.md".into(), content.into_bytes())];
     if let Some(Value::Array(items)) = extra_files {
         for item in items {
             let path = item.get("path").and_then(Value::as_str).unwrap_or("");
@@ -828,7 +832,7 @@ fn strip_outer_wrapper(entries: Vec<ZipEntry>) -> Vec<ZipEntry> {
 /// Parse zip entries into one or more skills. Mirrors the original dashboard
 /// `parseSkillZip` rules: multi-skill folders, wrapper folder stripping,
 /// root-level SKILL.md, empty directories, `__MACOSX`/`.DS_Store` skipping.
-fn parse_entries(entries: Vec<ZipEntry>, filename: &str) -> SkillResult<Vec<(String, Vec<(String, Vec<u8>)>)>> {
+fn parse_entries(entries: Vec<ZipEntry>, filename: &str) -> SkillResult<Vec<ParsedSkill>> {
     if entries.is_empty() {
         return Err(SkillError::new(
             "SKILL_ZIP_EMPTY",
@@ -936,7 +940,7 @@ fn parse_entries(entries: Vec<ZipEntry>, filename: &str) -> SkillResult<Vec<(Str
             }
         }
     }
-    let mut skills: Vec<(String, Vec<(String, Vec<u8>)>)> = Vec::new();
+    let mut skills: Vec<ParsedSkill> = Vec::new();
     for (group, bucket) in groups {
         if !bucket.files.contains_key("SKILL.md") {
             continue;
@@ -950,7 +954,7 @@ fn parse_entries(entries: Vec<ZipEntry>, filename: &str) -> SkillResult<Vec<(Str
             Ok(slug) => slug,
             Err(_) => continue,
         };
-        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut files: Vec<SkillPackageFile> = Vec::new();
         for (path, data) in bucket.files {
             let normalized = validate_rel_path(&path)?;
             if normalized == "SKILL.md" {

@@ -126,14 +126,14 @@ fn sanitize_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
         ColorType::Rgba => data.to_vec(),
         ColorType::Rgb => {
             let mut v = Vec::with_capacity(width as usize * height as usize * 4);
-            for px in data.chunks_exact(3) {
+            for px in data.as_chunks::<3>().0 {
                 v.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
             v
         }
         ColorType::GrayscaleAlpha => {
             let mut v = Vec::with_capacity(width as usize * height as usize * 4);
-            for px in data.chunks_exact(2) {
+            for px in data.as_chunks::<2>().0 {
                 v.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
             v
@@ -193,7 +193,7 @@ fn sanitize_jpeg(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
 /// Re-encode an iterator of fully composited RGBA frames as a fresh GIF.
 /// Enforces frame-count and total-pixel ceilings so an animation bomb cannot
 /// pin CPU or memory.
-fn encode_gif_frames<'a, I>(enc: &mut GifEncoder<&'a mut Vec<u8>>, frames: I, tag: &str) -> Result<(), String>
+fn encode_gif_frames<I>(enc: &mut GifEncoder<&mut Vec<u8>>, frames: I, tag: &str) -> Result<(), String>
 where
     I: Iterator<Item = image::ImageResult<image::Frame>>,
 {
@@ -402,7 +402,7 @@ mod tests {
         let h = 16u32;
         let rgba = {
             let mut v = Vec::with_capacity((w * h * 4) as usize);
-            for px in solid_rgb(w, h).chunks_exact(3) {
+            for px in solid_rgb(w, h).as_chunks::<3>().0 {
                 v.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
             v
@@ -431,7 +431,7 @@ mod tests {
         let buf = frames[0].buffer();
         assert_eq!(buf.dimensions(), (16, 16));
         // Flat 4-colour input must round-trip pixel-for-pixel through 256-colour GIF.
-        for (a, b) in buf.as_raw().chunks_exact(4).zip(rgba.chunks_exact(4)) {
+        for (a, b) in buf.as_raw().as_chunks::<4>().0.iter().zip(rgba.as_chunks::<4>().0) {
             assert_eq!(a, b, "gif pixel changed");
         }
     }

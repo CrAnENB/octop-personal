@@ -331,11 +331,11 @@ pub fn decide_approval(
 ) -> OpsResult<Value> {
     let _g = OPS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut root = load()?;
-    let mut records = root
+    let records = root
         .get_mut("approvals")
         .and_then(Value::as_array_mut)
         .ok_or_else(|| err("OPS_STATE", 500, "审批记录格式错误"))?;
-    if !apply_decision(&mut records, id, approve, reason) {
+    if !apply_decision(records, id, approve, reason) {
         return Err(err("APPROVAL_NOT_PENDING", 409, "审批不存在或已处理"));
     }
     let out = records

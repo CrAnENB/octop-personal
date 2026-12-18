@@ -168,7 +168,7 @@ fn cron_field_match(field: &str, value: u32) -> bool {
             Some((b, s)) => (b, s.parse::<u32>().unwrap_or(1).max(1)),
             None => (part, 1),
         };
-        if value % step != 0 { return false; }
+        if !value.is_multiple_of(step) { return false; }
         if base == "*" { return true; }
         if let Some((a, b)) = base.split_once('-') {
             let lo: u32 = a.parse().unwrap_or(0);
@@ -480,7 +480,7 @@ pub fn due(now_ms: i64) -> Vec<Value> {
 fn truncate_chars(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max).collect();
     if s.chars().count() > max {
-        out.push_str("…");
+        out.push('…');
     }
     out
 }

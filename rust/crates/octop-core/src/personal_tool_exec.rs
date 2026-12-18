@@ -2038,7 +2038,7 @@ mod tests {
         with_home("shell", || {
             let todos = Mutex::new(Vec::new());
             let c = ctx(&todos);
-            let cmd = if cfg!(windows) { "echo hello-shell" } else { "echo hello-shell" };
+            let cmd = "echo hello-shell";
             let r = execute("shell", &json!({"command": cmd}), &c);
             assert_eq!(r["ok"], true, "{r}");
             assert_eq!(r["exit_code"], 0);
@@ -2052,11 +2052,7 @@ mod tests {
 
             // The working directory defaults to the workspace root: writing a
             // relative file lands inside <OCTOP_HOME>/workspace/default.
-            let w = if cfg!(windows) {
-                "echo relative > shell-out.txt"
-            } else {
-                "echo relative > shell-out.txt"
-            };
+            let w = "echo relative > shell-out.txt";
             let r = execute("shell", &json!({"command": w}), &c);
             assert_eq!(r["ok"], true, "{r}");
             let read = execute("read_file", &json!({"path": "shell-out.txt"}), &c);

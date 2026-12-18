@@ -405,7 +405,7 @@ fn find_index(accounts: &[Value], id: &str) -> Option<usize> {
     accounts.iter().position(|a| text_field(a.get("id")) == id)
 }
 
-fn find_by_model<'a>(accounts: &'a [Value], model: &str) -> Option<usize> {
+fn find_by_model(accounts: &[Value], model: &str) -> Option<usize> {
     accounts.iter().position(|a| text_field(a.get("model")) == model)
 }
 
@@ -597,7 +597,7 @@ pub fn remove(id: &str) -> CreditResult<Value> {
 
 /// Append one ledger entry. `delta` is the signed effect on `remaining`.
 fn append_entry(
-    accounts: &mut Vec<Value>,
+    accounts: &mut [Value],
     id: &str,
     kind: &str,
     units: i64,
@@ -772,7 +772,8 @@ pub fn apply_chat_debit(model: &str, usage: &Value, request_id: &str) -> Option<
         "remaining_units": remaining, "skipped": "insufficient",
     })); }
     let note = format!("对话自动扣减 · {}", model);
-    let res = append_entry(accounts, &text_field(accounts[idx].get("id")), "consume", units, &note, request_id).ok()?;
+    let account_id = text_field(accounts[idx].get("id"));
+    let res = append_entry(accounts, &account_id, "consume", units, &note, request_id).ok()?;
     let _ = save_store(&store);
     let account = res.get("account")?;
     Some(json!({

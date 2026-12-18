@@ -676,6 +676,7 @@ fn expert_section_items(items: &[Value], section: &str, degraded: bool) -> Vec<V
 /// Pure assembly of the expert-market response from a merged item list.
 /// Split out from network I/O so q/scene filtering and section grouping are
 /// unit-testable without touching the remote catalog.
+#[allow(clippy::too_many_arguments)]
 fn expert_market_payload(
     items: Vec<Value>,
     query: &str,
@@ -830,14 +831,8 @@ fn icon_emoji(name: &str) -> &'static str {
 }
 
 fn safe_zip_rel(raw: &str) -> Option<String> {
-    let mut s = raw.replace('\\', "/");
-    loop {
-        if let Some(rest) = s.strip_prefix("./") {
-            s = rest.to_string();
-        } else {
-            break;
-        }
-    }
+    let normalized = raw.replace('\\', "/");
+    let s = normalized.trim_start_matches("./");
     if s.is_empty() || s.starts_with('/') || s.contains(':') {
         return None;
     }
@@ -1019,7 +1014,7 @@ fn parse_expert_zip(bytes: &[u8], slug: &str) -> MarketResult<ParsedExpertPackag
         files
             .iter()
             .find(|(rel, _)| {
-                !rel.contains('/') && rel.to_ascii_lowercase() == wanted.to_ascii_lowercase()
+                !rel.contains('/') && rel.eq_ignore_ascii_case(wanted)
             })
             .map(|(_, data)| String::from_utf8_lossy(data).trim().to_string())
             .filter(|s| !s.is_empty())
@@ -2064,6 +2059,18 @@ mod tests {
             );
         }
         assert_eq!(expert_section_items(&builtins, "all", true), builtins);
+    }
+
+    #[test]
+    fn safe_zip_rel_normalizes_and_rejects_traversal() {
+        // Repeated leading "./" is stripped and backslashes are normalized.
+        assert_eq!(safe_zip_rel("./a/b.md").as_deref(), Some("a/b.md"));
+        assert_eq!(safe_zip_rel("././a\\b.md").as_deref(), Some("a/b.md"));
+        assert_eq!(safe_zip_rel("a//b").as_deref(), Some("a/b"));
+        // Empty, absolute, drive-letter and traversal paths are rejected.
+        for raw in ["", "./", "/etc/passwd", "C:\\a", "../a", "a/../../b", "a/./b"] {
+            assert_eq!(safe_zip_rel(raw), None, "must reject {raw:?}");
+        }
     }
 
     #[test]

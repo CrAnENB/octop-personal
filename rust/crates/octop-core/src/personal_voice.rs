@@ -147,12 +147,9 @@ fn resolve_python(cfg: &Value) -> Option<String> {
         // Rejected or unset configuration falls back to plain PATH discovery.
         vec!["python".into(), "python3".into()]
     };
-    for c in candidates {
-        if Command::new(&c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
-            return Some(c);
-        }
-    }
-    None
+    candidates.into_iter().find(|c| {
+        Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
+    })
 }
 
 fn resolve_script(cfg: &Value) -> Option<PathBuf> {

@@ -758,7 +758,7 @@ fn market_item(mut public: Value, source: &str, installed: bool) -> Value {
             "official".into(),
             json!(source == "official"),
         );
-        if source == "remote" && obj.get("market_source").map_or(true, Value::is_null) {
+        if source == "remote" && obj.get("market_source").is_none_or(Value::is_null) {
             obj.insert("market_source".into(), json!(""));
         }
     }
@@ -1326,7 +1326,7 @@ pub fn test_custom(id: &str) -> ConnResult<Value> {
         }
     };
     let looks_mcp = text.contains("\"result\"") || text.contains("protocolVersion") || text.contains("serverInfo");
-    if status >= 200 && status < 300 && looks_mcp {
+    if (200..300).contains(&status) && looks_mcp {
         let mut out = json!({
             "ok": true,
             "status": status,

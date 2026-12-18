@@ -397,10 +397,7 @@ fn message_text(role: &str, blocks: &[Value]) -> String {
             }
             continue;
         }
-        match kind {
-            "image_blob_ref" => parts.push("[图片]".into()),
-            _ => {}
-        }
+        if kind == "image_blob_ref" { parts.push("[图片]".into()) }
     }
     let raw = parts.join("\n");
     let trimmed = raw.trim();

@@ -56,7 +56,11 @@ fn now_ms() -> u128 {
 /// file is unchanged, so keep the parsed value behind a size+mtime fingerprint.
 /// `save_store` invalidates explicitly so a write is always visible to the
 /// next read in this process.
-static STORE_CACHE: OnceLock<Mutex<Option<((u64, u128), Value)>>> = OnceLock::new();
+/// `((len, mtime), parsed store)` — parsed `memory.json` kept by file fingerprint.
+type StoreCacheEntry = ((u64, u128), Value);
+type StoreCache = Mutex<Option<StoreCacheEntry>>;
+
+static STORE_CACHE: OnceLock<StoreCache> = OnceLock::new();
 
 fn store_fingerprint(path: &Path) -> Option<(u64, u128)> {
     let meta = std::fs::metadata(path).ok()?;
@@ -393,10 +397,10 @@ fn build_prompt(items: &[Value], query: &str) -> Option<String> {
     let tokens = query_tokens(query);
     let mut scored: Vec<(i64, u64, &Value)> = items
         .iter()
-        .filter_map(|it| {
+        .map(|it| {
             let score = score_item(it, &tokens);
             let ts = it.get("updated_at").and_then(Value::as_u64).unwrap_or(0);
-            Some((score, ts, it))
+            (score, ts, it)
         })
         .collect();
     let has_match = scored.iter().any(|(s, _, _)| *s > 0);
@@ -406,7 +410,7 @@ fn build_prompt(items: &[Value], query: &str) -> Option<String> {
         scored.truncate(INJECT_LIMIT);
     } else if scored.len() <= INJECT_LIMIT {
         // Small library with no keyword hit: everything is likely relevant.
-        scored.sort_by(|a, b| b.1.cmp(&a.1));
+        scored.sort_by_key(|a| std::cmp::Reverse(a.1));
     } else {
         return None;
     }

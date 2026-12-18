@@ -393,6 +393,12 @@ impl QqAdapter {
     }
 }
 
+impl Default for QqAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ChannelAdapter for QqAdapter {
     fn kind(&self) -> &'static str {
         "qq"

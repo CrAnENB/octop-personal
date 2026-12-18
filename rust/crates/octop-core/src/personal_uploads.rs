@@ -343,7 +343,7 @@ mod tests {
         std::env::set_var("OCTOP_HOME", &tmp);
         let meta = store_image(&json!({"data_url": tiny_png(), "name": "px.png"})).expect("store");
         let id = meta.get("id").and_then(Value::as_str).unwrap().to_string();
-        assert!(list_images().expect("list").get("images").and_then(Value::as_array).unwrap().len() >= 1);
+        assert!(!list_images().expect("list").get("images").and_then(Value::as_array).unwrap().is_empty());
         assert!(delete_image(&id).expect("delete").get("removed").and_then(Value::as_bool).unwrap_or(false));
         if let Some(v) = saved { std::env::set_var("OCTOP_HOME", v); } else { std::env::remove_var("OCTOP_HOME"); }
         let _ = fs::remove_dir_all(&tmp);

@@ -117,13 +117,8 @@ fn valid_http_url(url: &str) -> bool {
         return false;
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty()
-        || authority.contains('@')
-        || authority.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return false;
-    }
-    true
+    !(authority.is_empty()
+        || authority.contains('@') || authority.chars().any(|c| c.is_whitespace() || c.is_control()))
 }
 
 fn not_configured(capability: &str, code: &str, message: &str, hint: &str) -> Value {
@@ -478,7 +473,7 @@ fn channel_test_envelope(root: &Value, params: &Value) -> Value {
         .and_then(|a| {
             a.iter().find(|c| {
                 str_at(c, "kind") == kind
-                    || crate::channels_gateway::canonical_kind(&str_at(c, "kind"))
+                    || crate::channels_gateway::canonical_kind(str_at(c, "kind"))
                         == crate::channels_gateway::canonical_kind(kind)
             })
         })

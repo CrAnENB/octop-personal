@@ -470,11 +470,11 @@ fn call_api(base: &str, req: &ApiReq) -> Result<Value, CliError> {
         "POST" => ureq::post(&url)
             .timeout(Duration::from_secs(30))
             .set("Content-Type", "application/json")
-            .send_json(&req.body.clone().unwrap_or_else(|| json!({}))),
+            .send_json(req.body.clone().unwrap_or_else(|| json!({}))),
         "PUT" => ureq::put(&url)
             .timeout(Duration::from_secs(30))
             .set("Content-Type", "application/json")
-            .send_json(&req.body.clone().unwrap_or_else(|| json!({}))),
+            .send_json(req.body.clone().unwrap_or_else(|| json!({}))),
         "DELETE" => ureq::delete(&url).timeout(Duration::from_secs(30)).call(),
         _ => ureq::get(&url).timeout(Duration::from_secs(30)).call(),
     };

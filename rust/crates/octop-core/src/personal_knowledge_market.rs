@@ -90,8 +90,11 @@ fn fetch_remote(origin: &str) -> Result<Vec<Value>, String> {
 
 /// `(origin, fetched_at, raw_items, error)` — a short-lived cache so listing
 /// and installing do not each trigger a network round-trip.
-fn remote_cache() -> &'static Mutex<Option<(String, Instant, Vec<Value>, String)>> {
-    static CACHE: OnceLock<Mutex<Option<(String, Instant, Vec<Value>, String)>>> = OnceLock::new();
+type RemoteCacheEntry = (String, Instant, Vec<Value>, String);
+type RemoteCache = Mutex<Option<RemoteCacheEntry>>;
+
+fn remote_cache() -> &'static RemoteCache {
+    static CACHE: OnceLock<RemoteCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
 }
 

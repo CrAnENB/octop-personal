@@ -653,10 +653,9 @@ fn install_expert(c: &ExpertCandidate, overwrite: bool) -> (&'static str, Option
         }
     }
     match crate::personal_experts::upsert_sourced("workbuddy", &c.slug, &c.source_version, &body) {
-        Ok((_, created)) => (
-            if created { "migrated" } else { "migrated" },
-            None,
-        ),
+        // Create and update both count as an imported ("migrated") expert in
+        // the transfer summary, which only distinguishes migrated/skipped.
+        Ok(_) => ("migrated", None),
         Err(e) => ("failed", Some(e.message)),
     }
 }

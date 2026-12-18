@@ -39,7 +39,7 @@ fn now_ms() -> u128 {
 }
 
 fn new_id() -> String {
-    format!("team-{}", &crate::ulid::new_ulid())
+    format!("team-{}", crate::ulid::new_ulid())
 }
 
 fn load_state() -> (Vec<Value>, Vec<Value>) {
@@ -276,7 +276,7 @@ pub fn add_member(id: &str, member: &str) -> TeamResult<Value> {
 // ─────────────────── team jobs (local sequential executor) ───────────────────
 
 fn new_job_id() -> String {
-    format!("job-{}", &crate::ulid::new_ulid())
+    format!("job-{}", crate::ulid::new_ulid())
 }
 
 fn find_team(id: &str) -> TeamResult<Value> {

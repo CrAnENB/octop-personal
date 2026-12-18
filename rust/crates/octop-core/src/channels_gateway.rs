@@ -25,6 +25,11 @@ pub enum ChannelKind {
 impl ChannelKind {
     /// Parse a channel identifier. Both `weixin` (internal) and `wechat`
     /// (persisted config key) resolve to [`ChannelKind::Weixin`].
+    ///
+    /// Returns `Option` because unknown identifiers are not an error for
+    /// persisted config; kept as an inherent method for API compatibility
+    /// (the `FromStr` trait requires a `Result` error type).
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "feishu" => Some(Self::Feishu),
@@ -303,14 +308,14 @@ mod tests {
     fn credential_specs_have_correct_keys_and_secret_flags() {
         let feishu = credential_spec("feishu");
         assert_eq!(feishu.iter().map(|f| f.key).collect::<Vec<_>>(), ["app_id", "app_secret"]);
-        assert_eq!(feishu[0].secret, false);
-        assert_eq!(feishu[1].secret, true);
+        assert!(!feishu[0].secret);
+        assert!(feishu[1].secret);
         assert!(feishu[0].hint.contains("飞书开放平台"));
 
         let dingtalk = credential_spec("dingtalk");
         assert_eq!(dingtalk.iter().map(|f| f.key).collect::<Vec<_>>(), ["app_key", "app_secret"]);
-        assert_eq!(dingtalk[0].secret, false);
-        assert_eq!(dingtalk[1].secret, true);
+        assert!(!dingtalk[0].secret);
+        assert!(dingtalk[1].secret);
         assert!(dingtalk[0].hint.contains("Stream"));
 
         let wecom = credential_spec("wecom");

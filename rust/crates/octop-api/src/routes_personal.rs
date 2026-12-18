@@ -308,7 +308,7 @@ pub async fn export_accounts_file(
 ) -> Result<Json<Value>> {
     reject_if_lan_exposed(&state)?;
     let _ = require_account()?;
-    let accounts = blocking(|| wb::export_account_file())
+    let accounts = blocking(wb::export_account_file)
         .await?
         .map_err(spawn_err)?;
     Ok(Json(json!({"ok": true, "accounts": accounts, "total": accounts.len()})))
@@ -1138,6 +1138,14 @@ fn truncate_text(s: &str, max: usize) -> String {
     out
 }
 
+/// One model call: sends `body`, forwards stream deltas through the sink, and
+/// returns the assembled model response.
+type ModelCallFn<'a> = dyn FnMut(
+        &Value,
+        &mut dyn FnMut(wb::StreamDelta<'_>) -> bool,
+    ) -> std::result::Result<Value, String>
+    + 'a;
+
 /// Run one model turn and, when it asks for tools, execute them and feed the
 /// results back as `role: "tool"` messages until the model answers without
 /// tool calls (or `max_rounds` is reached).
@@ -1149,10 +1157,7 @@ fn truncate_text(s: &str, max: usize) -> String {
 #[allow(clippy::too_many_arguments)]
 fn run_agent_loop(
     base_body: &Value,
-    call: &mut dyn FnMut(
-        &Value,
-        &mut dyn FnMut(wb::StreamDelta<'_>) -> bool,
-    ) -> std::result::Result<Value, String>,
+    call: &mut ModelCallFn<'_>,
     emit: &mut dyn FnMut(Value) -> bool,
     settings: &ToolLoopSettings,
     state: &AppState,
@@ -1322,10 +1327,7 @@ fn execute_tool_call(
     settings: &ToolLoopSettings,
     state: &AppState,
     base_body: &Value,
-    call: &mut dyn FnMut(
-        &Value,
-        &mut dyn FnMut(wb::StreamDelta<'_>) -> bool,
-    ) -> std::result::Result<Value, String>,
+    call: &mut ModelCallFn<'_>,
     depth: usize,
     official: bool,
     protocol: &str,

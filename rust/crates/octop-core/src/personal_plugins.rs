@@ -612,7 +612,7 @@ mod tests {
                 w.write_all(payload.as_bytes()).unwrap();
                 w.finish().unwrap();
             }
-            assert!(buf.len() < PLUGIN_ZIP_MAX_BYTES as usize, "fixture must be highly compressible");
+            assert!(buf.len() < PLUGIN_ZIP_MAX_BYTES, "fixture must be highly compressible");
             let e = install_zip("bomb-plugin", &buf).unwrap_err();
             assert_eq!(e.code, "PLUGIN_PACKAGE_TOO_LARGE");
             // No leftover temporary extraction directory may remain.

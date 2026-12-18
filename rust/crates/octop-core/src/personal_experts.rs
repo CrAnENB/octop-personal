@@ -403,7 +403,7 @@ pub fn upsert_sourced(source: &str, slug: &str, version: &str, body: &Value) -> 
                 expert["model"] = m.clone();
             }
         }
-        if expert.get("temperature").map_or(true, Value::is_null) {
+        if expert.get("temperature").is_none_or(Value::is_null) {
             if let Some(t) = old.get("temperature") {
                 if !t.is_null() {
                     expert["temperature"] = t.clone();

@@ -591,7 +591,7 @@ pub fn search(query: &str, base_id: Option<&str>, limit: usize) -> Value {
     let filter = base_id.filter(|f| !f.is_empty());
     let chunks: Vec<&Chunk> = all
         .iter()
-        .filter(|c| filter.map_or(true, |f| c.base_id == f))
+        .filter(|c| filter.is_none_or(|f| c.base_id == f))
         .collect();
     let total = chunks.len();
     if total == 0 {

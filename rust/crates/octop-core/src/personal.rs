@@ -1059,16 +1059,11 @@ pub fn infer_reasoning_config(
     // Gemini thinking models.
     if id.starts_with("gemini-") && !id.starts_with("gemini-2.0") {
         let mandatory = id.starts_with("gemini-3") || id == "gemini-2.5-pro";
-        let adapter = if kind == "gemini" {
-            "openai_reasoning_effort"
-        } else {
-            "openai_reasoning_effort"
-        };
         return build(
             !mandatory,
             vec!["low", "medium", "high"],
             Some(if mandatory { "high" } else { "medium" }),
-            adapter,
+            "openai_reasoning_effort",
         );
     }
 

@@ -1,5 +1,10 @@
 //! Personal-edition HTTP tests: local account selection, third-party model
 //! add/use, and the absence of administrator routes.
+//!
+//! `HOME_LOCK` intentionally stays held across `.await` points: it serializes
+//! tests that mutate the process-global `OCTOP_HOME`, and each test runs on
+//! its own current-thread Tokio runtime, so no sibling task can deadlock on it.
+#![allow(clippy::await_holding_lock)]
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -11,7 +16,7 @@ use octop_core::db::Database;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 
@@ -601,17 +606,17 @@ fn guardrails_security_level_defaults_to_default_and_is_backward_compatible() {
     assert_eq!(integ::get("guardrails")["settings"]["security_level"], "default");
 }
 
-fn tool_injection_app(root: &PathBuf) -> Router {
+fn tool_injection_app(root: &Path) -> Router {
     let db = Database::open_in_memory().expect("memory db");
     let state =
-        Arc::new(AppState::with_root(db, OctopConfig::default(), root.clone()).expect("state"));
+        Arc::new(AppState::with_root(db, OctopConfig::default(), root.to_path_buf()).expect("state"));
     router(state)
 }
 
-fn lan_exposed_app(root: &PathBuf) -> Router {
+fn lan_exposed_app(root: &Path) -> Router {
     let db = Database::open_in_memory().expect("memory db");
     let state = Arc::new(
-        AppState::with_root(db, OctopConfig::default(), root.clone())
+        AppState::with_root(db, OctopConfig::default(), root.to_path_buf())
             .expect("state")
             .with_lan_exposed(true),
     );
@@ -928,8 +933,7 @@ async fn image_guard_drops_broken_image_and_suppresses_tools_for_the_round() {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|m| m["role"] == "user")
-        .last()
+        .rfind(|m| m["role"] == "user")
         .unwrap()["content"]
         .clone();
     assert!(content.is_string(), "blocked image must not become an image block: {content}");
@@ -1008,8 +1012,7 @@ async fn image_guard_sanitizes_real_jpeg_and_keeps_tools() {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|m| m["role"] == "user")
-        .last()
+        .rfind(|m| m["role"] == "user")
         .unwrap()["content"];
     let url = content
         .as_array()
@@ -1375,8 +1378,7 @@ async fn delete_tool_requires_approval_under_default_level() {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|m| m["role"] == "tool")
-            .last()
+            .rfind(|m| m["role"] == "tool")
             .expect("role:tool message")["content"]
             .as_str()
             .unwrap()
@@ -1468,8 +1470,7 @@ async fn shell_tool_gates_on_real_command_text_and_blocks_denylist() {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|m| m["role"] == "tool")
-            .last()
+            .rfind(|m| m["role"] == "tool")
             .expect("role:tool message")["content"]
             .as_str()
             .unwrap()

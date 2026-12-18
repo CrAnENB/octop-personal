@@ -157,7 +157,7 @@ pub fn begin(body: &Value) -> McpResult<Value> {
         return Err(McpError::new("OAUTH_CONNECTOR_REQUIRED", 400, "缺少 connector_id"));
     }
     let port = body.get("port").and_then(Value::as_u64).unwrap_or(0);
-    if port < 1024 || port > 65535 {
+    if !(1024..=65535).contains(&port) {
         return Err(McpError::new("OAUTH_PORT_INVALID", 400, "回环端口必须在 1024-65535"));
     }
     let state = crate::ulid::new_ulid();

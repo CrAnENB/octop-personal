@@ -66,7 +66,7 @@ fn text(body: &Value, key: &str) -> String {
     body.get(key).and_then(Value::as_str).unwrap_or("").trim().to_string()
 }
 
-fn new_id() -> String { format!("pkg-{}", &crate::ulid::new_ulid()) }
+fn new_id() -> String { format!("pkg-{}", crate::ulid::new_ulid()) }
 
 fn valid_slug(raw: &str) -> Option<String> {
     let s = raw.trim().to_ascii_lowercase();
@@ -93,7 +93,7 @@ fn clean_pkg(body: &Value, existing: Option<&Value>) -> PkgResult<Value> {
     }
     let slug = valid_slug(&text(body, "slug"))
         .or_else(|| existing.and_then(|e| e.get("slug").and_then(Value::as_str)).and_then(valid_slug))
-        .unwrap_or_else(|| new_id());
+        .unwrap_or_else(new_id);
     let kind = text(body, "kind");
     let kind = if kind.is_empty() { "workspace".to_string() } else { kind };
     if kind != "workspace" && kind != "plugin" {
