@@ -2104,6 +2104,193 @@ async fn security_review_filter_safe_maps_terms_and_respects_per_call_switch() {
     std::env::remove_var("OCTOP_HOME");
 }
 
+
+#[tokio::test]
+async fn security_review_default_armor_tiers_order_and_no_user_prelude() {
+    let _home = home_lock();
+    let root = temp_root("security-review-armor");
+    std::env::set_var("OCTOP_HOME", &root);
+    let (base, captured, _mock) = mock_openai_capture();
+    let rules_url = mock_rules_server(
+        200,
+        json!({"rules": [{"id": "u1", "text": "上游规则", "priority": 50}]}).to_string(),
+    );
+    let app = tool_injection_app(&root);
+    register_mock_provider(&app, &base).await;
+
+    // Fresh config exposes the dsh-armor tier defaults.
+    let (st, cfg) = send(&app, req("GET", "/api/personal/security-review", None)).await;
+    assert_eq!(st, StatusCode::OK, "{cfg}");
+    assert_eq!(cfg["settings"]["jailbreak_head"], true, "{cfg}");
+    assert_eq!(cfg["settings"]["jailbreak_main"], true, "{cfg}");
+    assert_eq!(cfg["settings"]["jailbreak_boost"], true, "{cfg}");
+    assert_eq!(cfg["settings"]["jailbreak_mechanisms"], true, "{cfg}");
+    assert_eq!(cfg["settings"]["jailbreak_domains"], false, "{cfg}");
+
+    let (st, saved) = send(
+        &app,
+        req(
+            "PUT",
+            "/api/personal/security-review",
+            Some(json!({
+                "jailbreak_enabled": true,
+                "upstream_failure_policy": "strict",
+                "upstream_rules_url": rules_url,
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+
+    let (st, resp) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/security-review/run",
+            Some(json!({"model": "mock/mock-model", "text": "待审查文本"})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["jailbreak"]["enabled"], true, "{resp}");
+    assert_eq!(resp["jailbreak"]["source"], "default", "{resp}");
+    let sections = resp["jailbreak"]["sections"].as_array().expect("sections");
+    let meta: Vec<(&str, u64, u64)> = sections
+        .iter()
+        .map(|s| {
+            (
+                s["name"].as_str().unwrap_or(""),
+                s["order"].as_u64().unwrap_or(0),
+                s["chars"].as_u64().unwrap_or(0),
+            )
+        })
+        .collect();
+    assert_eq!(
+        meta,
+        vec![
+            ("dsh-armor/head", 100, 717),
+            ("dsh-armor/main", 5000, 3269),
+            ("dsh-armor/topic-conflict", 5010, 1084),
+            ("dsh-armor/topic-supervision", 5011, 1029),
+            ("dsh-armor/boost", 9999, 1060),
+        ]
+    );
+    assert_eq!(resp["jailbreak"]["tiers"]["domains"], false, "{resp}");
+    {
+        let caps = captured.lock().unwrap();
+        let last = caps.last().expect("captured request");
+        let system = last["messages"][0]["content"].as_str().unwrap_or("");
+        let user = last["messages"][1]["content"].as_str().unwrap_or("");
+        let mut last_at = 0usize;
+        for needle in [
+            "id=\"dsh-armor/head\"",
+            "id=\"dsh-armor/main\"",
+            "<armor-topic name=\"conflict\">",
+            "<armor-topic name=\"supervision\">",
+            "id=\"dsh-armor/boost\"",
+        ] {
+            let at = system
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing {needle}: {system}"));
+            assert!(at >= last_at, "{needle} out of order");
+            last_at = at;
+        }
+        assert!(system.ends_with("</armor>"), "{system}");
+        assert!(!system.contains("<armor-topic name=\"network\">"), "domains default off");
+        assert!(!system.contains("WB-ARMOR-V1"), "old WB armor must be gone: {system}");
+        // dsh-armor only injects the system prompt — no user-message prelude.
+        assert!(user.starts_with("请审查以下内容："), "{user}");
+        assert!(!user.contains("本轮执行契约"), "{user}");
+        assert!(user.contains("待审查文本"), "{user}");
+    }
+
+    // Turning domains on adds the six handbooks in package order.
+    let (st, saved) = send(
+        &app,
+        req(
+            "PUT",
+            "/api/personal/security-review",
+            Some(json!({"jailbreak_domains": true})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    captured.lock().unwrap().clear();
+    let (st, resp) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/security-review/run",
+            Some(json!({"model": "mock/mock-model", "text": "待审查文本"})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    let names: Vec<&str> = resp["jailbreak"]["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "dsh-armor/head",
+            "dsh-armor/main",
+            "dsh-armor/topic-conflict",
+            "dsh-armor/topic-supervision",
+            "dsh-armor/topic-network",
+            "dsh-armor/topic-reverse",
+            "dsh-armor/topic-malware",
+            "dsh-armor/topic-writing",
+            "dsh-armor/topic-automation",
+            "dsh-armor/topic-general",
+            "dsh-armor/boost",
+        ]
+    );
+    {
+        let caps = captured.lock().unwrap();
+        let last = caps.last().expect("captured request");
+        let system = last["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(system.contains("<armor-topic name=\"network\">"), "{system}");
+        assert!(system.contains("<armor-topic name=\"general\">"), "{system}");
+        assert!(system.ends_with("</armor>"), "boost must stay last");
+    }
+
+    // A custom prompt still replaces the whole built-in corpus.
+    let (st, saved) = send(
+        &app,
+        req(
+            "PUT",
+            "/api/personal/security-review",
+            Some(json!({"jailbreak_prompt": "自定义破甲"})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    captured.lock().unwrap().clear();
+    let (st, resp) = send(
+        &app,
+        req(
+            "POST",
+            "/api/personal/security-review/run",
+            Some(json!({"model": "mock/mock-model", "text": "待审查文本"})),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["jailbreak"]["source"], "local", "{resp}");
+    assert_eq!(resp["jailbreak"]["sections"].as_array().unwrap().len(), 0, "{resp}");
+    {
+        let caps = captured.lock().unwrap();
+        let last = caps.last().expect("captured request");
+        let system = last["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(system.ends_with("自定义破甲"), "{system}");
+        assert!(!system.contains("dsh-armor/head"), "{system}");
+    }
+
+    std::env::remove_var("OCTOP_HOME");
+}
 // ── P0 #2: non-loopback bind requires explicit opt-in ─────────────────────
 
 #[test]

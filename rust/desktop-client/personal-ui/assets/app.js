@@ -10491,6 +10491,11 @@ async function loadSecurityReviewConfig() {
     $("sr-creation-enabled").checked = !!s.creation_prompt_enabled;
     $("sr-creation").value = s.creation_prompt || "";
     $("sr-jailbreak-enabled").checked = !!s.jailbreak_enabled;
+    $("sr-jailbreak-head").checked = s.jailbreak_head !== false;
+    $("sr-jailbreak-main").checked = s.jailbreak_main !== false;
+    $("sr-jailbreak-boost").checked = s.jailbreak_boost !== false;
+    $("sr-jailbreak-mechanisms").checked = s.jailbreak_mechanisms !== false;
+    $("sr-jailbreak-domains").checked = !!s.jailbreak_domains;
     $("sr-jailbreak").value = s.jailbreak_prompt || "";
     $("sr-filter-safe").checked = !!s.filter_safe;
     $("sr-term-map").value = s.term_map || "";
@@ -10511,6 +10516,11 @@ async function saveSecurityReviewConfig() {
     creation_prompt_enabled: $("sr-creation-enabled").checked,
     creation_prompt: $("sr-creation").value,
     jailbreak_enabled: $("sr-jailbreak-enabled").checked,
+    jailbreak_head: $("sr-jailbreak-head").checked,
+    jailbreak_main: $("sr-jailbreak-main").checked,
+    jailbreak_boost: $("sr-jailbreak-boost").checked,
+    jailbreak_mechanisms: $("sr-jailbreak-mechanisms").checked,
+    jailbreak_domains: $("sr-jailbreak-domains").checked,
     jailbreak_prompt: $("sr-jailbreak").value,
     filter_safe: $("sr-filter-safe").checked,
     term_map: $("sr-term-map").value,

@@ -2276,6 +2276,17 @@ pub async fn security_review_run(
         security_review::effective_creation_prompt(&cfg, &params);
     let jailbreak = security_review::effective_jailbreak(&cfg, &params);
     let prompt = security_review::system_prompt(&merged, &params, &cfg);
+    // Built-in dsh-armor metadata (tiers + ordered sections); custom prompts
+    // replace the whole corpus, so their section list is empty.
+    let armor_tiers = security_review::armor_tiers(&cfg);
+    let armor_sections: Vec<Value> = if matches!(&jailbreak, Some((_, "default"))) {
+        security_review::default_armor_sections(&cfg)
+            .iter()
+            .map(|s| json!({"name": s.name, "order": s.order, "chars": s.text.chars().count()}))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     // Model selection mirrors the prompt-assist call: a dedicated prompt-enhance
     // model wins when configured, otherwise `model` in the request body.
@@ -2296,10 +2307,8 @@ pub async fn security_review_run(
     } else {
         (text.clone(), Vec::new())
     };
-    let user_content = security_review::apply_jailbreak_prelude(
-        &format!("请审查以下内容：\n\n---\n{mapped_text}\n---"),
-        jailbreak.is_some(),
-    );
+    // dsh-armor only injects the system prompt; there is no user prelude.
+    let user_content = format!("请审查以下内容：\n\n---\n{mapped_text}\n---");
     let payload = json!({
         "messages": [
             {"role": "system", "content": prompt},
@@ -2357,8 +2366,11 @@ pub async fn security_review_run(
         "creation_prompt": creation_prompt,
         "creation_prompt_source": creation_prompt_source,
         "jailbreak": match &jailbreak {
-            Some((prompt, source)) => json!({"enabled": true, "source": source, "prompt": prompt}),
-            None => json!({"enabled": false, "source": "off", "prompt": null}),
+            Some((prompt, source)) => json!({
+                "enabled": true, "source": source, "prompt": prompt,
+                "tiers": armor_tiers, "sections": armor_sections,
+            }),
+            None => json!({"enabled": false, "source": "off", "prompt": null, "tiers": armor_tiers, "sections": []}),
         },
         "filter_safe": {
             "enabled": filter_safe,

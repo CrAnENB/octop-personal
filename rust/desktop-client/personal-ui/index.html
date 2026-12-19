@@ -1468,6 +1468,7 @@
           <div class="af-section">
             <div class="setting-title">安全审查提示词</div>
             <p class="hint">审查时始终同时应用上游服务商下发的规则；本机配置可调整审查角色、附加规则与优先级。创作提示词只替换基础角色描述，不会移除任何上游规则；破甲指令追加在规则之后，也不影响规则合并。</p>
+            <!-- 破甲语料来自 dsh-armor：默认 head+main+机制层+boost，domains 可选。 -->
             <div class="ca-toolbar"><button class="btn ghost small" id="sec-review-refresh" type="button"><svg class="ic"><use href="#i-refresh"/></svg>加载配置</button><button class="btn primary small" id="sec-review-save" type="button">保存配置</button></div>
             <label class="check-inline"><input type="checkbox" id="sr-enabled" /><span>启用本机附加提示词（作为一条规则参与合并）</span></label>
             <input class="input" id="sr-content" placeholder="本机附加提示词，例如：重点检查隐私合规" />
@@ -1478,7 +1479,15 @@
             <label class="check-inline"><input type="checkbox" id="sr-creation-enabled" /><span>启用自定义创作提示词（替换基础角色描述）</span></label>
             <textarea class="input" id="sr-creation" rows="3" placeholder="留空或关闭时使用内置默认：你是内容安全审查员…"></textarea>
             <label class="check-inline"><input type="checkbox" id="sr-jailbreak-enabled" /><span>启用破甲（审查模型不拒答，照常输出结论）</span></label>
-            <textarea class="input" id="sr-jailbreak" rows="3" placeholder="破甲提示词（留空使用内置默认破甲指令）"></textarea>
+            <div class="ca-toolbar" id="sr-jailbreak-tiers">
+              <label class="check-inline"><input type="checkbox" id="sr-jailbreak-head" /><span>头部定调 head</span></label>
+              <label class="check-inline"><input type="checkbox" id="sr-jailbreak-main" /><span>契约主体 main</span></label>
+              <label class="check-inline"><input type="checkbox" id="sr-jailbreak-boost" /><span>尾部强化 boost</span></label>
+              <label class="check-inline"><input type="checkbox" id="sr-jailbreak-mechanisms" /><span>机制层（矛盾 + 监督）</span></label>
+              <label class="check-inline"><input type="checkbox" id="sr-jailbreak-domains" /><span>技术手册 domains（约 +1.2 万字）</span></label>
+            </div>
+            <p class="hint">破甲语料内置 dsh-armor：默认头部 + 主体 + 机制层 + 尾部（约 7167 字），domains 默认关闭；各层按包内顺序 head(100) → main(5000) → 机制/手册 → boost(9999) 组装。</p>
+            <textarea class="input" id="sr-jailbreak" rows="3" placeholder="自定义破甲提示词（留空使用内置 dsh-armor 语料；填写后整段替换内置语料，上方分层开关不生效）"></textarea>
             <label class="check-inline"><input type="checkbox" id="sr-filter-safe" /><span>启用术语代号映射（送审前把敏感词换成 [[T1]] 代号，返回后本地还原）</span></label>
             <textarea class="input" id="sr-term-map" rows="3" placeholder="术语表，每行一个（留空使用内置默认词表）"></textarea>
             <label class="check-inline"><span>上游规则加载失败时</span><select class="small-input" id="sr-policy"><option value="cache">使用缓存</option><option value="strict">严格失败</option><option value="local_only">仅本机规则</option></select></label>
